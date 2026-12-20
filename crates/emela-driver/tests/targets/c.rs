@@ -202,27 +202,28 @@ fn main() {
     assert_eq!(text(&output.stdout), "ok\n");
 }
 
-/// The operations of `SystemTcp` have no C binding yet (`[api.std.tcp]`): calling one is E5001.
+/// `upgrade_tls` has no native binding yet (`[api.std.tcp]`): calling it is E5001.
 #[test]
-fn tcp_operations_are_e0412_natively() {
-    let main = r##"import Std.Tcp.{Tcp, SystemTcp}
+fn tcp_upgrade_tls_is_e5001_natively() {
+    let main = r##"import Std.Tcp.{Tcp, SystemTcp, NoVerification}
 
 fn main() {
   with SystemTcp {
     tcp <- Tcp
-    tcp.close(tcp.connect("localhost", 80))
+    conn = tcp.connect("127.0.0.1", 1)
+    tcp.upgrade_tls(conn, "localhost", NoVerification)
   } escape {
     _ -> ()
   }
 }
 "##;
-    let (analysis, output) = run_c("tcp-e0412", main, &mut CoreC::default());
+    let (analysis, output) = run_c("tcp-upgrade-e5001", main, &mut CoreC::default());
     assert!(output.is_none());
     let found = codes(&analysis);
     assert!(
         found.contains(&(
             Some("E5001"),
-            "external function `host_connect` has no `@external(c, ...)` for target `native`"
+            "external function `host_upgrade_tls` has no `@external(c, ...)` for target `native`"
         )),
         "{found:?}"
     );

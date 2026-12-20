@@ -13,8 +13,8 @@
 # target.
 #
 # The registry functions are bound on every target, because the init and the release of a handler
-# are reached by every `with Process` (`[ext.decl]`). The operations are bound on JS only for now:
-# calling them on native or WASM is E5001 until those targets implement them.
+# are reached by every `with Process` (`[ext.decl]`). The operations are bound on JS and native
+# (POSIX sockets); WASM is still E5001. `upgrade_tls` has no native binding yet (`[api.std.tcp]`).
 
 import Std.Bytes.{Bytes}
 
@@ -120,18 +120,22 @@ fn host_open_registry() -> Registry uses { ProcessHost }
 fn host_release_registry(registry: Registry) -> () uses { ProcessHost }
 
 @external(js, "./tcp.mjs", "connect")
+@external(c, "./tcp.c", "emela_tcp_connect")
 suspend fn host_connect(registry: Registry, host: String, port: Int) -> Outcome uses { ProcessHost }
 
 @external(js, "./tcp.mjs", "read")
+@external(c, "./tcp.c", "emela_tcp_read")
 suspend fn host_read(registry: Registry, conn: Connection, max: Int) -> Outcome
   uses { ProcessHost }
 
 @external(js, "./tcp.mjs", "write")
+@external(c, "./tcp.c", "emela_tcp_write")
 suspend fn host_write(registry: Registry, conn: Connection, data: Bytes) -> Outcome
   uses { ProcessHost }
 
 ## `mode` is 0 for Full, 1 for ChainOnly and 2 for NoVerification. `pem` is the text of `Pem`, and
-## is used only when `system_roots` is False.
+## is used only when `system_roots` is False. No `@external(c, ...)` yet: calling this on native is
+## E5001 (`[api.std.tcp]`).
 @external(js, "./tcp.mjs", "upgradeTls")
 suspend fn host_upgrade_tls(
   registry: Registry,
@@ -143,22 +147,32 @@ suspend fn host_upgrade_tls(
 ) -> Outcome uses { ProcessHost }
 
 @external(js, "./tcp.mjs", "close")
+@external(c, "./tcp.c", "emela_tcp_close")
 suspend fn host_close(registry: Registry, conn: Connection) -> Outcome uses { ProcessHost }
 
 @external(js, "./tcp.mjs", "error")
+@external(c, "./tcp.c", "emela_tcp_outcome_error")
 fn outcome_error(o: Outcome) -> String uses {}
 
 @external(js, "./tcp.mjs", "message")
+@external(c, "./tcp.c", "emela_tcp_outcome_message")
 fn outcome_message(o: Outcome) -> String uses {}
 
 ## The connection opened by `host_connect`.
 @external(js, "./tcp.mjs", "connection")
+@external(c, "./tcp.c", "emela_tcp_outcome_connection")
 fn outcome_connection(o: Outcome) -> Connection uses {}
 
 ## The bytes read by `host_read`.
 @external(js, "./tcp.mjs", "bytes")
+@external(c, "./tcp.c", "emela_tcp_outcome_bytes")
 fn outcome_bytes(o: Outcome) -> Bytes uses {}
 
+# Frees the outcome on C, where Emela does not free host values (`[ext.host-type]`). Does nothing on
+# JS, where the outcome is left to the garbage collector.
+@external(js, "./tcp.mjs", "release")
+@external(c, "./tcp.c", "emela_tcp_outcome_release")
+fn release_outcome(o: Outcome) -> () uses { ProcessHost }
 ## Stops with the defect that the host named, if it named one (`[api.std.tcp]`).
 fn check_defect(code: String) -> () {
   code match {
@@ -202,8 +216,8 @@ fn check_upgrade(code: String, message: String) -> ()
   }
 }
 
-## The host's TCP client: `node:net` and `node:tls` on JS. Its release closes the connections it
-## opened that are still open.
+## The host's TCP client: `node:net` and `node:tls` on JS, POSIX sockets on native. Its release
+## closes the connections it opened that are still open.
 pub handler SystemTcp(registry: Registry): Tcp {
   init { Self(registry: host_open_registry()) }
 
@@ -214,19 +228,29 @@ pub handler SystemTcp(registry: Registry): Tcp {
       fail TcpFailure(message: "port #{port} is outside 1 to 65535")
     }
     o = host_connect(self.registry, host, port)
-    check_connect(outcome_error(o), outcome_message(o), host, port)
-    resume(outcome_connection(o))
+    code = outcome_error(o)
+    message = outcome_message(o)
+    conn = outcome_connection(o)
+    release_outcome(o)
+    check_connect(code, message, host, port)
+    resume(conn)
   }
   suspend fn read(conn, max, resume) {
     if max < 1 { panic("Tcp.read was given max #{max}, which is less than 1") }
     o = host_read(self.registry, conn, max)
     code = outcome_error(o)
-    check_transfer(code, outcome_message(o))
-    resume(if code == "End" { None } else { Some(outcome_bytes(o)) })
+    message = outcome_message(o)
+    bytes = outcome_bytes(o)
+    release_outcome(o)
+    check_transfer(code, message)
+    resume(if code == "End" { None } else { Some(bytes) })
   }
   suspend fn write(conn, data, resume) {
     o = host_write(self.registry, conn, data)
-    check_transfer(outcome_error(o), outcome_message(o))
+    code = outcome_error(o)
+    message = outcome_message(o)
+    release_outcome(o)
+    check_transfer(code, message)
     resume(())
   }
   suspend fn upgrade_tls(conn, server_name, verify, resume) {
@@ -240,11 +264,17 @@ pub handler SystemTcp(registry: Registry): Tcp {
       Pem(text:)  -> (False, text)
     }
     o = host_upgrade_tls(self.registry, conn, server_name, mode, system_roots, pem)
-    check_upgrade(outcome_error(o), outcome_message(o))
+    code = outcome_error(o)
+    message = outcome_message(o)
+    release_outcome(o)
+    check_upgrade(code, message)
     resume(())
   }
   suspend fn close(conn, resume) {
-    check_defect(outcome_error(host_close(self.registry, conn)))
+    o = host_close(self.registry, conn)
+    code = outcome_error(o)
+    release_outcome(o)
+    check_defect(code)
     resume(())
   }
 }

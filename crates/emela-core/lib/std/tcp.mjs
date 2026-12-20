@@ -375,4 +375,7 @@ export function close(registry, conn) {
 export const error = (o) => o.error;
 export const message = (o) => o.message;
 export const connection = (o) => o.conn;
-export const bytes = (o) => o.bytes;
+/** Empty when the outcome has no bytes ("End" or an error). */
+export const bytes = (o) => o.bytes ?? new Uint8Array();
+/** Frees the outcome on C. On JS the garbage collector collects it. */
+export const release = (_outcome) => {};

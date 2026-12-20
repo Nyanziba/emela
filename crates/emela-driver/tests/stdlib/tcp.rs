@@ -8,8 +8,8 @@
 //! the roots that the host trusts, so the tests check that it fails there, and that it passes
 //! when it is given as `Pem`.
 //!
-//! Only JS runs the operations so far: native and WASM implement the registry of `SystemTcp`
-//! (its init and release), and their operations are E5001 (`c::tcp_operations_are_e0412_natively`).
+//! JS runs every test, including TLS. Native runs the plaintext tests: `upgrade_tls` has no
+//! `@external(c, ...)` yet (`[api.std.tcp]`), so those tests are left out of the native source.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -21,7 +21,8 @@ use std::thread;
 use std::time::Duration;
 
 use emela_driver::{
-    CoreJs, Input, LowerTests, MemoryFiles, Output, Target, TestOptions, TestOutcome, test,
+    CoreC, CoreJs, Input, LowerTests, MemoryFiles, Output, Target, TestOptions, TestOutcome,
+    cc_command, test,
 };
 
 /// Starts a server on 127.0.0.1 that runs `serve` on each connection in a thread of its own.
@@ -113,8 +114,8 @@ fn tls_server() -> (Child, u16) {
     (child, port)
 }
 
-/// The source of `tcp/system_tcp.emel` with its placeholders filled in.
-fn source(tls: u16) -> String {
+/// Shared echo / refused servers for a filled test source.
+fn common_ports() -> (u16, u16, u16, u16, u16) {
     let hello = server(|mut s| {
         let _ = s.write_all(b"hello");
         let _ = s.shutdown(Shutdown::Write);
@@ -127,6 +128,12 @@ fn source(tls: u16) -> String {
         let _ = s.shutdown(Shutdown::Write);
         drain(s);
     });
+    (server(echo), hello, split, watch_server(), refused_port())
+}
+
+/// The full JS source, including TLS tests.
+fn source(tls: u16) -> String {
+    let (echo, hello, split, watch, refused) = common_ports();
     let early = server(|mut s| {
         let mut byte = [0; 1];
         if s.read_exact(&mut byte).is_ok() {
@@ -136,21 +143,50 @@ fn source(tls: u16) -> String {
     });
     let cert = include_str!("tcp/cert.pem").replace('\n', "\\n");
     include_str!("tcp/system_tcp.emel")
-        .replace("__ECHO__", &server(echo).to_string())
+        .replace("__ECHO__", &echo.to_string())
         .replace("__HELLO__", &hello.to_string())
         .replace("__SPLIT__", &split.to_string())
         .replace("__EARLY__", &early.to_string())
-        .replace("__WATCH__", &watch_server().to_string())
-        .replace("__REFUSED__", &refused_port().to_string())
+        .replace("__WATCH__", &watch.to_string())
+        .replace("__REFUSED__", &refused.to_string())
         .replace("__TLS__", &tls.to_string())
         .replace("__CERT__", &cert)
 }
 
-/// The outcome of each test of `main` on JS, by name.
-fn outcomes(main: &str) -> Vec<(String, TestOutcome)> {
+/// The native source: plaintext tests only. `upgrade_tls` is E5001 on native (`[api.std.tcp]`).
+fn native_source() -> String {
+    let (echo, hello, split, watch, refused) = common_ports();
+    include_str!("tcp/system_tcp_native.emel")
+        .replace("__ECHO__", &echo.to_string())
+        .replace("__HELLO__", &hello.to_string())
+        .replace("__SPLIT__", &split.to_string())
+        .replace("__WATCH__", &watch.to_string())
+        .replace("__REFUSED__", &refused.to_string())
+}
+
+/// The C backend with the runtime's leak check, or `None` (with a message) without cc.
+fn c_backend() -> Option<CoreC> {
+    let (cc, mut flags) = cc_command();
+    let ok = Command::new(&cc)
+        .args(&flags)
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !ok {
+        eprintln!("skipping C: cannot start the C compiler `{}`", cc.display());
+        return None;
+    }
+    flags.push("-DEMELA_LEAK_CHECK".to_owned());
+    let flags: Vec<&str> = flags.iter().map(String::as_str).collect();
+    Some(CoreC::with_cc(cc, &flags))
+}
+
+/// The outcome of each test of `main` on `target`, by name.
+fn outcomes(main: &str, target: Target) -> Vec<(String, TestOutcome)> {
     let fs = MemoryFiles::new([("app/Pome.toml", ""), ("app/src/main.emel", main)]);
     let input = Input::resolve(&fs, Path::new("app")).unwrap();
-    let out_dir = std::env::temp_dir().join(format!("emela-driver-tcp-{}", std::process::id()));
+    let out_dir =
+        std::env::temp_dir().join(format!("emela-driver-tcp-{}-{target}", std::process::id()));
     let options = TestOptions {
         out_dir: out_dir.clone(),
         js_host: emela_driver::js_host_program(),
@@ -160,16 +196,28 @@ fn outcomes(main: &str) -> Vec<(String, TestOutcome)> {
         color: false,
     };
     let mut out = Vec::new();
-    let mut frontend = LowerTests::default().with_target(Target::Js);
-    let (analysis, report) = test(
-        &fs,
-        &input,
-        &mut frontend,
-        &mut CoreJs,
-        &options,
-        |_| {},
-        &mut out,
-    );
+    let mut frontend = LowerTests::default().with_target(target);
+    let (analysis, report) = match target {
+        Target::Js => test(
+            &fs,
+            &input,
+            &mut frontend,
+            &mut CoreJs,
+            &options,
+            |_| {},
+            &mut out,
+        ),
+        Target::Native => test(
+            &fs,
+            &input,
+            &mut frontend,
+            &mut c_backend().expect("checked by the caller"),
+            &options,
+            |_| {},
+            &mut out,
+        ),
+        Target::Wasm => unreachable!("the Tcp tests run js and native"),
+    };
     let _ = std::fs::remove_dir_all(&out_dir);
     assert!(
         analysis.diagnostics.is_empty(),
@@ -184,39 +232,8 @@ fn outcomes(main: &str) -> Vec<(String, TestOutcome)> {
         .collect()
 }
 
-#[test]
-fn system_tcp_on_js() {
-    let (mut tls, tls_port) = tls_server();
-    let results = outcomes(&source(tls_port));
-    drop(tls.stdin.take());
-    let _ = tls.wait();
-    let defects = [
-        (
-            "defect_read_max",
-            "Tcp.read was given max 0, which is less than 1",
-        ),
-        (
-            "defect_read_exact_negative",
-            "Tcp.read_exact was given n -1, which is negative",
-        ),
-        (
-            "defect_outside_the_with",
-            "a connection was used outside the with of the handler that opened it",
-        ),
-        (
-            "defect_another_handler",
-            "a connection was used outside the with of the handler that opened it",
-        ),
-        ("defect_two_reads", "two reads of a connection ran at once"),
-        (
-            "defect_upgrade_twice",
-            "Tcp.upgrade_tls was given a connection that is already TLS",
-        ),
-        (
-            "defect_upgrade_while_reading",
-            "Tcp.upgrade_tls was given a connection that is being read or written",
-        ),
-    ];
+/// Asserts that every test passed, except the named defects with their messages.
+fn assert_results(results: &[(String, TestOutcome)], defects: &[(&str, &str)]) {
     let wrong: Vec<_> = results
         .iter()
         .filter(
@@ -228,4 +245,70 @@ fn system_tcp_on_js() {
         .collect();
     assert_eq!(wrong, Vec::<&(String, TestOutcome)>::new());
     assert!(results.len() > defects.len());
+}
+
+const JS_DEFECTS: &[(&str, &str)] = &[
+    (
+        "defect_read_max",
+        "Tcp.read was given max 0, which is less than 1",
+    ),
+    (
+        "defect_read_exact_negative",
+        "Tcp.read_exact was given n -1, which is negative",
+    ),
+    (
+        "defect_outside_the_with",
+        "a connection was used outside the with of the handler that opened it",
+    ),
+    (
+        "defect_another_handler",
+        "a connection was used outside the with of the handler that opened it",
+    ),
+    ("defect_two_reads", "two reads of a connection ran at once"),
+    (
+        "defect_upgrade_twice",
+        "Tcp.upgrade_tls was given a connection that is already TLS",
+    ),
+    (
+        "defect_upgrade_while_reading",
+        "Tcp.upgrade_tls was given a connection that is being read or written",
+    ),
+];
+
+const NATIVE_DEFECTS: &[(&str, &str)] = &[
+    (
+        "defect_read_max",
+        "Tcp.read was given max 0, which is less than 1",
+    ),
+    (
+        "defect_read_exact_negative",
+        "Tcp.read_exact was given n -1, which is negative",
+    ),
+    (
+        "defect_outside_the_with",
+        "a connection was used outside the with of the handler that opened it",
+    ),
+    (
+        "defect_another_handler",
+        "a connection was used outside the with of the handler that opened it",
+    ),
+    ("defect_two_reads", "two reads of a connection ran at once"),
+];
+
+#[test]
+fn system_tcp_on_js() {
+    let (mut tls, tls_port) = tls_server();
+    let results = outcomes(&source(tls_port), Target::Js);
+    drop(tls.stdin.take());
+    let _ = tls.wait();
+    assert_results(&results, JS_DEFECTS);
+}
+
+#[test]
+fn system_tcp_on_native() {
+    if c_backend().is_none() {
+        return;
+    }
+    let results = outcomes(&native_source(), Target::Native);
+    assert_results(&results, NATIVE_DEFECTS);
 }
