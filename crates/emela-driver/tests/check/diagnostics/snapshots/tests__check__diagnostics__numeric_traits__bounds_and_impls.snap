@@ -1,0 +1,21 @@
+---
+source: crates/emela-driver/tests/check/diagnostics/numeric_traits.rs
+expression: "rendered(ENABLED,\nr#\"import Std.Numeric.{Num, Real}\n\ntype Fixed(raw: Int)\n\nimpl Fixed: Num {\n  fn zero() { Fixed(0) }\n  fn one() { Fixed(65536) }\n  fn add(self, other) { Fixed(self.raw + other.raw) }\n}\n\nfn half[A: Real](x: A) -> A {\n  x.div(Real.from_int(2))\n}\n\nfn main() {\n  dbg(half(3))\n  ()\n}\n\"#)"
+---
+error[E3301]: incomplete impl: missing methods `sub`, `mul`
+   ╭─[ src/main.emel:5:1 ]
+   │
+ 5 │ impl Fixed: Num {
+   │ ───────┬───────  
+   │        ╰───────── 
+───╯
+
+error[E3302]: type `Int` does not implement `Real`
+    ╭─[ src/main.emel:16:7 ]
+    │
+ 16 │   dbg(half(3))
+    │       ──┬─  
+    │         ╰─── 
+────╯
+
+2 errors

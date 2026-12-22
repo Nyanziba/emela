@@ -1,0 +1,102 @@
+# The traits that the numeric types share (`[api.std.numeric]`), for functions that work for every
+# type of number. The operators do not go through them. Experimental (`numeric-traits`).
+#
+# A trait function whose name is also in the module of a numeric type (`sin`, `sqrt`) does not take
+# `self`, so the method call `x.sin()` on a Float finds only `Float.sin` (`[type.rules]`).
+
+import Float.{PI}
+
+## A number that can be added, subtracted and multiplied.
+pub trait Num {
+  fn zero() -> Self
+  fn one() -> Self
+  fn add(self, other: Self) -> Self
+  fn sub(self, other: Self) -> Self
+  fn mul(self, other: Self) -> Self
+}
+
+## A number that also has negation, division, an order, the square root and the trigonometric
+## functions. An integer type does not satisfy it: convert with `Real.from_int` first.
+pub trait Real: Num {
+  fn from_int(n: Int) -> Self
+  fn from_float(x: Float) -> Self
+  fn neg(self) -> Self
+  fn div(self, other: Self) -> Self
+  ## `False` when either value is not a number.
+  fn less_than(self, other: Self) -> Bool
+  fn sqrt(x: Self) -> Self
+  fn sin(x: Self) -> Self
+  fn cos(x: Self) -> Self
+  fn tan(x: Self) -> Self
+  fn asin(x: Self) -> Self
+  fn acos(x: Self) -> Self
+  fn atan(x: Self) -> Self
+  ## The angle of the point `(x, y)`.
+  fn atan2(y: Self, x: Self) -> Self
+  fn pi() -> Self
+}
+
+impl Int: Num {
+  fn zero() { 0 }
+  fn one() { 1 }
+  fn add(self, other) { self + other }
+  fn sub(self, other) { self - other }
+  fn mul(self, other) { self * other }
+}
+
+impl Int64: Num {
+  fn zero() { 0 }
+  fn one() { 1 }
+  fn add(self, other) { self + other }
+  fn sub(self, other) { self - other }
+  fn mul(self, other) { self * other }
+}
+
+impl UInt8: Num {
+  fn zero() { 0 }
+  fn one() { 1 }
+  fn add(self, other) { self + other }
+  fn sub(self, other) { self - other }
+  fn mul(self, other) { self * other }
+}
+
+impl UInt: Num {
+  fn zero() { 0 }
+  fn one() { 1 }
+  fn add(self, other) { self + other }
+  fn sub(self, other) { self - other }
+  fn mul(self, other) { self * other }
+}
+
+impl UInt64: Num {
+  fn zero() { 0 }
+  fn one() { 1 }
+  fn add(self, other) { self + other }
+  fn sub(self, other) { self - other }
+  fn mul(self, other) { self * other }
+}
+
+impl Float: Num {
+  fn zero() { 0.0 }
+  fn one() { 1.0 }
+  fn add(self, other) { self + other }
+  fn sub(self, other) { self - other }
+  fn mul(self, other) { self * other }
+}
+
+impl Float: Real {
+  fn from_int(n) { Float.from_int(n) }
+  fn from_float(x) { x }
+  fn neg(self) { -self }
+  fn div(self, other) { self / other }
+  fn less_than(self, other) { self < other }
+  fn sqrt(x) { Float.sqrt(x) }
+  fn sin(x) { Float.sin(x) }
+  fn cos(x) { Float.cos(x) }
+  fn tan(x) { Float.tan(x) }
+  fn asin(x) { Float.asin(x) }
+  fn acos(x) { Float.acos(x) }
+  fn atan(x) { Float.atan(x) }
+  fn atan2(y, x) { Float.atan2(y, x) }
+  fn pi() { PI }
+}

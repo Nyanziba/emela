@@ -754,10 +754,7 @@ impl<'a> Resolver<'a> {
             let Some(target) = self.modules.lookup_from(module, &name) else {
                 continue;
             };
-            if let [single] = name.segments()
-                && self.modules.is_core(target)
-                && self.hidden_core_module(module, single)
-            {
+            if self.modules.is_core(target) && self.hidden_core_module(module, name.segments()) {
                 self.error(
                     module,
                     path.syntax().text_range(),
@@ -1001,12 +998,12 @@ impl<'a> Resolver<'a> {
         feature.is_some_and(|feature| !self.modules.has_feature(module, feature))
     }
 
-    /// Whether the bundled core module `name` is one that only `unsigned-int` provides, and
-    /// `module` does not enable it (`[intro.experimental]`).
-    fn hidden_core_module(&self, module: ModuleId, name: &str) -> bool {
-        crate::UNSIGNED_INT_MODULES.contains(&name)
-            && !self.modules.is_core(module)
-            && !self.modules.has_feature(module, crate::UNSIGNED_INT)
+    /// Whether the bundled module `name` is one that only an experimental feature provides, and
+    /// `module` does not enable it (`[intro.experimental]`, [`crate::experimental_module`]).
+    fn hidden_core_module(&self, module: ModuleId, name: &[SmolStr]) -> bool {
+        crate::experimental_module(name).is_some_and(|feature| {
+            !self.modules.is_core(module) && !self.modules.has_feature(module, feature)
+        })
     }
 
     /// The External of `module` if `name` is `External` in the type namespace.
@@ -1079,7 +1076,7 @@ impl<'a> Resolver<'a> {
             (None, None) => {
                 if let Some(core) = self
                     .core_module(name)
-                    .filter(|_| !self.hidden_core_module(module, name))
+                    .filter(|_| !self.hidden_core_module(module, std::slice::from_ref(name)))
                 {
                     Some(DotLeft::Module(ModRef::Source(core)))
                 } else if self.builtin_modules.contains(name) {
@@ -1131,8 +1128,8 @@ impl<'a> Resolver<'a> {
             self.modules
                 .iter()
                 .filter(|&(id, _)| self.modules.is_core(id))
-                .map(|(_, m)| m.name.last().clone())
-                .filter(|name| !self.hidden_core_module(module, name)),
+                .filter(|(_, m)| !self.hidden_core_module(module, m.name.segments()))
+                .map(|(_, m)| m.name.last().clone()),
         );
         candidates.extend(self.candidates(module, Ns::Type).into_iter().filter(|n| {
             self.lookup(module, Ns::Type, n)
@@ -1367,7 +1364,7 @@ impl<'a> Resolver<'a> {
         name: &SmolStr,
     ) -> Option<DefId> {
         if let Some(core) = self.core_module(name) {
-            if self.hidden_core_module(module, name) {
+            if self.hidden_core_module(module, std::slice::from_ref(name)) {
                 return None;
             }
             return self.scopes[core]

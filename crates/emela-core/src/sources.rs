@@ -44,6 +44,7 @@ const SOURCES: &[(&str, &str)] = &[
         "Std.Dynamic.Presence",
         include_str!("../lib/std/dynamic/presence.emel"),
     ),
+    ("Std.Numeric", include_str!("../lib/std/numeric.emel")),
     ("Std.Json", include_str!("../lib/std/json.emel")),
     ("Std.State", include_str!("../lib/std/state.emel")),
     ("Std.Console", include_str!("../lib/std/console.emel")),

@@ -1,0 +1,13 @@
+---
+source: crates/emela-driver/tests/check/diagnostics/numeric_traits.rs
+expression: "rendered(\"\", r#\"import Std.Numeric.{Num}\n\nfn main() {\n  ()\n}\n\"#)"
+---
+error[E2004]: undefined module `Std.Numeric`
+   ╭─[ src/main.emel:1:8 ]
+   │
+ 1 │ import Std.Numeric.{Num}
+   │        ─────┬─────  
+   │             ╰─────── 
+───╯
+
+1 error

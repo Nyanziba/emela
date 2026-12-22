@@ -7,6 +7,7 @@ use emela_driver::{Analysis, Frontend, Input, MemoryFiles, check};
 mod effects;
 mod exports;
 mod float_features;
+mod numeric_traits;
 mod operators;
 mod project;
 mod types;

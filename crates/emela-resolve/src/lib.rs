@@ -64,8 +64,21 @@ pub const FLOAT_MATH: &str = "float-math";
 /// not enable it ([`experimental_feature`]).
 pub const FLOAT_BITS: &str = "float-bits";
 
-/// The single-segment bundled core modules that only [`UNSIGNED_INT`] provides.
-pub const UNSIGNED_INT_MODULES: &[&str] = &["UInt8", "UInt", "UInt64"];
+/// The experimental feature of the traits that the numeric types share
+/// (`[intro.experimental]`, `[api.std.numeric]`). The module `Std.Numeric` is hidden from modules
+/// that do not enable it ([`experimental_module`]). The impls it holds are not names, so a value
+/// of a numeric type still satisfies a bound that another Pome wrote.
+pub const NUMERIC_TRAITS: &str = "numeric-traits";
+
+/// The experimental feature that provides the whole bundled module `name`, if only one does
+/// (`[intro.experimental]`). A module that does not enable the feature does not find it.
+pub fn experimental_module(name: &[SmolStr]) -> Option<&'static str> {
+    match name {
+        [m] if matches!(m.as_str(), "UInt8" | "UInt" | "UInt64") => Some(UNSIGNED_INT),
+        [s, m] if s == STD && m == "Numeric" => Some(NUMERIC_TRAITS),
+        _ => None,
+    }
+}
 
 /// The experimental feature that provides the definition `name` of the bundled core, if only one
 /// does (`[intro.experimental]`). `owner` is the name of the core module that declares it, or
