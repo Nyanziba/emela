@@ -10,6 +10,9 @@ pub enum Repr {
     I32,
     I64,
     F64,
+    /// binary32. Kept apart from [`Repr::F64`], so that a target with only a binary32 unit holds
+    /// and computes it there.
+    F32,
     /// A reference to a heap value or a host value.
     Ref,
     /// No value: `()` and `Never`. No variable has it; a function returning it returns nothing.
@@ -22,6 +25,7 @@ impl Repr {
             Repr::I32 => "i32",
             Repr::I64 => "i64",
             Repr::F64 => "f64",
+            Repr::F32 => "f32",
             Repr::Ref => "ref",
             Repr::Void => "void",
         }
@@ -36,7 +40,7 @@ impl std::fmt::Display for Repr {
 
 /// The representation of a value of the Core type.
 ///
-/// - Int, UInt8, UInt, Bool → `i32`; Int64, UInt64 → `i64`; Float → `f64`; `()`, Never → none.
+/// - Int, UInt8, UInt, Bool → `i32`; Int64, UInt64 → `i64`; Float → `f64`; Float32 → `f32`; `()`, Never → none.
 ///   An unsigned value is held as its bits (UInt 4294967295 is the `i32` -1); the operations of
 ///   [`PrimTy::U8`], [`PrimTy::U32`] and [`PrimTy::U64`] read them as unsigned
 /// - String, Bytes, List, Array, tuples, functions, handlers, evidence tables, cells, fiber scopes, Any → `ref`
@@ -51,6 +55,7 @@ pub fn repr_of(core: &emela_core::Module, ty: TypeId) -> Repr {
         Type::Int | Type::UInt8 | Type::UInt | Type::Bool => Repr::I32,
         Type::Int64 | Type::UInt64 => Repr::I64,
         Type::Float => Repr::F64,
+        Type::Float32 => Repr::F32,
         // A set type argument (`Type::Set`) is not the type of a value.
         Type::Unit | Type::Never | Type::Set(_) => Repr::Void,
         Type::Enum(id, _) => enum_repr(core, *id),

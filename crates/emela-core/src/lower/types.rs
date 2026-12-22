@@ -131,6 +131,7 @@ impl<'a> Lowerer<'a> {
                     Prim::UInt => TypeId::UINT,
                     Prim::UInt64 => TypeId::UINT64,
                     Prim::Float => TypeId::FLOAT,
+                    Prim::Float32 => TypeId::FLOAT32,
                     Prim::Bool => TypeId::BOOL,
                     Prim::String => TypeId::STRING,
                     Prim::Unit => TypeId::UNIT,

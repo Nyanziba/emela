@@ -445,6 +445,9 @@ impl<'m> Builder<'m> {
                         Repr::F64 => {
                             ins.f64_store(mem(0, 8));
                         }
+                        Repr::F32 => {
+                            ins.f32_store(mem(0, 4));
+                        }
                         Repr::Void => {}
                     }
                     // A defect from `f` (nobody wrote it into the type) ends the loop where it
@@ -531,6 +534,11 @@ impl<'m> Builder<'m> {
                         self.operand(cx, ins, &args[2]);
                         ins.i64_reinterpret_f64();
                     }
+                    Repr::F32 => {
+                        self.operand(cx, ins, &args[2]);
+                        ins.i32_reinterpret_f32();
+                        ins.i64_extend_i32_u();
+                    }
                     Repr::Void => {
                         ins.i64_const(0);
                     }
@@ -560,6 +568,7 @@ impl<'m> Builder<'m> {
                 self.assign(cx, ins, dst, Repr::Ref);
             }
             FloatParse => self.option_call(cx, ins, dst, args, "float_parse"),
+            Float32Parse => self.option_call(cx, ins, dst, args, "float32_parse"),
             FloatSqrt => {
                 self.operand(cx, ins, &args[0]);
                 ins.f64_sqrt();
@@ -587,13 +596,18 @@ impl<'m> Builder<'m> {
                 ins.f64_promote_f32();
                 self.assign(cx, ins, dst, Repr::F64);
             }
-            FloatFloor | FloatCeil | FloatRound | FloatTruncate => {
+            FloatFloor | FloatCeil | FloatRound | FloatTruncate | Float32Floor | Float32Ceil
+            | Float32Round | Float32Truncate => {
                 self.operand(cx, ins, &args[0]);
                 let name = match op {
                     FloatFloor => "float_floor",
                     FloatCeil => "float_ceil",
                     FloatRound => "float_round",
-                    _ => "float_truncate",
+                    FloatTruncate => "float_truncate",
+                    Float32Floor => "float32_floor",
+                    Float32Ceil => "float32_ceil",
+                    Float32Round => "float32_round",
+                    _ => "float32_truncate",
                 };
                 let f = self.rt(name);
                 ins.call(f);
@@ -865,6 +879,27 @@ impl<'m> Builder<'m> {
                 ins.f64_convert_i32_s();
                 self.assign(cx, ins, dst, Repr::F64);
             }
+            Float32ToString => {
+                self.operand(cx, ins, &args[0]);
+                let f = self.rt("float32_to_string");
+                ins.call(f);
+                self.assign(cx, ins, dst, Repr::Ref);
+            }
+            Float32FromFloat => {
+                self.operand(cx, ins, &args[0]);
+                ins.f32_demote_f64();
+                self.assign(cx, ins, dst, Repr::F32);
+            }
+            Float32ToFloat => {
+                self.operand(cx, ins, &args[0]);
+                ins.f64_promote_f32();
+                self.assign(cx, ins, dst, Repr::F64);
+            }
+            Float32FromInt => {
+                self.operand(cx, ins, &args[0]);
+                ins.f32_convert_i32_s();
+                self.assign(cx, ins, dst, Repr::F32);
+            }
             CellNew => {
                 let Some(d) = dst else { return };
                 let content = args
@@ -913,6 +948,9 @@ impl<'m> Builder<'m> {
                         }
                         Repr::F64 => {
                             ins.f64_load(mem(HDR, 8));
+                        }
+                        Repr::F32 => {
+                            ins.f32_load(mem(HDR, 4));
                         }
                         Repr::Void => {}
                     }
@@ -1120,6 +1158,9 @@ impl<'m> Builder<'m> {
             }
             Repr::F64 => {
                 ins.f64_load(mem(0, 8));
+            }
+            Repr::F32 => {
+                ins.f32_load(mem(0, 4));
             }
             // `dup` consumes the reference and returns nothing, so the loaded reference is kept
             // in a scratch local: dup it, then push it again.

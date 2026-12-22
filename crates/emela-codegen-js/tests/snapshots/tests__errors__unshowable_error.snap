@@ -2087,9 +2087,9 @@ function $ulshr(a, by) {
 }
 
 // Float to Int. A defect if the rounded result is out of Int range or NaN. `| 0` turns -0 into 0.
-function $ftoi(x, r) {
+function $ftoi(x, r, show = $showFloat) {
   if (!(r >= -2147483648 && r <= 2147483647)) {
-    throw new $Defect(`cannot convert ${$showFloat(x)} to Int`);
+    throw new $Defect(`cannot convert ${show(x)} to Int`);
   }
   return r | 0;
 }
@@ -2109,6 +2109,68 @@ function $fround(x) {
 
 function $ftrunc(x) {
   return $ftoi(x, Math.trunc(x));
+}
+
+// ---- Float32 (`[api.float32]`) ----
+// A Float32 is a JS number whose value is a binary32.
+
+function $toFloat32(x) {
+  return Math.fround(x);
+}
+
+function $fromFloat32(x) {
+  return x;
+}
+
+function $sfloor(x) {
+  return $ftoi(x, Math.floor(x), $showFloat32);
+}
+
+function $sceil(x) {
+  return $ftoi(x, Math.ceil(x), $showFloat32);
+}
+
+function $sround(x) {
+  return $ftoi(x, x < 0 ? -Math.round(-x) : Math.round(x), $showFloat32);
+}
+
+function $strunc(x) {
+  return $ftoi(x, Math.trunc(x), $showFloat32);
+}
+
+// The binary32 nearest to the decimal `s` (one of the forms of `Float.parse`), ties to even.
+// `Number(s)` rounds to a binary64 first. That changes the result only if it lands on the midpoint
+// of two binary32 values while `s` is not that midpoint, so only then is `s` compared exactly.
+function $readFloat32(s) {
+  const y = Number(s);
+  const r = Math.fround(y);
+  if (r === y || Number.isNaN(y) || !Number.isFinite(y)) return r;
+  // The midpoint above the largest finite value rounds to infinity.
+  const other = Number.isFinite(r) ? r + 2 * (y - r) : Math.sign(y) * 3.4028234663852886e38;
+  if (Number.isFinite(r) ? Math.fround(other) !== other : Math.abs(y) !== 3.4028235677973366e38) {
+    return r;
+  }
+  const side = $compareDecimal(s, Math.abs(y));
+  if (side === 0) return r;
+  return side > 0 === Math.abs(r) > Math.abs(other) ? r : other;
+}
+
+// The sign of the exact difference of the magnitude of the decimal `s` and `y` (positive, finite).
+function $compareDecimal(s, y) {
+  const [, int, frac = "", exp = "0"] = /^[+-]?([0-9]+)(?:\.([0-9]+))?(?:[eE]([+-]?[0-9]+))?$/.exec(s);
+  let a = BigInt(int + frac);
+  const e = Number(exp) - frac.length;
+  // `y` as an integer times a power of two.
+  let k = 0;
+  while (!Number.isInteger(y)) {
+    y *= 2;
+    k++;
+  }
+  let b = BigInt(y);
+  a <<= BigInt(k);
+  if (e >= 0) a *= 10n ** BigInt(e);
+  else b *= 10n ** BigInt(-e);
+  return a > b ? 1 : a < b ? -1 : 0;
 }
 
 // Correctly rounded square root (`[api.float]`, experimental `float-math`).
@@ -2257,6 +2319,32 @@ function $ulparse(s) {
 function $fparse(s) {
   if (!/^[+-]?([0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?|Infinity)$|^NaN$/.test(s)) return $None;
   return { $tag: 0, $0: Number(s) };
+}
+
+// `Float32.parse`: the same forms, rounded once to a binary32.
+function $sparse(s) {
+  const x = $fparse(s);
+  return x === $None ? x : { $tag: 0, $0: $readFloat32(s) };
+}
+
+// The shortest digits that read back as the same Float32, laid out like a Float. Of the decimals
+// with the same number of digits the nearest is taken, and of two equally near the one with an even
+// last digit. A power of two has a neighbour below at half the distance, so the nearest decimal,
+// if it is below, can miss while the next one up reads back.
+function $showFloat32(x) {
+  if (x === 0 || !Number.isFinite(x)) return $showFloat(x);
+  const sign = x < 0 ? "-" : "";
+  const a = Math.abs(x);
+  for (let p = 1; p <= 9; p++) {
+    const [digits, exp] = a.toExponential(p - 1).split("e");
+    const n = Number(digits.replace(".", ""));
+    const text = (n) => `${n}e${Number(exp) - (p - 1)}`;
+    // On a tie `toExponential` takes the larger.
+    const tie = n % 2 === 1 && $compareDecimal(`${10 * n - 5}e${Number(exp) - p}`, a) === 0;
+    for (const m of tie ? [n - 1, n] : [n, n + 1]) {
+      if ($readFloat32(text(m)) === a) return sign + $showFloat(Number(text(m)));
+    }
+  }
 }
 
 // A finite Float with an integral value gets a decimal point, like `1.0`, so it can be told apart from an Int.

@@ -1,0 +1,104 @@
+# Functions on Float32 (IEEE 754 binary32). Experimental (`single-precision`): the type and this module are
+# hidden unless the feature is enabled.
+#
+# Every operation rounds its result to a binary32 with roundTiesToEven, on every target
+# (`[target.number]`). Converting to Int is a defect if the result is NaN, ±Infinity or outside the
+# range of Int.
+#
+# `parse` is written in Emela over the private builtin `parse_or_none`, since a builtin cannot
+# fail.
+
+## The Float32 nearest to `x`, with ties to even. A value beyond the largest Float32 becomes
+## `Infinity` or `-Infinity`.
+@intrinsic
+pub fn from_float(x: Float) -> Float32
+
+## The same value as a Float. Every Float32 is exactly representable as a Float.
+@intrinsic
+pub fn to_float(x: Float32) -> Float
+
+## The Float32 nearest to `n`, with ties to even. Exact if the magnitude of `n` is at most 2^24.
+@intrinsic
+pub fn from_int(n: Int) -> Float32
+
+## Reads a decimal number in the forms that `Float.parse` reads, and rounds it once: the result is
+## the Float32 nearest to the digits. Fails with `ParseError` otherwise.
+pub fn parse(s: String) -> Float32 fails ParseError {
+  parse_or_none(s) match {
+    Some(x) -> x
+    None    -> fail ParseError(input: s)
+  }
+}
+
+@intrinsic
+fn parse_or_none(s: String) -> Option[Float32]
+
+## The shortest digits that round-trip as a Float32: `Float32.from_float(0.1)` is `0.1`. Written
+## like a Float, with a `.0` suffix on a finite integral value (`[trait.builtin]`).
+@intrinsic
+pub fn to_string(x: Float32) -> String
+
+## Rounds toward negative infinity.
+@intrinsic
+pub fn floor(x: Float32) -> Int
+
+## Rounds toward positive infinity.
+@intrinsic
+pub fn ceil(x: Float32) -> Int
+
+## Rounds to the nearest integer, with ties away from zero (`2.5` is 3, `-2.5` is -3).
+@intrinsic
+pub fn round(x: Float32) -> Int
+
+## Rounds toward zero.
+@intrinsic
+pub fn truncate(x: Float32) -> Int
+
+## True only for NaN, the only Float32 unequal to itself under IEEE comparison.
+pub fn is_nan(x: Float32) -> Bool {
+  x != x
+}
+
+## Orders NaN after all other values, with all NaNs comparing Equal.
+## Positive and negative zero compare Equal. Unlike `==`, two NaNs compare Equal here.
+pub fn compare(a: Float32, b: Float32) -> Ordering {
+  (is_nan(a), is_nan(b)) match {
+    (True, True) -> Equal
+    (True, _)    -> Greater
+    (_, True)    -> Less
+    (False, False) -> {
+      if a < b {
+        Less
+      } else if a > b {
+        Greater
+      } else {
+        Equal
+      }
+    }
+  }
+}
+
+## Returns the larger value under `compare`; either NaN makes the result NaN.
+## Returns `a` on Equal, preserving its sign when the arguments are signed zeros.
+pub fn max(a: Float32, b: Float32) -> Float32 {
+  compare(a, b) match {
+    Less    -> b
+    Greater -> a
+    Equal   -> a
+  }
+}
+
+## Returns the smaller value under `compare`; a single NaN selects the other value.
+## Returns `a` on Equal, including two NaNs or signed zeros.
+pub fn min(a: Float32, b: Float32) -> Float32 {
+  compare(a, b) match {
+    Less    -> a
+    Greater -> b
+    Equal   -> a
+  }
+}
+
+## Absolute value, mapping either signed zero to positive zero and leaving NaN unchanged.
+pub fn abs(x: Float32) -> Float32 {
+  if x == 0.0 { 0.0 } else if x < 0.0 { -x } else { x }
+}

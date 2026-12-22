@@ -666,6 +666,7 @@ pub(crate) fn type_name(m: &Module, types: &TypeTable, ty: TypeId) -> String {
         Type::UInt => "UInt".into(),
         Type::UInt64 => "UInt64".into(),
         Type::Float => "Float".into(),
+        Type::Float32 => "Float32".into(),
         Type::Bool => "Bool".into(),
         Type::String => "String".into(),
         Type::Bytes => "Bytes".into(),
@@ -724,8 +725,8 @@ fn param_name(i: usize) -> String {
     char::from(b'A' + i as u8).to_string()
 }
 
-/// Int64 gets an `i64` suffix and the unsigned types `u8`, `u32` and `u64`, and Float always has
-/// a decimal point or exponent. Bool is an IR builtin, so it prints as `true`, not Emela's `True`.
+/// Int64 gets an `i64` suffix and the unsigned types `u8`, `u32` and `u64`, Float always has a
+/// decimal point or exponent, and Float32 also gets an `f32` suffix. Bool is an IR builtin, so it prints as `true`, not Emela's `True`.
 fn lit_text(lit: &Lit) -> String {
     match lit {
         Lit::Int(n) => n.to_string(),
@@ -734,6 +735,7 @@ fn lit_text(lit: &Lit) -> String {
         Lit::UInt(n) => format!("{n}u32"),
         Lit::UInt64(n) => format!("{n}u64"),
         Lit::Float(x) => format!("{x:?}"),
+        Lit::Float32(x) => format!("{x:?}f32"),
         Lit::Bool(b) => b.to_string(),
         Lit::String(s) => format!("{s:?}"),
         Lit::Unit => "()".into(),
@@ -766,6 +768,7 @@ fn op_ty(ty: OpTy) -> &'static str {
         OpTy::UInt => "UInt",
         OpTy::UInt64 => "UInt64",
         OpTy::Float => "Float",
+        OpTy::Float32 => "Float32",
         OpTy::Bool => "Bool",
         OpTy::String => "String",
         OpTy::Structural => "Structural",

@@ -114,7 +114,12 @@ fn remove_invariant(
             let copyable = match init {
                 Expr::Var(x) => owners.of_local(*x) == depth,
                 Expr::Lit(
-                    Lit::Int(_) | Lit::Int64(_) | Lit::Bool(_) | Lit::Unit | Lit::Float(_),
+                    Lit::Int(_)
+                    | Lit::Int64(_)
+                    | Lit::Bool(_)
+                    | Lit::Unit
+                    | Lit::Float(_)
+                    | Lit::Float32(_),
                 ) => true,
                 _ => false,
             };

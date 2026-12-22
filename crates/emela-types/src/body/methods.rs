@@ -59,7 +59,7 @@ impl BodyInfer<'_> {
         name: &Label,
         call: bool,
     ) -> Dot {
-        let base_ty = self.ctx.shallow_resolve(base_ty);
+        let base_ty = self.ctx.known_head(base_ty);
         match &base_ty {
             Ty::Cap(tags, _) => return Dot::Value(self.infer_op(expr, base, tags, name)),
             Ty::Error | Ty::Never => return Dot::Value(Ty::Error),

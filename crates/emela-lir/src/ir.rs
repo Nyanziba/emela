@@ -455,6 +455,7 @@ pub enum Const {
     Int(i32),
     Int64(i64),
     Float(f64),
+    Float32(f32),
     Bool(bool),
     String(String),
     /// The placeholder for `()` in a slot of a container: a constructor field, a tuple element, a
@@ -471,6 +472,7 @@ impl PartialEq for Const {
             (Const::Int(a), Const::Int(b)) => a == b,
             (Const::Int64(a), Const::Int64(b)) => a == b,
             (Const::Float(a), Const::Float(b)) => a.to_bits() == b.to_bits(),
+            (Const::Float32(a), Const::Float32(b)) => a.to_bits() == b.to_bits(),
             (Const::Bool(a), Const::Bool(b)) => a == b,
             (Const::String(a), Const::String(b)) => a == b,
             (Const::Unit, Const::Unit) => true,
@@ -485,6 +487,7 @@ impl Const {
             Const::Int(_) | Const::Bool(_) => Repr::I32,
             Const::Int64(_) => Repr::I64,
             Const::Float(_) => Repr::F64,
+            Const::Float32(_) => Repr::F32,
             Const::String(_) => Repr::Ref,
             Const::Unit => Repr::Void,
         }
@@ -932,6 +935,7 @@ pub enum PrimTy {
     /// `%` and the comparisons are unsigned.
     U64,
     F64,
+    F32,
     String,
 }
 
@@ -941,6 +945,7 @@ impl PrimTy {
             PrimTy::I32 | PrimTy::U8 | PrimTy::U32 => Repr::I32,
             PrimTy::I64 | PrimTy::U64 => Repr::I64,
             PrimTy::F64 => Repr::F64,
+            PrimTy::F32 => Repr::F32,
             PrimTy::String => Repr::Ref,
         }
     }
@@ -953,6 +958,7 @@ impl PrimTy {
             PrimTy::U32 => "u32",
             PrimTy::U64 => "u64",
             PrimTy::F64 => "f64",
+            PrimTy::F32 => "f32",
             PrimTy::String => "string",
         }
     }

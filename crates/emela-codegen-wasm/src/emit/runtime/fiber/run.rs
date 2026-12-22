@@ -29,6 +29,10 @@ pub(super) fn thunk(b: &mut Builder<'_>, ins: &mut InstructionSink, ret: Repr, a
         Repr::F64 => {
             ins.i64_reinterpret_f64();
         }
+        Repr::F32 => {
+            ins.i32_reinterpret_f32();
+            ins.i64_extend_i32_u();
+        }
         Repr::Void => {
             ins.i64_const(0);
         }

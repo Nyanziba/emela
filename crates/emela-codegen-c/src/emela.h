@@ -73,6 +73,7 @@ void em_complete_uint8(em_task *task, uint8_t value);
 void em_complete_uint(em_task *task, uint32_t value);
 void em_complete_uint64(em_task *task, uint64_t value);
 void em_complete_float(em_task *task, double value);
+void em_complete_float32(em_task *task, float value);
 void em_complete_bool(em_task *task, bool value);
 /* `value` is a NUL-terminated UTF-8 string allocated with `malloc`; the runtime copies and frees
  * it (invalid UTF-8 becomes U+FFFD; NULL is a defect). */

@@ -489,7 +489,7 @@ impl Emitter<'_> {
                 match (op, ty) {
                     (UnOp::Neg, OpTy::Int) => format!("((-{v}) | 0)"),
                     (UnOp::Neg, OpTy::Int64) => format!("BigInt.asIntN(64, -{v})"),
-                    (UnOp::Neg, OpTy::Float) => format!("(-{v})"),
+                    (UnOp::Neg, OpTy::Float | OpTy::Float32) => format!("(-{v})"),
                     (UnOp::Not, OpTy::Bool) => format!("(!{v})"),
                     _ => panic!("invalid IR: unary {op:?} cannot be applied to {ty:?}"),
                 }
@@ -636,6 +636,7 @@ impl Emitter<'_> {
             Type::Int | Type::UInt8 | Type::UInt => self.rt("$showInt").to_owned(),
             Type::Int64 | Type::UInt64 => self.rt("$showInt64").to_owned(),
             Type::Float => self.rt("$showFloat").to_owned(),
+            Type::Float32 => self.rt("$showFloat32").to_owned(),
             Type::Bool => self.rt("$showBool").to_owned(),
             Type::String => self.rt("$showString").to_owned(),
             // Monomorphization shows a Bytes through its written Show impl; this is the same text.
@@ -803,7 +804,14 @@ impl Emitter<'_> {
             (OpTy::Float, BinOp::Sub) => cmp("-"),
             (OpTy::Float, BinOp::Mul) => cmp("*"),
             (OpTy::Float, BinOp::Div) => cmp("/"),
-            (OpTy::Float, BinOp::Rem) => cmp("%"),
+            // A Float32 is a number that is a binary32. Each operation rounds to one: rounding the
+            // binary64 result again gives the same as rounding once (53 >= 2 * 24 + 2). The
+            // remainder is exact.
+            (OpTy::Float32, BinOp::Add) => format!("Math.fround({a} + {b})"),
+            (OpTy::Float32, BinOp::Sub) => format!("Math.fround({a} - {b})"),
+            (OpTy::Float32, BinOp::Mul) => format!("Math.fround({a} * {b})"),
+            (OpTy::Float32, BinOp::Div) => format!("Math.fround({a} / {b})"),
+            (OpTy::Float | OpTy::Float32, BinOp::Rem) => cmp("%"),
             (OpTy::Structural, BinOp::Eq) => format!("{}({a}, {b})", self.rt("$eq")),
             (OpTy::Structural, BinOp::Ne) => format!("(!{}({a}, {b}))", self.rt("$eq")),
             (OpTy::String, BinOp::Eq) => cmp("==="),
@@ -818,6 +826,7 @@ impl Emitter<'_> {
                 | OpTy::UInt
                 | OpTy::UInt64
                 | OpTy::Float
+                | OpTy::Float32
                 | OpTy::Bool,
                 BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge,
             ) => cmp(cmp_op(op)),
@@ -1211,6 +1220,8 @@ fn lit_js(lit: &Lit) -> String {
         Lit::UInt8(n) => n.to_string(),
         Lit::UInt(n) => n.to_string(),
         Lit::UInt64(n) => format!("{n}n"),
+        // The digits of the binary64 of the same value: those of the binary32 are not enough here.
+        Lit::Float32(x) => lit_js(&Lit::Float(f64::from(*x))),
         Lit::Float(x) if x.is_nan() => "NaN".to_owned(),
         Lit::Float(x) if x.is_infinite() => {
             if *x > 0.0 {

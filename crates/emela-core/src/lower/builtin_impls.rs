@@ -20,7 +20,7 @@ use crate::ir::{
     PreludeTraits, StrPart, Type, TypeId,
 };
 
-/// The primitive types with their operand types and names. Float is not Ord.
+/// The primitive types with their operand types and names. Float and Float32 are not Ord.
 const PRIMS: &[(TypeId, OpTy, &str)] = &[
     (TypeId::INT, OpTy::Int, "Int"),
     (TypeId::INT64, OpTy::Int64, "Int64"),
@@ -28,6 +28,7 @@ const PRIMS: &[(TypeId, OpTy, &str)] = &[
     (TypeId::UINT, OpTy::UInt, "UInt"),
     (TypeId::UINT64, OpTy::UInt64, "UInt64"),
     (TypeId::FLOAT, OpTy::Float, "Float"),
+    (TypeId::FLOAT32, OpTy::Float32, "Float32"),
     (TypeId::BOOL, OpTy::Bool, "Bool"),
     (TypeId::STRING, OpTy::String, "String"),
 ];
@@ -58,7 +59,7 @@ pub(super) fn add(m: &mut Module, fns: &PreludeTraits) {
     if let Some(compare) = fns.compare {
         let ordering = b.m.functions[compare].ret;
         for &(ty, op, name) in PRIMS {
-            if ty != TypeId::FLOAT {
+            if ty != TypeId::FLOAT && ty != TypeId::FLOAT32 {
                 let f = b.prim_compare(ordering, ty, op, name);
                 b.register(compare, ty, f);
             }

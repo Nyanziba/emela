@@ -356,7 +356,10 @@ fn fits_function(
             return None;
         }
         // A reference capture would move ownership; see the module documentation.
-        if !matches!(repr_of(&m.core, ty), Repr::I32 | Repr::I64 | Repr::F64) {
+        if !matches!(
+            repr_of(&m.core, ty),
+            Repr::I32 | Repr::I64 | Repr::F64 | Repr::F32
+        ) {
             return None;
         }
     }

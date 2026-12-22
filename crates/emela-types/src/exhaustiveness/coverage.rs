@@ -132,7 +132,7 @@ impl Shapes<'_> {
         let shape = self.shape(ty);
         match (&program.pats[pat].kind, shape) {
             (PatKind::Wild | PatKind::Bind(_) | PatKind::Missing, _) => Pat::Wild,
-            (PatKind::Lit(lit), TyShape::Opaque) => Pat::Lit(lit_value(lit, false)),
+            (PatKind::Lit(lit), TyShape::Opaque) => Pat::Lit(lit_value(lit, ty, false)),
             (PatKind::Const(Res::Def(def)), _) => match self.const_pat(*def, ty, &mut Vec::new()) {
                 Some(p) => p,
                 None => {
@@ -238,7 +238,7 @@ impl Shapes<'_> {
     fn value_pat(&self, expr: ExprId, ty: &Ty, seen: &mut Vec<DefId>) -> Option<Pat> {
         let program = self.program;
         match (&program.exprs[expr].kind, self.shape(ty)) {
-            (ExprKind::Lit(lit), TyShape::Opaque) => Some(Pat::Lit(lit_value(lit, false))),
+            (ExprKind::Lit(lit), TyShape::Opaque) => Some(Pat::Lit(lit_value(lit, ty, false))),
             (
                 ExprKind::Unary {
                     op: UnaryOp::Neg,
@@ -247,7 +247,7 @@ impl Shapes<'_> {
                 TyShape::Opaque,
             ) => match &program.exprs[*operand].kind {
                 ExprKind::Lit(lit @ (Literal::Int(_) | Literal::Float(_))) => {
-                    Some(Pat::Lit(lit_value(lit, true)))
+                    Some(Pat::Lit(lit_value(lit, ty, true)))
                 }
                 _ => None,
             },
@@ -332,7 +332,7 @@ impl Shapes<'_> {
 /// `negative` is for a const's unary minus; a pattern's literal carries its own `-` in its text
 /// (spec 6.5). The value is read with `int_literal_value`, the same function the range check and
 /// lowering use, so the three agree.
-fn lit_value(lit: &Literal, negative: bool) -> Lit {
+fn lit_value(lit: &Literal, ty: &Ty, negative: bool) -> Lit {
     match lit {
         Literal::Int(text) => {
             let n = int_literal_value(text).map(|n| if negative { -n } else { n });
@@ -341,7 +341,12 @@ fn lit_value(lit: &Literal, negative: bool) -> Lit {
                 None => Lit::Str(SmolStr::new(format!("\u{0}int {text}"))),
             }
         }
-        Literal::Float(text) => match text.parse::<f64>() {
+        // Two texts can be the same Float32 and different Floats.
+        Literal::Float(text) => match if matches!(ty, Ty::Prim(Prim::Float32)) {
+            text.parse::<f32>().map(f64::from)
+        } else {
+            text.parse::<f64>()
+        } {
             Ok(x) => Lit::Float(if negative { -x } else { x }),
             Err(_) => Lit::Str(SmolStr::new(format!("\u{0}float {text}"))),
         },

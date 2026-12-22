@@ -1813,8 +1813,8 @@ impl<'a> BodyInfer<'a> {
         }
     }
 
-    /// Integers get a type variable bindable only to an integer type, decided by context
-    /// (`[lex.literal]`).
+    /// Integers get a type variable bindable only to an integer type, and floating-point numbers
+    /// one bindable only to a floating-point type, decided by context (`[lex.literal]`).
     fn lit_ty(&mut self, lit: &Literal, span: Span) -> Ty {
         match lit {
             Literal::Int(text) => {
@@ -1827,7 +1827,16 @@ impl<'a> BodyInfer<'a> {
                 });
                 ty
             }
-            Literal::Float(_) => Ty::FLOAT,
+            Literal::Float(_) => {
+                let ty = self.ctx.new_float_var();
+                self.numbers.push(NumConstraint {
+                    ty: ty.clone(),
+                    span,
+                    kind: NumKind::Float,
+                    literal: None,
+                });
+                ty
+            }
             Literal::String(_) => Ty::STRING,
         }
     }
@@ -1852,6 +1861,10 @@ impl<'a> BodyInfer<'a> {
     fn check_numbers(&mut self) {
         for c in std::mem::take(&mut self.numbers) {
             let ty = match self.ctx.shallow_resolve(&c.ty) {
+                Ty::Var(v) if self.ctx.is_float_var(v) => {
+                    let _ = self.ctx.unify(&Ty::FLOAT, &c.ty);
+                    Ty::FLOAT
+                }
                 Ty::Var(_) => {
                     // A number constrained to nothing is Int; unification always succeeds.
                     let _ = self.ctx.unify(&Ty::INT, &c.ty);
@@ -1868,8 +1881,9 @@ impl<'a> BodyInfer<'a> {
                     });
                     continue;
                 }
+                (Ty::Prim(p), NumKind::Float) => p.is_float(),
                 (Ty::Prim(p), _) if p.is_integer() => true,
-                (Ty::Prim(Prim::Float), NumKind::Numeric | NumKind::Negate) => true,
+                (Ty::Prim(p), NumKind::Numeric | NumKind::Negate) if p.is_float() => true,
                 _ => false,
             };
             if !ok {
@@ -1934,9 +1948,11 @@ struct NumConstraint {
 enum NumKind {
     /// An integer type, for integer literals.
     Integer,
-    /// An integer type or Float, for arithmetic operators.
+    /// Float or Float32, for floating-point literals.
+    Float,
+    /// An integer or floating-point type, for arithmetic operators.
     Numeric,
-    /// Int, Int64 or Float, for unary minus (`[fn.operator]`).
+    /// Int, Int64, Float or Float32, for unary minus (`[fn.operator]`).
     Negate,
 }
 

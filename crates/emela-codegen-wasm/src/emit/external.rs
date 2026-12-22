@@ -58,6 +58,7 @@ impl<'m> Builder<'m> {
             Type::Int | Type::UInt8 | Type::UInt | Type::Bool => ValType::I32,
             Type::Int64 | Type::UInt64 => ValType::I64,
             Type::Float => ValType::F64,
+            Type::Float32 => ValType::F32,
             _ => return None,
         })
     }

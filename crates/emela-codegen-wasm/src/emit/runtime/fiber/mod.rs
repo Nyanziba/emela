@@ -41,6 +41,7 @@ mod queue;
 mod run;
 pub(super) mod sched;
 mod scope;
+pub(super) mod single;
 mod sleep;
 mod strand;
 mod wait;
@@ -768,6 +769,8 @@ pub(crate) fn prepare(b: &mut Builder<'_>) {
         refs: vec![false, false, true, true, false, false, true, false],
         stride: 0,
     });
+    // One thunk per representation, in the order of `repr_code`; Float32 is the last.
+    let reprs = if b.has_f32() { 6 } else { 5 };
     let mut call_index = 0;
     for name in [
         "fb_call_void",
@@ -775,7 +778,11 @@ pub(crate) fn prepare(b: &mut Builder<'_>) {
         "fb_call_i64",
         "fb_call_f64",
         "fb_call_ref",
-    ] {
+        "fb_call_f32",
+    ]
+    .into_iter()
+    .take(reprs)
+    {
         let index = b.rt(name);
         call_index += 1;
         let _ = index;
@@ -788,11 +795,15 @@ pub(crate) fn prepare(b: &mut Builder<'_>) {
         "fb_call1_i64",
         "fb_call1_f64",
         "fb_call1_ref",
-    ] {
+        "fb_call1_f32",
+    ]
+    .into_iter()
+    .take(reprs)
+    {
         let index = b.rt(name);
         b.table_funcs.push(index);
     }
-    let call1_table = b.table_funcs.len() as u32 - 5;
+    let call1_table = b.table_funcs.len() as u32 - reprs as u32;
     for name in ["fb_scope_body_resume", "fb_scope_close_resume"] {
         let index = b.rt(name);
         b.table_funcs.push(index);

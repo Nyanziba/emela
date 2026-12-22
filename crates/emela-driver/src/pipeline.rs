@@ -792,6 +792,7 @@ mod tests {
             ("UInt8", "core/uint8.emel"),
             ("UInt", "core/uint.emel"),
             ("UInt64", "core/uint64.emel"),
+            ("Float32", "core/float32.emel"),
             ("Std.FileSystem", "std/file_system.emel"),
             ("Std.Dynamic.Number", "std/dynamic/number.emel"),
         ] {

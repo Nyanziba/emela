@@ -79,7 +79,10 @@ pub enum Prim {
     UInt,
     /// 64-bit unsigned.
     UInt64,
+    /// binary64.
     Float,
+    /// binary32.
+    Float32,
     Bool,
     String,
     /// `()`．
@@ -95,6 +98,7 @@ impl Prim {
             Prim::UInt => "UInt",
             Prim::UInt64 => "UInt64",
             Prim::Float => "Float",
+            Prim::Float32 => "Float32",
             Prim::Bool => "Bool",
             Prim::String => "String",
             Prim::Unit => "()",
@@ -107,6 +111,12 @@ impl Prim {
             self,
             Prim::Int | Prim::Int64 | Prim::UInt8 | Prim::UInt | Prim::UInt64
         )
+    }
+
+    /// The two floating-point types, the types a floating-point literal can have
+    /// (`[lex.literal]`).
+    pub fn is_float(self) -> bool {
+        matches!(self, Prim::Float | Prim::Float32)
     }
 
     /// UInt8, UInt and UInt64, on which unary minus is not defined (`[fn.operator]`).
@@ -368,6 +378,7 @@ impl Ty {
     pub const UINT: Ty = Ty::Prim(Prim::UInt);
     pub const UINT64: Ty = Ty::Prim(Prim::UInt64);
     pub const FLOAT: Ty = Ty::Prim(Prim::Float);
+    pub const FLOAT32: Ty = Ty::Prim(Prim::Float32);
     pub const BOOL: Ty = Ty::Prim(Prim::Bool);
     pub const STRING: Ty = Ty::Prim(Prim::String);
     pub const UNIT: Ty = Ty::Prim(Prim::Unit);

@@ -389,6 +389,7 @@ pub(crate) fn cty(r: Repr) -> &'static str {
         Repr::I32 => "int32_t",
         Repr::I64 => "int64_t",
         Repr::F64 => "double",
+        Repr::F32 => "float",
         Repr::Ref => "em_ref",
         Repr::Void => "void",
     }
@@ -400,6 +401,7 @@ fn acc(r: Repr) -> &'static str {
         Repr::I32 => "i",
         Repr::I64 => "l",
         Repr::F64 => "f",
+        Repr::F32 => "s",
         Repr::Ref => "p",
         Repr::Void => "l",
     }
@@ -553,6 +555,7 @@ impl<'m> Emitter<'m> {
             Const::Int(n) => names::int32(*n),
             Const::Int64(n) => names::int64(*n),
             Const::Float(x) => names::float(*x),
+            Const::Float32(x) => names::float32(*x),
             Const::Bool(b) => if *b { "1" } else { "0" }.to_owned(),
             Const::String(s) => self.literal(s.as_bytes()),
             Const::Unit => "0".to_owned(),
@@ -574,6 +577,7 @@ impl<'m> Emitter<'m> {
                 Const::Int(_) => TypeId::INT,
                 Const::Int64(_) => TypeId::INT64,
                 Const::Float(_) => TypeId::FLOAT,
+                Const::Float32(_) => TypeId::FLOAT32,
                 Const::Bool(_) => TypeId::BOOL,
                 Const::String(_) => TypeId::STRING,
                 Const::Unit => TypeId::UNIT,
@@ -1590,6 +1594,7 @@ fn repr_code(r: Repr) -> &'static str {
         Repr::I32 => "EM_REPR_I32",
         Repr::I64 => "EM_REPR_I64",
         Repr::F64 => "EM_REPR_F64",
+        Repr::F32 => "EM_REPR_F32",
         Repr::Ref => "EM_REPR_REF",
         Repr::Void => "EM_REPR_VOID",
     }
@@ -1636,7 +1641,9 @@ fn prim(op: PrimOp, ty: PrimTy, a: &[String]) -> String {
                 _ => format!("(({u}){} {} ({u}){})", a[0], op.symbol(), a[1]),
             }
         }
-        PrimTy::F64 => match op {
+        // Both operands are `float`, so C evaluates the operation in `float` (`FLT_EVAL_METHOD` 0).
+        PrimTy::F64 | PrimTy::F32 => match op {
+            PrimOp::Rem if ty == PrimTy::F32 => format!("em_fmodf({}, {})", a[0], a[1]),
             PrimOp::Rem => format!("em_fmod({}, {})", a[0], a[1]),
             PrimOp::Neg => format!("(-{})", a[0]),
             PrimOp::Not => format!("(!{})", a[0]),

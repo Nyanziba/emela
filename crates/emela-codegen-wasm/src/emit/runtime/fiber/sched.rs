@@ -545,6 +545,17 @@ fn resume_f64(b: &mut Builder<'_>, ins: &mut InstructionSink) {
     ins.call(f);
 }
 
+pub(super) fn resume_f32(b: &mut Builder<'_>, ins: &mut InstructionSink) {
+    ins.local_get(0);
+    ins.i32_const(0);
+    ins.local_get(1);
+    ins.i32_reinterpret_f32();
+    ins.i64_extend_i32_u();
+    ins.i32_const(0);
+    let f = b.rt("resume_with");
+    ins.call(f);
+}
+
 fn resume_ref(b: &mut Builder<'_>, ins: &mut InstructionSink) {
     ins.local_get(0);
     ins.i32_const(0);

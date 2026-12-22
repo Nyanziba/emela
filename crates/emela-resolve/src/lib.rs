@@ -70,11 +70,18 @@ pub const FLOAT_BITS: &str = "float-bits";
 /// of a numeric type still satisfies a bound that another Pome wrote.
 pub const NUMERIC_TRAITS: &str = "numeric-traits";
 
+/// The experimental feature of the binary32 type `Float32` (`[intro.experimental]`). The Prelude
+/// type and the core module of the same name are hidden from modules that do not enable it
+/// ([`experimental_feature`], [`experimental_module`]). A value of the type still crosses the
+/// boundary of a Pome.
+pub const SINGLE_PRECISION: &str = "single-precision";
+
 /// The experimental feature that provides the whole bundled module `name`, if only one does
 /// (`[intro.experimental]`). A module that does not enable the feature does not find it.
 pub fn experimental_module(name: &[SmolStr]) -> Option<&'static str> {
     match name {
         [m] if matches!(m.as_str(), "UInt8" | "UInt" | "UInt64") => Some(UNSIGNED_INT),
+        [m] if m == "Float32" => Some(SINGLE_PRECISION),
         [s, m] if s == STD && m == "Numeric" => Some(NUMERIC_TRAITS),
         _ => None,
     }
@@ -90,10 +97,12 @@ pub fn experimental_feature(owner: Option<&[SmolStr]>, name: &str) -> Option<&'s
         None => &[
             (OPTION_ERROR_OPERATORS, &["Result", "Ok", "Err"]),
             (UNSIGNED_INT, &["UInt8", "UInt", "UInt64"]),
+            (SINGLE_PRECISION, &["Float32"]),
         ],
         Some([m]) if m == PRELUDE => &[
             (OPTION_ERROR_OPERATORS, &["Result", "Ok", "Err"]),
             (UNSIGNED_INT, &["UInt8", "UInt", "UInt64"]),
+            (SINGLE_PRECISION, &["Float32"]),
         ],
         Some([m]) if m == "Option" => &[(OPTION_ERROR_OPERATORS, &["Missing"])],
         Some([s, m]) if s == STD && m == "Dynamic" => {

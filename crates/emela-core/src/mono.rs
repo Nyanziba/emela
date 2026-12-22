@@ -1364,6 +1364,7 @@ impl<'a> Mono<'a> {
             | Type::UInt
             | Type::UInt64
             | Type::Float
+            | Type::Float32
             | Type::Bool
             | Type::String
             | Type::Unit
@@ -1485,7 +1486,7 @@ impl<'a> Mono<'a> {
             return false;
         };
         match t {
-            Type::Float => op != DeriveOp::Compare,
+            Type::Float | Type::Float32 => op != DeriveOp::Compare,
             Type::Int
             | Type::Int64
             | Type::UInt8

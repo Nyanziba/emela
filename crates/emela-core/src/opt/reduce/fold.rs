@@ -249,6 +249,7 @@ fn fold_unary(op: UnOp, ty: OpTy, operand: &Expr) -> Outcome {
         (UnOp::Neg, OpTy::Int, Expr::Lit(Lit::Int(a))) => Lit::Int(a.wrapping_neg()),
         (UnOp::Neg, OpTy::Int64, Expr::Lit(Lit::Int64(a))) => Lit::Int64(a.wrapping_neg()),
         (UnOp::Neg, OpTy::Float, Expr::Lit(Lit::Float(a))) => Lit::Float(-a),
+        (UnOp::Neg, OpTy::Float32, Expr::Lit(Lit::Float32(a))) => Lit::Float32(-a),
         (UnOp::Not, OpTy::Bool, Expr::Lit(Lit::Bool(b))) => Lit::Bool(!b),
         _ => return Outcome::Keep,
     };

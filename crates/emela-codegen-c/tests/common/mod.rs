@@ -25,7 +25,7 @@ use emela_codegen_c::{
 use emela_core::Roots;
 
 /// The host side of `print`, of `sleep` (`tests/programs/sleep.c`, a `suspend fn`), and of the
-/// functions of `tests/programs/unsigned.c`.
+/// functions of `tests/programs/unsigned.c` and `tests/programs/float32.c`.
 pub const HELPER: &str = r#"#include <stdio.h>
 #include <stdint.h>
 #include "emela.h"
@@ -39,6 +39,9 @@ uint64_t emela_test_odd64(uint64_t n) { return n * 2 + 1; }
 void emela_test_later8(uint8_t n, em_task *task) { em_complete_uint8(task, n); }
 void emela_test_later32(uint32_t n, em_task *task) { em_complete_uint(task, n); }
 void emela_test_later64(uint64_t n, em_task *task) { em_complete_uint64(task, n); }
+float emela_test_third(float x) { return x / 3; }
+double emela_test_widen(float x) { return x; }
+void emela_test_later_float32(float x, em_task *task) { em_complete_float32(task, x); }
 static void emela_test_wake(em_task *task, void *ctx) { em_complete_int(task, (int32_t)(intptr_t)ctx); }
 void emela_test_sleep(int32_t ms, em_task *task) {
   em_after(ms, task, emela_test_wake, (void *)(intptr_t)ms);

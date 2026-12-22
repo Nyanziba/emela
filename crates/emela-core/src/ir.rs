@@ -642,6 +642,7 @@ impl TypeId {
     pub const UINT8: TypeId = TypeId(11);
     pub const UINT: TypeId = TypeId(12);
     pub const UINT64: TypeId = TypeId(13);
+    pub const FLOAT32: TypeId = TypeId(14);
 
     /// The position in the type table.
     pub fn index(self) -> usize {
@@ -661,6 +662,7 @@ pub(crate) const BUILTIN_SHOW_TYPES: &[(TypeId, &str)] = &[
     (TypeId::UINT, "UInt"),
     (TypeId::UINT64, "UInt64"),
     (TypeId::FLOAT, "Float"),
+    (TypeId::FLOAT32, "Float32"),
     (TypeId::BOOL, "Bool"),
     (TypeId::STRING, "String"),
     (TypeId::UNIT, "()"),
@@ -695,6 +697,8 @@ pub enum Type {
     /// 64-bit unsigned.
     UInt64,
     Float,
+    /// binary32.
+    Float32,
     Bool,
     String,
     /// `Std.Bytes.Bytes` (`[api.std.bytes]`), the built-in type of an `@intrinsic` type
@@ -869,6 +873,7 @@ impl Default for TypeTable {
             Type::UInt8,
             Type::UInt,
             Type::UInt64,
+            Type::Float32,
         ] {
             table.intern(t);
         }
@@ -1187,6 +1192,8 @@ pub enum Lit {
     UInt64(u64),
     /// binary64．
     Float(f64),
+    /// binary32.
+    Float32(f32),
     /// Bool is the Prelude enum `False | True` in source, but a builtin type in the IR
     /// (`TypeId::BOOL`, `OpTy::Bool`): its values and patterns are literals, not constructors.
     Bool(bool),
@@ -1975,6 +1982,8 @@ pub enum OpTy {
     UInt,
     UInt64,
     Float,
+    /// binary32: every operation rounds to it.
+    Float32,
     Bool,
     String,
     /// Only for structural equality (`==` / `!=`), which monomorphization may replace with a call

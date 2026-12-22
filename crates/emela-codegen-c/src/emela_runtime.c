@@ -1191,6 +1191,37 @@ static void em_format_float(double x, char *out, size_t size) {
 #undef EM_PUT
 }
 
+/* The same for a float: the shortest digits that read back as it, of which a power of two again
+ * needs the upward neighbour. At most 9 digits are a decimal that the nearest double shows as
+ * itself, so `em_format_float` lays them out. */
+static void em_format_float32(float x, char *out, size_t size) {
+  if (isnan(x) || isinf(x) || x == 0) {
+    em_format_float((double)x, out, size);
+    return;
+  }
+  uint32_t bits;
+  memcpy(&bits, &x, sizeof bits);
+  bool power_of_two = (bits & ((1u << 23) - 1)) == 0 && ((bits >> 23) & 0xff) != 0;
+  char buf[40], up[40];
+  for (int p = 1; p <= 9; p++) {
+    snprintf(buf, sizeof buf, "%.*e", p - 1, (double)x);
+    if (strtof(buf, NULL) == x) break;
+    if (!power_of_two) continue;
+    em_next_decimal(buf, up, sizeof up);
+    if (strtof(up, NULL) == x) {
+      memcpy(buf, up, sizeof up);
+      break;
+    }
+  }
+  em_format_float(strtod(buf, NULL), out, size);
+}
+
+em_ref em_float32_to_string(float x) {
+  char buf[64];
+  em_format_float32(x, buf, sizeof buf);
+  return em_str_cstr(buf);
+}
+
 em_ref em_float_to_string(double x) {
   char buf[64];
   em_format_float(x, buf, sizeof buf);
@@ -1203,8 +1234,8 @@ static bool em_digits(const char *p, size_t n, size_t *i) {
   return *i > start;
 }
 
-/* `Float.parse`: the forms `Float.to_string` writes. */
-em_ref em_float_parse(em_ref s) {
+/* Whether `s` has one of the forms `Float.to_string` writes. */
+static bool em_float_form(em_ref s) {
   const char *p = EM_STR_BYTES(s);
   size_t n = EM_STR_LEN(s), i = 0;
   bool ok;
@@ -1228,19 +1259,37 @@ em_ref em_float_parse(em_ref s) {
       ok = ok && i == n;
     }
   }
-  if (!ok) return EM_NONE;
+  return ok;
+}
+
+em_ref em_float_parse(em_ref s) {
+  if (!em_float_form(s)) return EM_NONE;
   em_word w;
-  w.f = strtod(p, NULL);
+  w.f = strtod(EM_STR_BYTES(s), NULL);
   return em_some(w, false);
+}
+
+/* Reads the digits with `strtof`: rounding them to a double first would round twice. */
+em_ref em_float32_parse(em_ref s) {
+  if (!em_float_form(s)) return EM_NONE;
+  em_word w = {0};
+  w.s = strtof(EM_STR_BYTES(s), NULL);
+  return em_some(w, false);
+}
+
+
+static int32_t em_raise_to_int(const char *shown) {
+  char msg[96];
+  snprintf(msg, sizeof msg, "cannot convert %s to Int", shown);
+  em_raise_cstr(msg);
+  return 0;
 }
 
 static int32_t em_float_to_int(double x, double r) {
   if (!(r >= -2147483648.0 && r <= 2147483647.0)) {
-    char buf[64], msg[96];
+    char buf[64];
     em_format_float(x, buf, sizeof buf);
-    snprintf(msg, sizeof msg, "cannot convert %s to Int", buf);
-    em_raise_cstr(msg);
-    return 0;
+    return em_raise_to_int(buf);
   }
   return (int32_t)r;
 }
@@ -1279,6 +1328,23 @@ double em_float_from_f32_bits(int32_t bits) {
 }
 
 double em_fmod(double a, double b) { return fmod(a, b); }
+
+/* 2147483647 is not a float: the largest one below 2^31 is 2147483520. */
+static int32_t em_float32_to_int(float x, float r) {
+  if (!(r >= -2147483648.0f && r < 2147483648.0f)) {
+    char buf[64];
+    em_format_float32(x, buf, sizeof buf);
+    return em_raise_to_int(buf);
+  }
+  return (int32_t)r;
+}
+
+int32_t em_float32_floor(float x) { return em_float32_to_int(x, floorf(x)); }
+int32_t em_float32_ceil(float x) { return em_float32_to_int(x, ceilf(x)); }
+int32_t em_float32_round(float x) { return em_float32_to_int(x, roundf(x)); }
+int32_t em_float32_truncate(float x) { return em_float32_to_int(x, truncf(x)); }
+
+float em_fmodf(float a, float b) { return fmodf(a, b); }
 
 static bool em_shift_ok(int32_t by) {
   if (by >= 0) return true;
@@ -1864,6 +1930,9 @@ static em_word em_call0(em_ref f, int32_t repr) {
     case EM_REPR_F64:
       w.f = ((double (*)(em_ref))fn)(f);
       break;
+    case EM_REPR_F32:
+      w.s = ((float (*)(em_ref))fn)(f);
+      break;
     case EM_REPR_REF:
       w.p = ((em_ref (*)(em_ref))fn)(f);
       break;
@@ -1886,6 +1955,9 @@ static em_word em_call1(em_ref f, em_ref a, int32_t repr) {
       break;
     case EM_REPR_F64:
       w.f = ((double (*)(em_ref, em_ref))fn)(f, a);
+      break;
+    case EM_REPR_F32:
+      w.s = ((float (*)(em_ref, em_ref))fn)(f, a);
       break;
     case EM_REPR_REF:
       w.p = ((em_ref (*)(em_ref, em_ref))fn)(f, a);
@@ -3309,6 +3381,8 @@ static const char *em_complete_name(int32_t got) {
       return "em_complete_uint64";
     case EM_HOST_FLOAT:
       return "em_complete_float";
+    case EM_HOST_FLOAT32:
+      return "em_complete_float32";
     case EM_HOST_BOOL:
       return "em_complete_bool";
     case EM_HOST_STRING:
@@ -3507,6 +3581,12 @@ void em_complete_float(em_task *t, double v) {
   em_word w;
   w.f = v;
   em_complete(t, "em_complete_float", EM_HOST_FLOAT, w, NULL, 0);
+}
+
+void em_complete_float32(em_task *t, float v) {
+  em_word w = em_zero();
+  w.s = v;
+  em_complete(t, "em_complete_float32", EM_HOST_FLOAT32, w, NULL, 0);
 }
 
 void em_complete_bool(em_task *t, bool v) {
@@ -4102,6 +4182,12 @@ static void em_resume_f64(em_ref env, double v) {
   em_resume_with(env, em_in_value(w, false));
 }
 
+static void em_resume_f32(em_ref env, float v) {
+  em_word w = em_zero();
+  w.s = v;
+  em_resume_with(env, em_in_value(w, false));
+}
+
 static void em_resume_ref(em_ref env, em_ref v) {
   em_word w;
   w.p = v;
@@ -4133,6 +4219,9 @@ em_ref em_resume_new(em_ref handler, const char *op, int32_t repr) {
       break;
     case EM_REPR_F64:
       rs->slots[0].fn = (em_fnptr)em_resume_f64;
+      break;
+    case EM_REPR_F32:
+      rs->slots[0].fn = (em_fnptr)em_resume_f32;
       break;
     case EM_REPR_REF:
       rs->slots[0].fn = (em_fnptr)em_resume_ref;

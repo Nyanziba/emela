@@ -135,6 +135,10 @@ pub fn builtin_may_defect(op: Builtin) -> bool {
         | Builtin::FloatCeil
         | Builtin::FloatRound
         | Builtin::FloatTruncate
+        | Builtin::Float32Floor
+        | Builtin::Float32Ceil
+        | Builtin::Float32Round
+        | Builtin::Float32Truncate
         | Builtin::Panic
         | Builtin::Todo
         | Builtin::AssertFail
@@ -238,6 +242,11 @@ pub fn builtin_may_defect(op: Builtin) -> bool {
         | Builtin::FloatFromBits
         | Builtin::FloatToF32Bits
         | Builtin::FloatFromF32Bits
+        | Builtin::Float32ToString
+        | Builtin::Float32Parse
+        | Builtin::Float32FromFloat
+        | Builtin::Float32ToFloat
+        | Builtin::Float32FromInt
         | Builtin::Dbg
         | Builtin::Inspect
         | Builtin::CellNew

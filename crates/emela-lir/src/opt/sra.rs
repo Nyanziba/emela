@@ -592,7 +592,7 @@ fn is_scalar(f: &Function, o: &Operand) -> bool {
         Operand::Var(v) => f.vars[*v].repr,
         Operand::Const(c) => c.repr(),
     };
-    matches!(repr, Repr::I32 | Repr::I64 | Repr::F64)
+    matches!(repr, Repr::I32 | Repr::I64 | Repr::F64 | Repr::F32)
 }
 
 fn rewrite_stmt(stmt: &mut Stmt, substitution: &FxHashMap<VarId, VarId>) {

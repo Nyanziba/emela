@@ -111,6 +111,14 @@ const MODULES: &[RuntimeModule] = &[
         emit: number::numeric::emit,
         used: always,
     },
+    // Before the Float runtime, whose functions it calls (see `emit`).
+    RuntimeModule {
+        funcs: number::float::single::FUNCS,
+        locals: number::float::single::locals,
+        setup: no_setup,
+        emit: number::float::single::emit,
+        used: number::float::single::used,
+    },
     RuntimeModule {
         funcs: number::float::FUNCS,
         locals: number::float::locals,
@@ -282,6 +290,21 @@ const MODULES: &[RuntimeModule] = &[
         emit: number::unsigned::emit,
         used: number::unsigned::used,
     },
+    // Float32, last for the same reason.
+    RuntimeModule {
+        funcs: number::numeric::SINGLE_FUNCS,
+        locals: number::numeric::locals,
+        setup: no_setup,
+        emit: number::numeric::emit,
+        used: |b| b.has_f32(),
+    },
+    RuntimeModule {
+        funcs: fiber::single::FUNCS,
+        locals: fiber::single::locals,
+        setup: no_setup,
+        emit: fiber::single::emit,
+        used: fiber::single::used,
+    },
 ];
 
 /// Reserves the runtime functions in the function index space.
@@ -385,6 +408,7 @@ pub(crate) fn emit(b: &mut Builder) {
 /// or an exported function (`cabi_realloc`).
 fn trimmable(module: &RuntimeModule) -> bool {
     [
+        number::float::single::FUNCS,
         number::float::FUNCS,
         text::bytes::FUNCS,
         array::FUNCS,

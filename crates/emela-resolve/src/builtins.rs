@@ -95,7 +95,7 @@ impl BuiltinModules for BuiltinTable {
 
 /// The types of spec 15.1 that are not enums.
 const PRELUDE_TYPES: &[&str] = &[
-    "Int", "Int64", "UInt8", "UInt", "UInt64", "Float", "String", "Never", "List",
+    "Int", "Int64", "UInt8", "UInt", "UInt64", "Float", "Float32", "String", "Never", "List",
 ];
 /// The traits of spec 15.1 and the built-in traits determined automatically, `Immediate` and
 /// `Capability` (spec 9.5, `[trait.builtin]`), with their function names. The function signatures belong to type inference.

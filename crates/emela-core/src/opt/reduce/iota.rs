@@ -227,7 +227,7 @@ fn classify(pat: &Pat, value: &Expr, depth: usize) -> Verdict {
         Pat::Wild | Pat::Bind(_) => Verdict::Yes,
         // A Float literal is matched with `==` by the specification, which `to_bits` would get
         // wrong for the signed zero and for NaN. Do not compare it; leave the match at run time.
-        Pat::Lit(Lit::Float(_)) => Verdict::Unknown,
+        Pat::Lit(Lit::Float(_) | Lit::Float32(_)) => Verdict::Unknown,
         Pat::Lit(lit) => match value {
             Expr::Lit(value) if value == lit => Verdict::Yes,
             Expr::Lit(_) => Verdict::No,

@@ -1,0 +1,53 @@
+---
+source: crates/emela-driver/tests/check/diagnostics/float32.rs
+expression: "rendered(ENABLED,\nr#\"fn f(x: Float32, y: Float, n: Int) -> Float32 {\n  a = x + y\n  b = x * n\n  c = x + 1\n  d: Int = 1.5\n  e = 1.5\n  g = e.floor()\n  h: Float32 = e\n  i = List.sort([x, h])\n  x\n}\n\nfn main() {\n  ()\n}\n\"#)"
+---
+error[E3001]: type mismatch: expected `Float32`, found `Float`
+   ╭─[ src/main.emel:2:11 ]
+   │
+ 2 │   a = x + y
+   │           ┬  
+   │           ╰── 
+───╯
+
+error[E3001]: type mismatch: expected `Float32`, found `Int`
+   ╭─[ src/main.emel:3:11 ]
+   │
+ 3 │   b = x * n
+   │           ┬  
+   │           ╰── 
+───╯
+
+error[E3001]: type mismatch: expected `Float32`, found `Int`
+   ╭─[ src/main.emel:4:11 ]
+   │
+ 4 │   c = x + 1
+   │           ┬  
+   │           ╰── 
+───╯
+
+error[E3001]: type mismatch: expected `Int`, found `Float`
+   ╭─[ src/main.emel:5:12 ]
+   │
+ 5 │   d: Int = 1.5
+   │            ─┬─  
+   │             ╰─── 
+───╯
+
+error[E3001]: type mismatch: expected `Float32`, found `Float`
+   ╭─[ src/main.emel:8:16 ]
+   │
+ 8 │   h: Float32 = e
+   │                ┬  
+   │                ╰── 
+───╯
+
+error[E3302]: type `Float32` does not implement `Ord`
+   ╭─[ src/main.emel:9:7 ]
+   │
+ 9 │   i = List.sort([x, h])
+   │       ────┬────  
+   │           ╰────── 
+───╯
+
+6 errors

@@ -110,6 +110,7 @@ pub fn has_reference(core: &CoreModule, ty: TypeId) -> bool {
         | Type::UInt
         | Type::UInt64
         | Type::Float
+        | Type::Float32
         | Type::Bool
         | Type::Unit
         | Type::Never

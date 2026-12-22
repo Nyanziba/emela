@@ -766,6 +766,10 @@ fn builtin_summary(op: Builtin) -> EffectSummary {
             | Builtin::FloatCeil
             | Builtin::FloatRound
             | Builtin::FloatTruncate
+            | Builtin::Float32Floor
+            | Builtin::Float32Ceil
+            | Builtin::Float32Round
+            | Builtin::Float32Truncate
             // A position out of range (`[api.std.array]`).
             | Builtin::ArraySet
             // The explicit defects.

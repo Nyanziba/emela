@@ -117,6 +117,9 @@ pub struct InferCtx {
     /// Type variables of integer literals. They can only be bound to an integer type
     /// ([`Prim::is_integer`], `[lex.literal]`).
     int_vars: Vec<TyVar>,
+    /// Type variables of floating-point literals, bound only to a floating-point type
+    /// ([`Prim::is_float`], `[lex.literal]`).
+    float_vars: Vec<TyVar>,
     next_row_var: u32,
     subsets: Vec<Subset>,
     /// Constraints created during unification, moved to `subsets` once unification succeeds.
@@ -429,6 +432,35 @@ impl InferCtx {
         found
     }
 
+    /// A type variable for a floating-point literal, bindable only to a floating-point type
+    /// ([`Prim::is_float`]). Type variables unified with it inherit the same constraint.
+    pub fn new_float_var(&mut self) -> Ty {
+        let v = self.fresh_var();
+        self.float_vars.push(v);
+        Ty::Var(v)
+    }
+
+    /// Whether `v` is a floating-point-literal type variable (or unified with one).
+    pub fn is_float_var(&mut self, v: TyVar) -> bool {
+        let float_vars = std::mem::take(&mut self.float_vars);
+        let found = float_vars.iter().any(|&w| self.table.unioned(v, w));
+        self.float_vars = float_vars;
+        found
+    }
+
+    /// The head of `ty` where it has to be known (a method call, a field access). A
+    /// floating-point literal that nothing has decided yet is a Float from here on
+    /// (`[lex.literal]`).
+    pub fn known_head(&mut self, ty: &Ty) -> Ty {
+        match self.shallow_resolve(ty) {
+            Ty::Var(v) if self.is_float_var(v) => {
+                let _ = self.unify(&Ty::FLOAT, ty);
+                Ty::FLOAT
+            }
+            ty => ty,
+        }
+    }
+
     /// Follows bound type variables until the head is not a bound type variable. Unbound type
     /// variables are normalized to their representative.
     pub fn shallow_resolve(&mut self, ty: &Ty) -> Ty {
@@ -675,12 +707,13 @@ impl InferCtx {
         }
     }
 
-    /// The form for error reports. Undetermined integer-literal type variables are shown as
-    /// `Int`, since that is what they default to. Unsolved set variables are omitted, since they
+    /// The form for error reports. Undetermined type variables of integer and floating-point
+    /// literals are shown as `Int` and `Float`, since that is what they default to. Unsolved set variables are omitted, since they
     /// play no part in explaining a type mismatch.
     fn resolve_for_report(&mut self, ty: &Ty) -> Ty {
         match self.shallow_resolve(ty) {
             Ty::Var(v) if self.is_int_var(v) => Ty::INT,
+            Ty::Var(v) if self.is_float_var(v) => Ty::FLOAT,
             Ty::Fn(f) => {
                 let known = |row: &Row| {
                     Row::from_elems(
@@ -809,18 +842,26 @@ impl InferCtx {
         match (&e, &a) {
             (Ty::Var(x), Ty::Var(y)) => {
                 let int = self.is_int_var(*x) || self.is_int_var(*y);
+                let float = self.is_float_var(*x) || self.is_float_var(*y);
+                if int && float {
+                    return Err(mismatch(&e, &a));
+                }
                 self.table.union(*x, *y);
                 self.pending_unions.push((*x, *y));
                 if int {
                     let root = self.table.find(*x);
                     self.int_vars.push(root);
                 }
+                if float {
+                    let root = self.table.find(*x);
+                    self.float_vars.push(root);
+                }
                 Ok(())
             }
             (Ty::Var(v), t) | (t, Ty::Var(v)) => {
-                if self.is_int_var(*v)
-                    && !matches!(t, Ty::Prim(p) if p.is_integer())
-                    && !matches!(t, Ty::Error)
+                if !matches!(t, Ty::Error)
+                    && (self.is_int_var(*v) && !matches!(t, Ty::Prim(p) if p.is_integer())
+                        || self.is_float_var(*v) && !matches!(t, Ty::Prim(p) if p.is_float()))
                 {
                     return Err(mismatch(&e, &a));
                 }

@@ -266,7 +266,7 @@ impl Traits {
         let builtin_trait = trait_data.module == DefModule::Prelude
             && BUILTIN_TRAITS.contains(&trait_data.name.as_str());
         let builtin_ty = match ty {
-            Ty::Prim(Prim::Float) => trait_data.name != "Ord",
+            Ty::Prim(Prim::Float | Prim::Float32) => trait_data.name != "Ord",
             Ty::Prim(_) | Ty::Tuple(_) => true,
             _ => false,
         };

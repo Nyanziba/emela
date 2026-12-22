@@ -1,0 +1,142 @@
+# experimental: single-precision
+# The type Float32 (`[api.float32]`): literals, arithmetic that rounds at each step, the display,
+# parse, the conversions and patterns. Shared with the WASM parity tests, so it uses only the pure
+# language and `dbg`.
+
+type Vec3(x: Float32, y: Float32, z: Float32)
+type Mixed(n: Int, x: Float32, d: Float)
+
+const HALF: Float32 = 0.5
+const TINY: Float32 = 1.0e-45
+
+fn dot(a: Vec3, b: Vec3) -> Float32 {
+  a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+fn sum(xs: List[Float32], acc: Float32) -> Float32 {
+  xs match {
+    []         -> acc
+    [x, ..rest] -> sum(rest, acc + x)
+  }
+}
+
+fn name(x: Float32) -> String {
+  x match {
+    0.0  -> "zero"
+    0.1  -> "tenth"
+    -1.5 -> "minus one and a half"
+    _    -> "other"
+  }
+}
+
+fn read(s: String) -> Option[Float32] {
+  Some(Float32.parse(s)) escape { ParseError(_) -> None }
+}
+
+fn main() {
+  # A literal takes the type its context asks for, and is a Float otherwise.
+  a: Float32 = 0.1
+  b = 0.2
+  dbg(a + b)
+  dbg(0.1 + 0.2)
+  c = 1.5
+  dbg(c.floor())
+  dbg(Float32.to_float(a))
+  dbg(Float32.to_float(b))
+
+  # Each operation rounds: 2^24 + 1 is not a Float32.
+  big: Float32 = 16777216.0
+  dbg(big + 1.0 - big)
+  dbg(big + 1.0 + 1.0)
+  dbg(a * 3.0)
+  dbg(a / 3.0)
+  dbg(a - 0.3)
+  dbg(-a)
+  dbg(a * a * a)
+  dbg(sum([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7], 0.0))
+  dbg(dot(Vec3(0.1, 0.2, 0.3), Vec3(1.0, 10.0, 100.0)))
+
+  # The remainder is exact.
+  dbg(5.5 % HALF)
+  dbg(1.0 % a)
+  dbg(-7.25 % (2.0 + HALF))
+  dbg(3.0e38 % 7.0 + a * 0.0)
+  dbg(5.5 % (HALF / 0.0))
+
+  # Special values.
+  dbg(HALF / 0.0)
+  dbg(-HALF / 0.0)
+  dbg(Float32.is_nan(0.0 / 0.0))
+  nan: Float32 = 0.0 / 0.0
+  dbg(nan)
+  dbg(nan == nan)
+  dbg(nan < a)
+  zero: Float32 = -0.0
+  dbg(zero)
+  dbg(1.0 / zero)
+  dbg(zero == 0.0)
+
+  # The display: the shortest digits of the type. A power of two, the subnormals, ties.
+  shown: List[Float32] = [
+    1.0, 100.0, 123456.79, 1.0e21, 1.0e20, 3.4028235e38, 1.17549435e-38, 1.1754942e-38,
+    0.000001, 0.0000001, 33554432.0, 67108864.0, 8388608.0, 9.8607613e-32, 1.2621774e-29,
+    2097152.25, 2097152.75, 1048576.125, 0.3, 16777216.0, 7.0e-45, TINY, 4.7223665e21,
+  ]
+  dbg(shown)
+
+  # A literal and `parse` round the digits once. Rounding them to a Float first gives 1.0.
+  above: Float32 = 1.00000005960464477539062500001
+  dbg(above)
+  dbg(read("1.00000005960464477539062500001"))
+  dbg(read("1.000000059604644775390625"))
+  dbg(read("1.0000001788139343261718749999"))
+  dbg(read("1.000000178813934326171875"))
+  dbg(read("-1.00000005960464477539062500001"))
+  dbg(read("3.4028235677973366e38"))
+  dbg(read("340282356779733661637539395458142568447.9999"))
+  dbg(read("340282356779733661637539395458142568448"))
+  dbg(read("7.00649232162408535461864791644958065640130970938257885878534141944895541342930300743319094181060791015625e-46"))
+  dbg(read("7.006492321624085354618647916449580656401309709382578858785341419448955413429303007433190941810607910156251e-46"))
+  dbg(read("1e400"))
+  dbg(read("-1e-400"))
+  dbg(read("NaN"))
+  dbg(read("-Infinity"))
+  dbg(read("1e10"))
+  dbg(read("0.1f"))
+  dbg(read(""))
+  huge: Float32 = 1.0e39
+  dbg(huge)
+
+  # Conversions.
+  dbg(Float32.from_float(0.1) == a)
+  dbg(Float32.from_float(1.0e300))
+  dbg(Float32.from_int(16777217))
+  dbg(Float32.from_int(16777219))
+  dbg(Float32.from_int(-2147483647 - 1))
+  dbg(Float32.floor(-2.5))
+  dbg(Float32.ceil(-2.5))
+  dbg(Float32.round(-2.5))
+  dbg(Float32.round(2.5))
+  dbg(Float32.round(0.49999997))
+  dbg(Float32.truncate(-2.5))
+  dbg(Float32.truncate(2147483520.0))
+  dbg(Float32.truncate(-2147483648.0))
+
+  # Comparisons, patterns and data.
+  dbg(a < b)
+  dbg(a >= b)
+  dbg(Float32.compare(a, b))
+  dbg(Float32.compare(nan, a))
+  dbg(Float32.max(a, b))
+  dbg(Float32.min(a, nan))
+  dbg(Float32.abs(-1.5))
+  dbg([name(0.0), name(a), name(0.1), name(-1.5), name(b)])
+  dbg(Vec3(1.0, 2.5, -0.1))
+  dbg(Mixed(1, 0.1, 0.1))
+  dbg((1, a, 0.1) == (1, Float32.from_float(0.1), 0.1))
+  dbg((a, 0.1))
+  dbg("#{a} and #{b * 2.0}")
+  twice = |x: Float32| x * 2.0
+  dbg(List.map([0.1, 0.2], twice))
+  ()
+}

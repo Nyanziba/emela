@@ -122,7 +122,7 @@ impl BodyInfer<'_> {
         let program = self.program;
         for o in std::mem::take(&mut self.trait_obligations) {
             let ty = self.ctx.resolve(&o.ty);
-            if o.float_ok && ty == Ty::FLOAT {
+            if o.float_ok && matches!(ty, Ty::Prim(p) if p.is_float()) {
                 continue;
             }
             let env = o.owner.map(|d| self.def_params(d)).unwrap_or_default();

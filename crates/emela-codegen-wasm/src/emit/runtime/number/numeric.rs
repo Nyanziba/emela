@@ -18,6 +18,10 @@ pub(in crate::emit::runtime) const FUNCS: &[Sig] = &[
     ("fmod", &[ValType::F64, ValType::F64], &[ValType::F64]),
 ];
 
+/// The remainder of Float32, a module of its own so that a program without Float32 keeps its bytes.
+pub(in crate::emit::runtime) const SINGLE_FUNCS: &[Sig] =
+    &[("fmodf", &[ValType::F32, ValType::F32], &[ValType::F32])];
+
 pub(in crate::emit::runtime) fn locals(name: &str) -> Vec<(u32, ValType)> {
     match name {
         "ishl" | "ishr" | "iushr" | "lshl" | "lshr" | "lushr" => i32s(2),
@@ -37,6 +41,7 @@ pub(in crate::emit::runtime) fn emit(
         "ldiv" | "lrem" | "lneg" => l_int_binop(ins, name),
         "lshl" | "lshr" | "lushr" => lshift(b, ins, name),
         "fmod" => fmod(ins),
+        "fmodf" => fmodf(b, ins),
         _ => return false,
     }
     true
@@ -339,6 +344,16 @@ fn fmod(ins: &mut InstructionSink) {
     ins.f64_reinterpret_i64();
     ins.local_get(0);
     ins.f64_copysign();
+}
+
+/// The remainder of two binary32 values is a binary32, so the one of the same binary64 values.
+fn fmodf(b: &mut Builder, ins: &mut InstructionSink) {
+    ins.local_get(0);
+    ins.f64_promote_f32();
+    ins.local_get(1);
+    ins.f64_promote_f32();
+    ins.call(rt(b, "fmod"));
+    ins.f32_demote_f64();
 }
 
 /// Shifts the nonzero local `u` left until bit 52 is its highest, and leaves the amount in `shift`.

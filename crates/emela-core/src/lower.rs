@@ -1448,6 +1448,7 @@ fn prim_op_ty(ty: &Ty) -> Option<OpTy> {
         Ty::Prim(Prim::UInt) => Some(OpTy::UInt),
         Ty::Prim(Prim::UInt64) => Some(OpTy::UInt64),
         Ty::Prim(Prim::Float) => Some(OpTy::Float),
+        Ty::Prim(Prim::Float32) => Some(OpTy::Float32),
         Ty::Prim(Prim::Bool) => Some(OpTy::Bool),
         Ty::Prim(Prim::String) => Some(OpTy::String),
         _ => None,
