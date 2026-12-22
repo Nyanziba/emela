@@ -1,0 +1,13 @@
+# A negative Float that is known at compile time, as the operand of a minus sign and of others.
+
+fn below() -> Float {
+  [1.0, 2.0].fold(0.0, |a, b| a - b)
+}
+
+fn main() {
+  dbg(Float.abs(below()))
+  dbg(-below())
+  dbg(1.0 - below())
+  dbg(-(below() * 0.0))
+  ()
+}
