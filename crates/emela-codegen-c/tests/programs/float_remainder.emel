@@ -1,0 +1,34 @@
+# `%` on Float is the exact remainder with the sign of the left operand (`[fn.operator]`), also
+# where the quotient does not fit a Float, for an infinite right operand and for subnormals.
+# Shared with the WASM parity tests, so it uses only the pure language and `dbg`.
+
+fn check(x: Float, y: Float) -> () {
+  dbg((x % y, -x % y, x % -y))
+  ()
+}
+
+fn main() {
+  inf = 1.0 / 0.0
+  check(5.5, 2.0)
+  check(1.0, 0.1)
+  check(0.7, 0.1)
+  check(1.0e20, 3.0)
+  check(1.0e300, 7.0)
+  check(1.7976931348623157e308, 5.0e-324)
+  check(1.7976931348623157e308, 3.3e-310)
+  check(3.0e-323, 1.0e-323)
+  check(2.5e-310, 1.0e-310)
+  check(2.3e-308, 2.2250738585072014e-308)
+  check(6.283185307179586, 3.141592653589793)
+  check(1.0, 1.0)
+  check(0.0, 3.0)
+  check(2.0, 5.0)
+  check(5.5, inf)
+  check(inf, 5.5)
+  check(1.0, 0.0)
+  check(0.0 / 0.0, 1.0)
+  # The sign of a zero.
+  dbg(1.0 / (6.0 % 3.0))
+  dbg(1.0 / (-6.0 % 3.0))
+  ()
+}
