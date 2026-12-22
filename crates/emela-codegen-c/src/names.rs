@@ -71,10 +71,16 @@ pub(crate) fn float(x: f64) -> String {
     } else {
         // Rust's shortest round-trip form, which C reads back exactly.
         let s = format!("{x:?}");
-        if s.contains(['.', 'e', 'E']) {
+        let s = if s.contains(['.', 'e', 'E']) {
             s
         } else {
             format!("{s}.0")
+        };
+        // A minus sign in front of another one would be the C operator `--`.
+        if x.is_sign_negative() {
+            format!("({s})")
+        } else {
+            s
         }
     }
 }
@@ -92,7 +98,8 @@ mod tests {
         assert_eq!(int32(i32::MIN), "(-2147483647 - 1)");
         assert_eq!(float(1.0), "1.0");
         assert_eq!(float(1e300), "1e300");
-        assert_eq!(float(-0.0), "-0.0");
+        assert_eq!(float(-0.0), "(-0.0)");
+        assert_eq!(float(-1e300), "(-1e300)");
         assert_eq!(function(3, "show$List[Int]"), "e3_show_List_Int_");
         assert!(is_c_identifier("emela_print_line"));
         assert!(!is_c_identifier("console.log"));

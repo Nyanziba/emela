@@ -1724,6 +1724,11 @@ fn main() {
         "suspend_record_argument",
         include_str!("../../emela-codegen-c/tests/programs/suspend_record_argument.emel"),
     ),
+    // `Float.abs` and the unary minus of a negative number that is known at compile time.
+    (
+        "negative_float_constant",
+        include_str!("../../emela-codegen-c/tests/programs/negative_float_constant.emel"),
+    ),
 ];
 
 /// Programs that build on JS but stop on WASM, with a part of the diagnostic message that stops
