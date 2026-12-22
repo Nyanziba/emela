@@ -129,15 +129,29 @@ static void em_stat_count(const em_desc *desc) {
  *
  * There is one bin per slot count from 0 to EM_BIN_MAX, so blocks of 16 to 256 bytes in steps of
  * 8. A bin is LIFO, and blocks are neither split nor merged. em_live counts objects, not blocks,
- * and does not change. */
+ * and does not change.
+ *
+ * Under the address sanitizer no block enters a bin: a block in a bin is still allocated for the
+ * sanitizer, so a read after the release would not be reported. */
 #define EM_BIN_MAX 30
+
+#if defined(__SANITIZE_ADDRESS__)
+#define EM_BINS 0
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define EM_BINS 0
+#endif
+#endif
+#ifndef EM_BINS
+#define EM_BINS 1
+#endif
 
 static em_ref em_bins[EM_BIN_MAX + 1];
 
 /* Returns the dead block `x` to its bin, or to malloc. */
 static void em_release_block(em_ref x) {
   const em_desc *d = x->hdr.desc;
-  if (d->kind == EM_KIND_FIELDS && d->nfields <= EM_BIN_MAX) {
+  if (EM_BINS && d->kind == EM_KIND_FIELDS && d->nfields <= EM_BIN_MAX) {
     x->hdr.u.next = em_bins[d->nfields];
     em_bins[d->nfields] = x;
   } else {
