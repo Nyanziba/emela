@@ -1221,6 +1221,11 @@ fn main() {
         "float_bits",
         include_str!("../../emela-codegen-c/tests/programs/float_bits.emel"),
     ),
+    // Experimental `numeric-traits` (`[api.std.numeric]`).
+    (
+        "numeric_traits",
+        include_str!("../../emela-codegen-c/tests/programs/numeric_traits.emel"),
+    ),
     (
         "http_values",
         // Shared with the C programs, so the three targets run the same requests and responses.

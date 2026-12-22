@@ -1,0 +1,138 @@
+# experimental: numeric-traits
+# experimental: float-math
+# experimental: unsigned-int
+# The traits Num and Real (`[api.std.numeric]`): the impls of the bundled types, a type of the
+# program, and generic functions. Shared with the WASM parity tests, so it uses only the pure
+# language and `dbg`.
+
+import Std.Numeric.{Num, Real}
+
+type Vec2[A](x: A, y: A)
+
+# A value and its derivative.
+type Dual(v: Float, d: Float)
+
+impl Dual: Num {
+  fn zero() { Dual(0.0, 0.0) }
+  fn one() { Dual(1.0, 0.0) }
+  fn add(self, other) { Dual(self.v + other.v, self.d + other.d) }
+  fn sub(self, other) { Dual(self.v - other.v, self.d - other.d) }
+  fn mul(self, other) { Dual(self.v * other.v, self.d * other.v + self.v * other.d) }
+}
+
+impl Dual: Real {
+  fn from_int(n) { Dual(Float.from_int(n), 0.0) }
+  fn from_float(x) { Dual(x, 0.0) }
+  fn neg(self) { Dual(-self.v, -self.d) }
+  fn div(self, other) {
+    q = self.v / other.v
+    Dual(q, (self.d - q * other.d) / other.v)
+  }
+  fn less_than(self, other) { self.v < other.v }
+  fn sqrt(x) {
+    r = Float.sqrt(x.v)
+    Dual(r, x.d / (2.0 * r))
+  }
+  fn sin(x) { Dual(Float.sin(x.v), x.d * Float.cos(x.v)) }
+  fn cos(x) { Dual(Float.cos(x.v), 0.0 - x.d * Float.sin(x.v)) }
+  fn tan(x) {
+    t = Float.tan(x.v)
+    Dual(t, x.d * (1.0 + t * t))
+  }
+  fn asin(x) { Dual(Float.asin(x.v), x.d / Float.sqrt(1.0 - x.v * x.v)) }
+  fn acos(x) { Dual(Float.acos(x.v), 0.0 - x.d / Float.sqrt(1.0 - x.v * x.v)) }
+  fn atan(x) { Dual(Float.atan(x.v), x.d / (1.0 + x.v * x.v)) }
+  fn atan2(y, x) {
+    n = x.v * x.v + y.v * y.v
+    Dual(Float.atan2(y.v, x.v), (y.d * x.v - x.d * y.v) / n)
+  }
+  fn pi() { Dual(Real.pi(), 0.0) }
+}
+
+fn rotate[A: Real](p: Vec2[A], angle: A) -> Vec2[A] {
+  c = Real.cos(angle)
+  s = Real.sin(angle)
+  Vec2(x: c.mul(p.x).sub(s.mul(p.y)), y: s.mul(p.x).add(c.mul(p.y)))
+}
+
+fn sum[A: Num](xs: List[A]) -> A {
+  List.fold(xs, Num.zero(), |total, x| Num.add(total, x))
+}
+
+fn power[A: Num](x: A, n: Int) -> A {
+  if n <= 0 { Num.one() } else { x.mul(power(x, n - 1)) }
+}
+
+fn nearer[A: Real](a: A, b: A) -> A {
+  if a.mul(a).less_than(b.mul(b)) { a } else { b }
+}
+
+# Every function of Num, in one value that shows whether each is the operator.
+fn arithmetic[A: Num](a: A, b: A) -> (A, A, A) {
+  (a.add(b), a.sub(b).mul(b), Num.add(Num.zero(), Num.one()))
+}
+
+# The value comes from `parse`, so the operations run on the target rather than being folded.
+fn f(s: String) -> Float {
+  Float.parse(s) escape {
+    ParseError(_) -> 0.0
+  }
+}
+
+fn main() {
+  int_max = 2147483647
+  bytes: List[UInt8] = [200, 100]
+  words: List[UInt] = [4294967295, 2]
+  longs: List[UInt64] = [18446744073709551615, 3]
+  ten: Int64 = 10
+  dbg("Num")
+  dbg(sum([1, 2, 3]))
+  dbg(sum([int_max, 1]))
+  dbg(sum(bytes))
+  dbg(sum(words))
+  dbg(sum(longs))
+  dbg(sum([f("0.5"), 0.25]))
+  empty: List[Float] = []
+  dbg(sum(empty))
+  dbg(power(ten, 12))
+  dbg(arithmetic(7, 3))
+  dbg(arithmetic(f("7.0"), 3.0))
+  dbg("Real is the functions of Float")
+  for_real(f("0.7"))
+  for_real(f("-0.3"))
+  dbg(Real.atan2(f("-1.0"), f("-2.0")) == Float.atan2(-1.0, -2.0))
+  dbg(Real.pi() == Float.atan2(f("0.0"), -1.0))
+  half: Float = Real.div(Real.from_int(1), Real.from_float(2.0))
+  dbg(half)
+  dbg(Real.neg(f("1.5")))
+  nan = f("NaN")
+  dbg(Real.less_than(1.0, f("2.0")))
+  dbg(Real.less_than(f("2.0"), 1.0))
+  dbg(Real.less_than(nan, 1.0))
+  dbg(Real.less_than(1.0, nan))
+  dbg(nearer(f("-3.0"), 2.0))
+  dbg("generic")
+  p = rotate(Vec2(f("1.0"), 0.0), f("0.1"))
+  dbg(p.x == Float.cos(0.1))
+  dbg(p.y == Float.sin(0.1))
+  q = rotate(Vec2(Dual(1.0, 0.0), Num.zero()), Dual(f("0.1"), 1.0))
+  dbg(q.x.d == -q.y.v)
+  dbg(q.y.d == q.x.v)
+  dbg(power(Dual(f("3.0"), 1.0), 2).d)
+  ()
+}
+
+fn for_real(x: Float) {
+  dbg(
+    (
+      Real.sqrt(x * x) == Float.sqrt(x * x),
+      Real.sin(x) == x.sin(),
+      Real.cos(x) == x.cos(),
+      Real.tan(x) == x.tan(),
+      Real.asin(x) == x.asin(),
+      Real.acos(x) == x.acos(),
+      Real.atan(x) == x.atan(),
+    ),
+  )
+  ()
+}

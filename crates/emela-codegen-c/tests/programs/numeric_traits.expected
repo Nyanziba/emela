@@ -1,0 +1,32 @@
+exit: 0
+--- stdout
+--- stderr
+"Num"
+6
+-2147483648
+44
+1
+2
+0.75
+0.0
+1000000000000
+(10, 12, 1)
+(10.0, 12.0, 1.0)
+"Real is the functions of Float"
+(True, True, True, True, True, True, True)
+(True, True, True, True, True, True, True)
+True
+True
+0.5
+-1.5
+True
+False
+False
+False
+2.0
+"generic"
+True
+True
+True
+True
+6.0
