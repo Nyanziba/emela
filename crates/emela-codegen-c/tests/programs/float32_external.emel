@@ -1,0 +1,37 @@
+# experimental: single-precision
+# Float32 is a boundary type of external functions (`[ext.boundary]`): a number on JS
+# (`[target.js.value]`), which is rounded to a Float32 when it comes from the host, and `float` on
+# C. An external `suspend fn` that returns one completes with `em_complete_float32` on C
+# (`[ext.c-host]`), and with a Promise on JS.
+
+@external(js, "./float32.mjs", "third")
+@external(c, "./float32.c", "emela_test_third")
+fn third(x: Float32) -> Float32 uses {}
+
+@external(js, "./float32.mjs", "widen")
+@external(c, "./float32.c", "emela_test_widen")
+fn widen(x: Float32) -> Float uses {}
+
+@external(js, "./float32.mjs", "later")
+@external(c, "./float32.c", "emela_test_later_float32")
+suspend fn later(x: Float32) -> Float32
+
+effect Wait {
+  suspend fn value() -> Float32
+}
+
+handler Waits: Wait {
+  suspend fn value(resume) {
+    resume(later(0.1))
+  }
+}
+
+fn main() {
+  dbg((third(1.0), Float32.to_float(third(1.0))))
+  dbg(widen(0.1))
+  with Waits {
+    wait <- Wait
+    dbg(Float32.to_float(wait.value()))
+  }
+  ()
+}

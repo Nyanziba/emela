@@ -496,7 +496,8 @@ impl Lower<'_> {
             | Type::UInt
             | Type::UInt64
             | Type::String
-            | Type::Float => {
+            | Type::Float
+            | Type::Float32 => {
                 let lit_of = |r: &Row| match r.test_on(v) {
                     Some(PatRef::P(Pat::Lit(lit))) => lit_const(lit),
                     _ => None,
@@ -535,10 +536,10 @@ impl Lower<'_> {
                         });
                         continue;
                     }
-                    let pty = if ty == TypeId::STRING {
-                        PrimTy::String
-                    } else {
-                        PrimTy::F64
+                    let pty = match ty {
+                        TypeId::STRING => PrimTy::String,
+                        TypeId::FLOAT32 => PrimTy::F32,
+                        _ => PrimTy::F64,
                     };
                     let c = self.assign(
                         TMP,

@@ -368,7 +368,7 @@ impl<'a> Lowerer<'a> {
         Expr::Lit(self.lit_value(self.expr_ty(id), lit))
     }
 
-    /// The integer type decides an integer's width. The range was checked by the type checker
+    /// The type decides the width of a number. The range was checked by the type checker
     /// (E3004).
     pub(super) fn lit_value(&self, ty: &Ty, lit: &Literal) -> Lit {
         match lit {
@@ -382,6 +382,11 @@ impl<'a> Lowerer<'a> {
                     Ty::Prim(Prim::UInt64) => Lit::UInt64(n as u64),
                     _ => Lit::Int(n as i32),
                 }
+            }
+            // The digits are rounded once, to the type: a binary64 on the way to a binary32 would
+            // round them twice.
+            Literal::Float(text) if matches!(ty, Ty::Prim(Prim::Float32)) => {
+                Lit::Float32(text.parse().expect("a float checked by the lexer"))
             }
             Literal::Float(text) => Lit::Float(text.parse().expect("a float checked by the lexer")),
             Literal::String(s) => Lit::String(s.clone()),

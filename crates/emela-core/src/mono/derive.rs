@@ -577,6 +577,7 @@ fn prim_op(ty: &Type) -> Option<OpTy> {
         Type::UInt => Some(OpTy::UInt),
         Type::UInt64 => Some(OpTy::UInt64),
         Type::Float => Some(OpTy::Float),
+        Type::Float32 => Some(OpTy::Float32),
         Type::Bool => Some(OpTy::Bool),
         Type::String => Some(OpTy::String),
         _ => None,

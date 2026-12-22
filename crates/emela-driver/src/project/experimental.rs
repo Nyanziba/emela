@@ -81,6 +81,12 @@ pub const FEATURES: &[Feature] = &[
         summary: "The IEEE bit patterns of `Float`, and binary32 and binary64 values in `Std.Bytes`",
     },
     Feature {
+        name: emela_resolve::SINGLE_PRECISION,
+        since: "0.29.3",
+        stage: Stage::Experimental,
+        summary: "The binary32 type `Float32` and its core module",
+    },
+    Feature {
         name: emela_resolve::NUMERIC_TRAITS,
         since: "0.29.3",
         stage: Stage::Experimental,

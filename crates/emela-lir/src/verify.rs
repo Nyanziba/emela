@@ -1597,6 +1597,7 @@ fn sig_repr(s: Sig) -> Option<Repr> {
         Sig::Int | Sig::UInt8 | Sig::UInt | Sig::Bool => Repr::I32,
         Sig::Int64 | Sig::UInt64 => Repr::I64,
         Sig::Float => Repr::F64,
+        Sig::Float32 => Repr::F32,
         // Option has a constructor with a field.
         Sig::String | Sig::Bytes | Sig::Array(_) | Sig::List(_) | Sig::Option(_) => Repr::Ref,
         Sig::Unit | Sig::Never => Repr::Void,

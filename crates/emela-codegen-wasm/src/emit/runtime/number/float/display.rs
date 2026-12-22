@@ -1,4 +1,5 @@
-//! `Float.to_string`: the shortest digits that read back as the same binary64.
+//! `Float.to_string`: the shortest digits that read back as the same binary64
+//! (for `Float32.to_string`, the same binary32).
 
 use super::*;
 
@@ -185,7 +186,7 @@ pub(super) fn inside(
     ins.end();
 }
 
-pub(super) fn to_string(b: &mut Builder, ins: &mut InstructionSink) {
+pub(super) fn to_string(b: &mut Builder, ins: &mut InstructionSink, width: Width) {
     const BITS: u32 = 1;
     const F: u32 = 2;
     const EBITS: u32 = 4;
@@ -218,8 +219,9 @@ pub(super) fn to_string(b: &mut Builder, ins: &mut InstructionSink) {
     let inf = b.string_literal(b"Infinity");
     let ninf = b.string_literal(b"-Infinity");
     let zero = b.string_literal(b"0.0");
-    // Decode.
-    ins.local_get(0);
+    // Decode. A binary32 is decoded as the binary64 of the same value; only its rounding
+    // interval differs.
+    width.value(ins);
     ins.i64_reinterpret_f64();
     ins.local_set(BITS);
     ins.local_get(BITS);
@@ -309,8 +311,8 @@ pub(super) fn to_string(b: &mut Builder, ins: &mut InstructionSink) {
     ins.i32_sub();
     ins.local_set(DEXP);
     // The rounding interval.
-    ins.local_get(0);
-    ins.call(rt(b, "float_bounds"));
+    width.value(ins);
+    ins.call(rt(b, width.bounds()));
     ins.local_set(PARITY);
     // The shortest prefix of the digits that stays in the interval. At each length try the
     // nearest p-digit decimal first, then the other side when the interval is asymmetric.

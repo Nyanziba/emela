@@ -1221,6 +1221,16 @@ fn main() {
         "float_bits",
         include_str!("../../emela-codegen-c/tests/programs/float_bits.emel"),
     ),
+    // `[fn.operator]`: `%` on Float is exact.
+    (
+        "float_remainder",
+        include_str!("../../emela-codegen-c/tests/programs/float_remainder.emel"),
+    ),
+    // Experimental `single-precision` (`[api.float32]`).
+    (
+        "single_precision",
+        include_str!("../../emela-codegen-c/tests/programs/single_precision.emel"),
+    ),
     // Experimental `numeric-traits` (`[api.std.numeric]`).
     (
         "numeric_traits",

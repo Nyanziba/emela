@@ -536,6 +536,9 @@ impl Builder<'_> {
             Repr::F64 => {
                 ins.f64_load(mem(off, 8));
             }
+            Repr::F32 => {
+                ins.f32_load(mem(off, 4));
+            }
             Repr::Void => {}
         }
     }
@@ -879,6 +882,49 @@ impl Builder<'_> {
                     ins.f64_ge();
                 }
             },
+            PrimTy::F32 => match op {
+                Add => {
+                    ins.f32_add();
+                }
+                Sub => {
+                    ins.f32_sub();
+                }
+                Mul => {
+                    ins.f32_mul();
+                }
+                Div => {
+                    ins.f32_div();
+                }
+                Rem => {
+                    let f = self.rt("fmodf");
+                    ins.call(f);
+                }
+                Neg => {
+                    ins.f32_neg();
+                }
+                Not => {
+                    ins.f32_const(0.0.into());
+                    ins.f32_eq();
+                }
+                Eq => {
+                    ins.f32_eq();
+                }
+                Ne => {
+                    ins.f32_ne();
+                }
+                Lt => {
+                    ins.f32_lt();
+                }
+                Le => {
+                    ins.f32_le();
+                }
+                Gt => {
+                    ins.f32_gt();
+                }
+                Ge => {
+                    ins.f32_ge();
+                }
+            },
             PrimTy::String => match op {
                 Eq => {
                     let f = self.rt("str_eq");
@@ -1126,6 +1172,9 @@ impl Builder<'_> {
                     self.operand(cx, ins, &args[1]);
                     if repr == Repr::F64 {
                         ins.i64_reinterpret_f64();
+                    } else if repr == Repr::F32 {
+                        ins.i32_reinterpret_f32();
+                        ins.i64_extend_i32_u();
                     } else if repr != Repr::I64 {
                         ins.i64_extend_i32_u();
                     }
@@ -1190,6 +1239,9 @@ impl Builder<'_> {
                     self.operand(cx, ins, &args[1]);
                     if repr == Repr::F64 {
                         ins.i64_reinterpret_f64();
+                    } else if repr == Repr::F32 {
+                        ins.i32_reinterpret_f32();
+                        ins.i64_extend_i32_u();
                     } else if repr != Repr::I64 {
                         ins.i64_extend_i32_u();
                     }
@@ -1251,6 +1303,10 @@ impl Builder<'_> {
                     Repr::I64 => {}
                     Repr::F64 => {
                         ins.i64_reinterpret_f64();
+                    }
+                    Repr::F32 => {
+                        ins.i32_reinterpret_f32();
+                        ins.i64_extend_i32_u();
                     }
                     Repr::Void => {
                         ins.i64_const(0);
@@ -1335,6 +1391,7 @@ impl Builder<'_> {
                 emela_lir::Const::Int(_) | emela_lir::Const::Bool(_) => Repr::I32,
                 emela_lir::Const::Int64(_) => Repr::I64,
                 emela_lir::Const::Float(_) => Repr::F64,
+                emela_lir::Const::Float32(_) => Repr::F32,
                 emela_lir::Const::String(_) => Repr::Ref,
                 emela_lir::Const::Unit => Repr::Void,
             },
@@ -1384,6 +1441,10 @@ impl Builder<'_> {
             Repr::F64 => {
                 ins.f64_reinterpret_i64();
             }
+            Repr::F32 => {
+                ins.i32_wrap_i64();
+                ins.f32_reinterpret_i32();
+            }
             Repr::Void => {
                 ins.drop();
                 return;
@@ -1426,6 +1487,9 @@ impl Builder<'_> {
             Repr::F64 => {
                 ins.f64_load(mem(0, 8));
             }
+            Repr::F32 => {
+                ins.f32_load(mem(0, 4));
+            }
             Repr::Void => unreachable!(),
         }
         ins.else_();
@@ -1438,6 +1502,9 @@ impl Builder<'_> {
             }
             Repr::F64 => {
                 ins.f64_const(0.0.into());
+            }
+            Repr::F32 => {
+                ins.f32_const(0.0.into());
             }
             Repr::Void => unreachable!(),
         }

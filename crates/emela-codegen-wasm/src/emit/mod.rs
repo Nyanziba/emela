@@ -162,6 +162,7 @@ pub(crate) fn val(r: Repr) -> ValType {
         Repr::I32 => ValType::I32,
         Repr::I64 => ValType::I64,
         Repr::F64 => ValType::F64,
+        Repr::F32 => ValType::F32,
         Repr::Ref => ValType::I32,
         Repr::Void => unreachable!("no value of the void representation"),
     }
@@ -179,6 +180,7 @@ fn repr_code(r: Repr) -> i32 {
         Repr::I32 => 1,
         Repr::I64 => 2,
         Repr::F64 => 3,
+        Repr::F32 => 5,
         Repr::Ref => 4,
     }
 }
@@ -286,6 +288,8 @@ pub(crate) struct Builder<'m> {
     /// (the runtime's `String.split` / `String.code_points` build lists).
     pub(crate) cons_ref_desc: u32,
     pub(crate) cons_val_desc: u32,
+    /// See [`Builder::has_f32`].
+    has_f32: bool,
     /// The static buffers of the Float runtime (allocated only when the program uses Float).
     pub(crate) float_area: u32,
     pub(crate) data: Vec<u8>,
@@ -347,6 +351,7 @@ impl<'m> Builder<'m> {
             str_desc: 0,
             cons_ref_desc: 0,
             cons_val_desc: 0,
+            has_f32: false,
             float_area: 0,
             data: vec![0; layout::STATIC_START as usize],
             rt_data: FxHashMap::default(),
@@ -367,6 +372,16 @@ impl<'m> Builder<'m> {
             tests: false,
             fiber_plan: None,
         };
+        b.has_f32 = m.functions.iter().any(|(_, f)| {
+            f.vars
+                .iter()
+                .map(|(_, v)| v.ty)
+                .chain([f.ret])
+                .any(|ty| match b.leaves(ty) {
+                    Some(leaves) => leaves.contains(&Repr::F32),
+                    None => b.repr(ty) == Repr::F32,
+                })
+        });
         b.str_desc = b.string_desc();
         b.cons_ref_desc = b.list_desc(true);
         b.cons_val_desc = b.list_desc(false);
@@ -396,6 +411,12 @@ impl<'m> Builder<'m> {
     /// scratch local for a box (E1 step 5).
     fn has_values(&self) -> bool {
         self.values.any()
+    }
+
+    /// Whether a variable or a result of the module holds a Float32 in a local. What only a Float32
+    /// needs is left out of the other modules, so their bytes do not change.
+    pub(crate) fn has_f32(&self) -> bool {
+        self.has_f32
     }
 
     pub(crate) fn internal(&mut self, message: impl Into<String>) {
@@ -879,6 +900,9 @@ impl<'m> Builder<'m> {
             Const::Float(x) => {
                 ins.f64_const((*x).into());
             }
+            Const::Float32(x) => {
+                ins.f32_const((*x).into());
+            }
             Const::Bool(b) => {
                 ins.i32_const(i32::from(*b));
             }
@@ -938,6 +962,9 @@ impl<'m> Builder<'m> {
             Repr::F64 => {
                 ins.f64_store(mem(off, 8));
             }
+            Repr::F32 => {
+                ins.f32_store(mem(off, 4));
+            }
             Repr::Void => {}
         }
     }
@@ -953,6 +980,9 @@ impl<'m> Builder<'m> {
             }
             Repr::F64 => {
                 ins.f64_load(mem(off, 8));
+            }
+            Repr::F32 => {
+                ins.f32_load(mem(off, 4));
             }
             Repr::Void => {}
         }
@@ -1070,6 +1100,10 @@ impl<'m> Builder<'m> {
             Repr::F64 => {
                 self.operand(cx, ins, o);
                 ins.f64_store(mem(off, 8));
+            }
+            Repr::F32 => {
+                self.operand(cx, ins, o);
+                ins.f32_store(mem(off, 4));
             }
         }
     }
@@ -1521,6 +1555,7 @@ impl<'m> Builder<'m> {
                                 Repr::I32 | Repr::Ref => ins.i32_load(mem(HDR, 4)),
                                 Repr::I64 => ins.i64_load(mem(HDR, 8)),
                                 Repr::F64 => ins.f64_load(mem(HDR, 8)),
+                                Repr::F32 => ins.f32_load(mem(HDR, 4)),
                                 Repr::Void => unreachable!(),
                             };
                         }
@@ -1592,6 +1627,10 @@ fn dummy_return(ins: &mut InstructionSink, ret: Repr) {
             ins.f64_const(0.0.into());
             ins.return_();
         }
+        Repr::F32 => {
+            ins.f32_const(0.0.into());
+            ins.return_();
+        }
     }
 }
 
@@ -1608,6 +1647,9 @@ fn dummy_return_values(ins: &mut InstructionSink, leaves: &[Repr]) {
             }
             Repr::F64 => {
                 ins.f64_const(0.0.into());
+            }
+            Repr::F32 => {
+                ins.f32_const(0.0.into());
             }
         }
     }
@@ -1635,7 +1677,7 @@ struct FnCtx<'a> {
     local: Vec<u32>,
     /// `Some` when the variable is held by value in a span of locals.
     spans: Vec<Option<LocalSpan>>,
-    scratch_base: [u32; 4],
+    scratch_base: [u32; 5],
     /// A scratch local for the reference of a box while an escape boundary boxes or unboxes a
     /// value (E1 step 5). Only declared when the module holds some value by value.
     box_ref: Option<u32>,
@@ -1696,8 +1738,8 @@ impl<'a> FnCtx<'a> {
         // the general temporaries. At least one of each so a temporary always exists. A value
         // held by value takes one slot per leaf, so a whole `recur` needs the sum of the leaves.
         let count = recur_slots(f, b).max(1);
-        let mut scratch_base = [0u32; 4];
-        for base in scratch_base.iter_mut() {
+        let mut scratch_base = [0u32; 5];
+        for base in scratch_base.iter_mut().take(4) {
             *base = next;
             next += count;
         }
@@ -1715,6 +1757,11 @@ impl<'a> FnCtx<'a> {
         } else {
             None
         };
+        // Those of Float32, for the same reason only in a module that has one.
+        if b.has_f32() {
+            scratch_base[4] = next;
+            decls.push((count, ValType::F32));
+        }
         let ret = b.repr(f.ret);
         let ret_leaves = match b.leaves(f.ret) {
             Some(leaves) => leaves.to_vec(),
@@ -1761,6 +1808,7 @@ impl<'a> FnCtx<'a> {
             Repr::I32 => self.scratch_base[0],
             Repr::I64 => self.scratch_base[1],
             Repr::F64 => self.scratch_base[2],
+            Repr::F32 => self.scratch_base[4],
             Repr::Ref => self.scratch_base[3],
             Repr::Void => self.scratch_base[0],
         };

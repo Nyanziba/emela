@@ -1,0 +1,83 @@
+# experimental: single-precision
+# A Float32 where values of any type are moved: across suspension points, through Deferred, Queue,
+# Task and Exit, as the value an operation resumes with, in arrays and in closures.
+import Std.Array.{Array}
+import Std.Task.{Task}
+import Std.Exit.{Exit}
+import Std.Deferred.{Deferred}
+import Std.Queue.{Queue}
+
+type Pose(x: Float32, y: Float32, theta: Float32)
+
+type Mixed(n: Int, x: Float32, d: Float)
+
+effect Sensor {
+  suspend fn range(scale: Float32) -> Float32
+  suspend fn pose(at: Mixed) -> Pose
+  fn gain() -> Float32
+}
+
+handler Laser(offset: Float32): Sensor {
+  init(offset: Float32) { Self(offset:) }
+
+  suspend fn range(scale, resume) {
+    with d = Deferred {
+      _ = d.complete(scale * 0.1)
+      half: Float32 = d.await()
+      resume(half + self.offset)
+    }
+  }
+
+  suspend fn pose(at, resume) {
+    with d = Deferred {
+      _ = d.complete(at)
+      m = d.await()
+      resume(Pose(m.x, self.offset, Float32.from_float(m.d) + Float32.from_int(m.n)))
+    }
+  }
+
+  fn gain() { self.offset * 3.0 }
+}
+
+fn apply[A](f: fn(A) -> A, x: A) -> A {
+  f(x)
+}
+
+fn total(xs: Array[Float32], i: Int, acc: Float32) -> Float32 {
+  if i >= Array.size(xs) { acc } else {
+    Array.get(xs, i) match {
+      Some(x) -> total(xs, i + 1, acc + x)
+      None    -> acc
+    }
+  }
+}
+
+fn main() -> () uses { Async } {
+  before: Float32 = 0.3
+  with sensor = Laser(offset: 0.2) {
+    dbg(sensor.range(3.0))
+    dbg(sensor.pose(Mixed(2, before, 0.1)))
+    dbg(sensor.gain())
+    dbg(before + sensor.range(0.0 - 1.0))
+  }
+  with q = Queue[Float32](capacity: 2) {
+    q.offer(0.1)
+    q.offer(before)
+    dbg((q.take(), q.take()))
+    dbg(q.try_offer(before / 2.0))
+    dbg(q.poll())
+  } escape { _ -> None }
+  with group = Task.Group {
+    a = group.start(|| before * 2.0)
+    b = group.start(|| Float32.from_int(1) / 3.0)
+    dbg(Task.join(a) + Task.join(b))
+  }
+  dbg(Task.map([before, 0.1], |x| x + 0.5))
+  dbg(Exit.attempt(|| before + 0.1))
+  xs: Array[Float32] = Array.from_list([0.1, 0.2, 0.3])
+  dbg(xs)
+  dbg(total(Array.set(xs, 1, 1.0e-7), 0, 0.0))
+  dbg(total(Array.from_list(List.map(List.range(0, 5), |i| Float32.from_int(i) * 0.1)), 0, 0.0))
+  dbg(apply(|x| x * before, 0.1))
+  ()
+}

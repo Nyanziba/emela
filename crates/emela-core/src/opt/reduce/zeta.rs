@@ -289,7 +289,8 @@ fn is_copy_value(m: &Module, e: &Expr, owners: &Owners, depth: u32) -> bool {
             | Lit::UInt64(_)
             | Lit::Bool(_)
             | Lit::Unit
-            | Lit::Float(_),
+            | Lit::Float(_)
+            | Lit::Float32(_),
         ) => true,
         _ => false,
     }

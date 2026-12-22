@@ -414,7 +414,8 @@ impl Emitter<'_> {
 
     /// The JS expression converting `v` (a JS expression, used once) of type `ty` across the
     /// boundary in direction `dir` (spec 12.4, 12.5). Strings from the host are made well formed,
-    /// unsigned integers from the host are checked to be in the range of their type, Bytes and
+    /// unsigned integers from the host are checked to be in the range of their type, a Float32 from
+    /// the host is rounded to one, Bytes and
     /// Arrays from the host are checked and copied, an Array's elements converted one by one
     /// (`[target.js.value]`), and callbacks are wrapped to convert their arguments and results;
     /// other values pass as is. `site` says what `v` is, for the defect message of a
@@ -457,6 +458,7 @@ impl Emitter<'_> {
                     None => format!("{}({v}, {})", self.rt("$hostUint64"), js_string(&message)),
                 }
             }
+            (Type::Float32, Dir::FromHost) => format!("{}({v})", self.rt("$toFloat32")),
             (Type::Array(elem), Dir::FromHost) => {
                 let message = match site {
                     Site::Return(f) => {

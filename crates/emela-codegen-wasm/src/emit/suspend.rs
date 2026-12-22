@@ -74,7 +74,7 @@ pub(crate) struct Plan {
     /// The table index of `attempt_resume`, when some attempt's function may suspend.
     pub(crate) attempt_table: u32,
     /// The resume functions' table indices, by `repr_index`.
-    resume_table: [u32; 5],
+    resume_table: [u32; 6],
     machines: Vec<MachinePlan>,
 }
 
@@ -84,6 +84,7 @@ fn repr_index(r: Repr) -> usize {
         Repr::I32 => 1,
         Repr::I64 => 2,
         Repr::F64 => 3,
+        Repr::F32 => 5,
         Repr::Ref => 4,
     }
 }
@@ -180,7 +181,7 @@ pub(crate) fn reserve(b: &mut Builder<'_>) {
             twice_prefix: 0,
             unwinding: 0,
             attempt_table: 0,
-            resume_table: [0; 5],
+            resume_table: [0; 6],
             machines,
         });
     }
@@ -235,16 +236,18 @@ pub(crate) fn prepare(b: &mut Builder<'_>) {
     });
     let interrupted = b.nullary(interrupted_desc);
     let twice_prefix = b.string_literal(b"resume called twice in ");
-    let mut resume_table = [0u32; 5];
+    let mut resume_table = [0u32; 6];
     for (i, name) in [
         "resume_void",
         "resume_i32",
         "resume_i64",
         "resume_f64",
         "resume_ref",
+        "resume_f32",
     ]
     .into_iter()
     .enumerate()
+    .take(if b.has_f32() { 6 } else { 5 })
     {
         let index = b.rt(name);
         let table = b.table_funcs.len() as u32;
@@ -572,6 +575,7 @@ fn emit_restore_vars(mcx: &mut Mcx<'_, '_>, ins: &mut InstructionSink, r: &Resum
                         Repr::I32 | Repr::Ref => ins.i32_load(mem(off, 4)),
                         Repr::I64 => ins.i64_load(mem(off, 8)),
                         Repr::F64 => ins.f64_load(mem(off, 8)),
+                        Repr::F32 => ins.f32_load(mem(off, 4)),
                         Repr::Void => continue,
                     };
                     ins.local_set(mcx.cx.leaf(v, i));
@@ -591,6 +595,7 @@ fn emit_restore_vars(mcx: &mut Mcx<'_, '_>, ins: &mut InstructionSink, r: &Resum
                     Repr::I32 | Repr::Ref => ins.i32_load(mem(off, 4)),
                     Repr::I64 => ins.i64_load(mem(off, 8)),
                     Repr::F64 => ins.f64_load(mem(off, 8)),
+                    Repr::F32 => ins.f32_load(mem(off, 4)),
                     Repr::Void => continue,
                 };
                 ins.local_set(mcx.local(v));
@@ -660,6 +665,9 @@ fn emit_trampoline(b: &mut Builder<'_>, f: &Function, mp: MachinePlan) -> WasmFu
                 ValType::F64 => {
                     ins.f64_const(0.0.into());
                 }
+                ValType::F32 => {
+                    ins.f32_const(0.0.into());
+                }
                 _ => {}
             }
         }
@@ -684,6 +692,9 @@ fn emit_trampoline(b: &mut Builder<'_>, f: &Function, mp: MachinePlan) -> WasmFu
                 }
                 Repr::F64 => {
                     ins.f64_store(mem(0, 8));
+                }
+                Repr::F32 => {
+                    ins.f32_store(mem(0, 4));
                 }
                 Repr::Void => {}
             }
@@ -1289,6 +1300,9 @@ fn compile_edge(
                         Repr::F64 => {
                             ins.f64_load(mem(0, 8));
                         }
+                        Repr::F32 => {
+                            ins.f32_load(mem(0, 4));
+                        }
                         Repr::Void => {}
                     }
                     ins.local_set(mcx.cx.leaf(d, 0));
@@ -1311,6 +1325,9 @@ fn compile_edge(
                         }
                         Repr::F64 => {
                             ins.f64_load(mem(0, 8));
+                        }
+                        Repr::F32 => {
+                            ins.f32_load(mem(0, 4));
                         }
                         Repr::Void => {}
                     }

@@ -306,6 +306,7 @@ impl IntWidth {
             | OpTy::UInt
             | OpTy::UInt64
             | OpTy::Float
+            | OpTy::Float32
             | OpTy::Bool
             | OpTy::String
             | OpTy::Structural => None,
@@ -973,6 +974,7 @@ fn literal(lit: &Lit) -> Interval {
         | Lit::UInt(_)
         | Lit::UInt64(_)
         | Lit::Float(_)
+        | Lit::Float32(_)
         | Lit::String(_)
         | Lit::Unit => Interval::Top,
     }

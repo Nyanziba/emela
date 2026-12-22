@@ -1,10 +1,10 @@
-//! `Float.parse`: the binary64 nearest to a decimal text.
+//! `Float.parse`: the binary64 nearest to a decimal text (for `Float32.parse`, the binary32).
 
 use super::*;
 
 // ---- parse ----
 
-pub(super) fn parse(b: &mut Builder, ins: &mut InstructionSink) {
+pub(super) fn parse(b: &mut Builder, ins: &mut InstructionSink, width: Width) {
     const EXPE: u32 = 3;
     const K: u32 = 4;
     const MANT: u32 = 5;
@@ -54,7 +54,7 @@ pub(super) fn parse(b: &mut Builder, ins: &mut InstructionSink) {
     ins.local_get(FLAG);
     ins.if_(BlockType::Empty);
     ins.f64_const(f64::NAN.into());
-    finish(b, ins, None);
+    finish(b, ins, width, None);
     ins.end();
     ins.end();
     ins.local_get(N);
@@ -104,7 +104,7 @@ pub(super) fn parse(b: &mut Builder, ins: &mut InstructionSink) {
     ins.local_get(FLAG);
     ins.if_(BlockType::Empty);
     ins.f64_const(f64::INFINITY.into());
-    finish(b, ins, Some(NEG));
+    finish(b, ins, width, Some(NEG));
     ins.end();
     ins.end();
     // Integer digits.
@@ -377,7 +377,7 @@ pub(super) fn parse(b: &mut Builder, ins: &mut InstructionSink) {
     ins.i32_eqz();
     ins.if_(BlockType::Empty);
     ins.f64_const(0.0.into());
-    finish(b, ins, Some(NEG));
+    finish(b, ins, width, Some(NEG));
     ins.end();
     // `k` is the power of ten of the least significant kept digit.
     ins.local_get(SIG);
@@ -398,7 +398,7 @@ pub(super) fn parse(b: &mut Builder, ins: &mut InstructionSink) {
     ins.i64_ge_s();
     ins.if_(BlockType::Empty);
     ins.f64_const(f64::INFINITY.into());
-    finish(b, ins, Some(NEG));
+    finish(b, ins, width, Some(NEG));
     ins.end();
     ins.local_get(K);
     ins.local_get(L);
@@ -408,7 +408,7 @@ pub(super) fn parse(b: &mut Builder, ins: &mut InstructionSink) {
     ins.i64_le_s();
     ins.if_(BlockType::Empty);
     ins.f64_const(0.0.into());
-    finish(b, ins, Some(NEG));
+    finish(b, ins, width, Some(NEG));
     ins.end();
     // The naive value: the first 19 digits and their power of ten.
     ins.local_get(L);
@@ -497,6 +497,14 @@ pub(super) fn parse(b: &mut Builder, ins: &mut InstructionSink) {
     ins.end();
     ins.end();
     ins.end();
+    // The naive value of a binary32 has been rounded twice, which the loop below corrects like any
+    // other error.
+    if width == Width::Single {
+        ins.local_get(Y);
+        ins.f32_demote_f64();
+        ins.f64_promote_f32();
+        ins.local_set(Y);
+    }
     // Move by single neighbours until the input is inside the rounding interval. The naive value
     // is within a few ulps, so this takes a handful of steps; the guard only stops a bug from
     // spinning forever.
@@ -510,18 +518,18 @@ pub(super) fn parse(b: &mut Builder, ins: &mut InstructionSink) {
     ins.i32_gt_s();
     ins.if_(BlockType::Empty);
     ins.local_get(Y);
-    finish(b, ins, Some(NEG));
+    finish(b, ins, width, Some(NEG));
     ins.end();
     ins.local_get(Y);
-    ins.i64_reinterpret_f64();
+    width.to_bits(ins);
     ins.local_set(YBITS);
     // +Infinity: the previous value is the largest finite one.
     ins.local_get(YBITS);
-    ins.i64_const(0x7ff0_0000_0000_0000);
+    ins.i64_const(width.infinity_bits());
     ins.i64_eq();
     ins.if_(BlockType::Empty);
-    ins.f64_const(f64::MAX.into());
-    ins.call(rt(b, "float_bounds"));
+    ins.f64_const(width.max().into());
+    ins.call(rt(b, width.bounds()));
     ins.local_set(PARITY);
     ins.i32_const(din);
     ins.local_get(L);
@@ -540,9 +548,9 @@ pub(super) fn parse(b: &mut Builder, ins: &mut InstructionSink) {
     ins.i32_ge_s();
     ins.if_(BlockType::Empty);
     ins.f64_const(f64::INFINITY.into());
-    finish(b, ins, Some(NEG));
+    finish(b, ins, width, Some(NEG));
     ins.end();
-    ins.f64_const(f64::MAX.into());
+    ins.f64_const(width.max().into());
     ins.local_set(Y);
     ins.br(0);
     ins.end();
@@ -550,8 +558,8 @@ pub(super) fn parse(b: &mut Builder, ins: &mut InstructionSink) {
     ins.local_get(YBITS);
     ins.i64_eqz();
     ins.if_(BlockType::Empty);
-    ins.f64_const(f64::from_bits(1).into());
-    ins.call(rt(b, "float_bounds"));
+    ins.f64_const(width.min_subnormal().into());
+    ins.call(rt(b, width.bounds()));
     ins.local_set(PARITY);
     ins.i32_const(din);
     ins.local_get(L);
@@ -570,15 +578,15 @@ pub(super) fn parse(b: &mut Builder, ins: &mut InstructionSink) {
     ins.i32_le_s();
     ins.if_(BlockType::Empty);
     ins.f64_const(0.0.into());
-    finish(b, ins, Some(NEG));
+    finish(b, ins, width, Some(NEG));
     ins.end();
-    ins.f64_const(f64::from_bits(1).into());
+    ins.f64_const(width.min_subnormal().into());
     ins.local_set(Y);
     ins.br(0);
     ins.end();
     // The interval of the candidate.
     ins.local_get(Y);
-    ins.call(rt(b, "float_bounds"));
+    ins.call(rt(b, width.bounds()));
     ins.local_set(PARITY);
     ins.i32_const(din);
     ins.local_get(L);
@@ -600,7 +608,7 @@ pub(super) fn parse(b: &mut Builder, ins: &mut InstructionSink) {
     ins.local_get(YBITS);
     ins.i64_const(1);
     ins.i64_sub();
-    ins.f64_reinterpret_i64();
+    width.value_of_bits(ins);
     ins.local_set(Y);
     ins.br(1);
     ins.end();
@@ -612,12 +620,12 @@ pub(super) fn parse(b: &mut Builder, ins: &mut InstructionSink) {
     ins.i32_eqz();
     ins.if_(BlockType::Empty);
     ins.local_get(Y);
-    finish(b, ins, Some(NEG));
+    finish(b, ins, width, Some(NEG));
     ins.end();
     ins.local_get(YBITS);
     ins.i64_const(1);
     ins.i64_sub();
-    ins.f64_reinterpret_i64();
+    width.value_of_bits(ins);
     ins.local_set(Y);
     ins.br(1);
     ins.end();
@@ -641,7 +649,7 @@ pub(super) fn parse(b: &mut Builder, ins: &mut InstructionSink) {
     ins.local_get(YBITS);
     ins.i64_const(1);
     ins.i64_add();
-    ins.f64_reinterpret_i64();
+    width.value_of_bits(ins);
     ins.local_set(Y);
     ins.br(1);
     ins.end();
@@ -653,7 +661,7 @@ pub(super) fn parse(b: &mut Builder, ins: &mut InstructionSink) {
     ins.i32_and();
     ins.if_(BlockType::Empty);
     ins.local_get(Y);
-    finish(b, ins, Some(NEG));
+    finish(b, ins, width, Some(NEG));
     ins.end();
     // Inside the interval.
     ins.local_get(CMP);
@@ -661,24 +669,24 @@ pub(super) fn parse(b: &mut Builder, ins: &mut InstructionSink) {
     ins.i32_lt_s();
     ins.if_(BlockType::Empty);
     ins.local_get(Y);
-    finish(b, ins, Some(NEG));
+    finish(b, ins, width, Some(NEG));
     ins.end();
     // Otherwise the next value.
     ins.local_get(YBITS);
     ins.i64_const(1);
     ins.i64_add();
-    ins.f64_reinterpret_i64();
+    width.value_of_bits(ins);
     ins.local_set(Y);
     ins.br(0);
     ins.end();
     ins.end();
     ins.local_get(Y);
-    finish(b, ins, Some(NEG));
+    finish(b, ins, width, Some(NEG));
 }
 
 /// Pushes `neg` and the `Some` descriptor, calls `float_some` with the value already on the stack,
 /// and returns from the function.
-pub(super) fn finish(b: &mut Builder, ins: &mut InstructionSink, neg: Option<u32>) {
+pub(super) fn finish(b: &mut Builder, ins: &mut InstructionSink, width: Width, neg: Option<u32>) {
     match neg {
         Some(n) => {
             ins.local_get(n);
@@ -688,6 +696,6 @@ pub(super) fn finish(b: &mut Builder, ins: &mut InstructionSink, neg: Option<u32
         }
     };
     ins.local_get(1);
-    ins.call(rt(b, "float_some"));
+    ins.call(rt(b, width.some()));
     ins.return_();
 }

@@ -23,12 +23,15 @@ use super::*;
 use display::to_string;
 use limbs::{bounds, dec_build, dec_cmp, limbs_mul, pow10, some};
 use parse::parse;
+use width::Width;
 
 use emela_core::Builtin;
 
 mod display;
 mod limbs;
 mod parse;
+pub(in crate::emit::runtime) mod single;
+mod width;
 
 pub(in crate::emit::runtime) const FUNCS: &[Sig] = &[
     // Exact decimal helpers (base 10^9 limbs, then ASCII digits).
@@ -101,15 +104,15 @@ pub(in crate::emit::runtime) fn emit(
         "dec_build" => dec_build(b, ins),
         "dec_cmp" => dec_cmp(ins),
         "float_pow10" => pow10(ins),
-        "float_bounds" => bounds(b, ins),
-        "float_some" => some(b, ins),
-        "float_to_int" => to_int(b, ins),
-        "float_floor" => round_to_int(b, ins, "floor"),
-        "float_ceil" => round_to_int(b, ins, "ceil"),
-        "float_round" => round_half_away(b, ins),
-        "float_truncate" => round_to_int(b, ins, "trunc"),
-        "float_to_string" => to_string(b, ins),
-        "float_parse" => parse(b, ins),
+        "float_bounds" => bounds(b, ins, Width::Double),
+        "float_some" => some(b, ins, Width::Double),
+        "float_to_int" => to_int(b, ins, Width::Double),
+        "float_floor" => round_to_int(b, ins, Width::Double, "floor"),
+        "float_ceil" => round_to_int(b, ins, Width::Double, "ceil"),
+        "float_round" => round_half_away(b, ins, Width::Double),
+        "float_truncate" => round_to_int(b, ins, Width::Double, "trunc"),
+        "float_to_string" => to_string(b, ins, Width::Double),
+        "float_parse" => parse(b, ins, Width::Double),
         _ => return false,
     }
     true
@@ -119,7 +122,8 @@ pub(in crate::emit::runtime) fn emit(
 
 /// Whether reachable code reaches a Float builtin that this module implements.
 pub(in crate::emit::runtime) fn used(b: &Builder) -> bool {
-    b.reaches_builtin(implemented)
+    // The Float32 runtime works out its digits with the functions of this module.
+    b.reaches_builtin(implemented) || single::used(b)
 }
 
 fn implemented(op: Builtin) -> bool {
@@ -223,8 +227,8 @@ fn bump(ins: &mut InstructionSink, index: u32) {
 // ---- Float -> Int ----
 
 /// The range check and the conversion (`[target.number]`): NaN and anything outside Int is a
-/// defect.
-fn to_int(b: &mut Builder, ins: &mut InstructionSink) {
+/// defect. The arguments are the value, for the message, and the rounded value as binary64.
+fn to_int(b: &mut Builder, ins: &mut InstructionSink, width: Width) {
     const SHOWN: u32 = 2;
     const HEAD: u32 = 3;
     const MSG: u32 = 4;
@@ -240,7 +244,7 @@ fn to_int(b: &mut Builder, ins: &mut InstructionSink) {
     let prefix = b.string_literal(b"cannot convert ");
     let suffix = b.string_literal(b" to Int");
     ins.local_get(0);
-    ins.call(rt(b, "float_to_string"));
+    ins.call(rt(b, width.to_string()));
     ins.local_set(SHOWN);
     ins.i32_const(prefix as i32);
     ins.local_get(SHOWN);
@@ -264,23 +268,23 @@ fn to_int(b: &mut Builder, ins: &mut InstructionSink) {
     ins.i32_trunc_f64_s();
 }
 
-fn round_to_int(b: &mut Builder, ins: &mut InstructionSink, how: &str) {
+fn round_to_int(b: &mut Builder, ins: &mut InstructionSink, width: Width, how: &str) {
     ins.local_get(0);
-    ins.local_get(0);
+    width.value(ins);
     match how {
         "floor" => ins.f64_floor(),
         "ceil" => ins.f64_ceil(),
         _ => ins.f64_trunc(),
     };
-    ins.call(rt(b, "float_to_int"));
+    ins.call(rt(b, width.to_int()));
 }
 
 /// Ties away from zero (`[target.number]`), unlike `f64.nearest` (ties to even).
-fn round_half_away(b: &mut Builder, ins: &mut InstructionSink) {
+fn round_half_away(b: &mut Builder, ins: &mut InstructionSink, width: Width) {
     const A: u32 = 1;
     const F: u32 = 2;
     // `a` is the magnitude.
-    ins.local_get(0);
+    width.value(ins);
     ins.f64_abs();
     ins.local_set(A);
     ins.local_get(A);
@@ -300,7 +304,7 @@ fn round_half_away(b: &mut Builder, ins: &mut InstructionSink) {
     ins.end();
     ins.local_set(F);
     // Back to the input's sign (this also keeps `-0.0`).
-    ins.local_get(0);
+    width.value(ins);
     ins.f64_const(0.0.into());
     ins.f64_lt();
     ins.if_(BlockType::Empty);
@@ -310,7 +314,7 @@ fn round_half_away(b: &mut Builder, ins: &mut InstructionSink) {
     ins.end();
     ins.local_get(0);
     ins.local_get(F);
-    ins.call(rt(b, "float_to_int"));
+    ins.call(rt(b, width.to_int()));
 }
 
 /// Turns an equality with the kept prefix into "greater" when a nonzero digit was dropped.

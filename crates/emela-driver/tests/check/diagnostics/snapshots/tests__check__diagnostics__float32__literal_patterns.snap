@@ -1,0 +1,13 @@
+---
+source: crates/emela-driver/tests/check/diagnostics/float32.rs
+expression: "rendered(ENABLED,\nr#\"fn f(x: Float32) -> Int {\n  x match {\n    0.1 -> 1\n    0.10000000149011612 -> 2\n    _ -> 3\n  }\n}\n\nfn g(x: Float) -> Int {\n  x match {\n    0.1 -> 1\n    0.10000000149011612 -> 2\n    _ -> 3\n  }\n}\n\nfn main() {\n  dbg(f(0.1) + g(0.1))\n  ()\n}\n\"#)"
+---
+warning[W3101]: unreachable match arm
+   ╭─[ src/main.emel:4:5 ]
+   │
+ 4 │     0.10000000149011612 -> 2
+   │     ─────────┬─────────  
+   │              ╰─────────── 
+───╯
+
+1 warning

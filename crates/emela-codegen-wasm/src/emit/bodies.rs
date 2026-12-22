@@ -218,6 +218,9 @@ impl Builder<'_> {
                 Repr::F64 => {
                     ins.f64_store(mem(CONST_VALUE, 8));
                 }
+                Repr::F32 => {
+                    ins.f32_store(mem(CONST_VALUE, 4));
+                }
             }
             if ret == Repr::Ref {
                 ins.local_get(TEMP);
@@ -289,6 +292,10 @@ impl Builder<'_> {
             Repr::F64 => {
                 ins.i32_const(cell as i32);
                 ins.f64_load(mem(CONST_VALUE, 8));
+            }
+            Repr::F32 => {
+                ins.i32_const(cell as i32);
+                ins.f32_load(mem(CONST_VALUE, 4));
             }
         }
     }

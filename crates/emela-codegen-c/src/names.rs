@@ -79,6 +79,23 @@ pub(crate) fn float(x: f64) -> String {
     }
 }
 
+/// A binary32 constant. The shortest digits of the value read back as it once, with the `f` suffix.
+pub(crate) fn float32(x: f32) -> String {
+    if x.is_nan() {
+        "(0.0f / 0.0f)".to_owned()
+    } else if x.is_infinite() {
+        if x > 0.0 {
+            "(1.0f / 0.0f)"
+        } else {
+            "(-1.0f / 0.0f)"
+        }
+        .to_owned()
+    } else {
+        // `Debug` always writes a `.` or an exponent, which the suffix needs.
+        format!("{x:?}f")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

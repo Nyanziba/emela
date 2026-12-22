@@ -480,7 +480,7 @@ impl<'a> Verifier<'a> {
                 match op {
                     UnOp::Neg => {
                         // Unary minus on an unsigned type is a compile error (`[fn.operator]`).
-                        if !matches!(ty, OpTy::Int | OpTy::Int64 | OpTy::Float) {
+                        if !matches!(ty, OpTy::Int | OpTy::Int64 | OpTy::Float | OpTy::Float32) {
                             self.error("negation of a non-number".to_owned());
                         }
                         self.expect(t, op_ty_type(*ty), "operand");

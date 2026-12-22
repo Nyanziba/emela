@@ -1051,6 +1051,7 @@ impl TyTable {
                 "UInt" => Ty::UINT,
                 "UInt64" => Ty::UINT64,
                 "Float" => Ty::FLOAT,
+                "Float32" => Ty::FLOAT32,
                 "String" => Ty::STRING,
                 "Never" => Ty::Never,
                 "List" => Ty::list(self.lower_in(program, scope, args[0], positive, diags)),

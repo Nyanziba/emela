@@ -327,6 +327,14 @@ impl Emitter<'_> {
             Builtin::FloatFromBits => named("em_float_from_bits"),
             Builtin::FloatToF32Bits => named("em_float_to_f32_bits"),
             Builtin::FloatFromF32Bits => named("em_float_from_f32_bits"),
+            Builtin::Float32ToString => named("em_float32_to_string"),
+            Builtin::Float32Parse => named("em_float32_parse"),
+            Builtin::Float32FromFloat | Builtin::Float32FromInt => format!("(float){}", a[0]),
+            Builtin::Float32ToFloat => format!("(double){}", a[0]),
+            Builtin::Float32Floor => named("em_float32_floor"),
+            Builtin::Float32Ceil => named("em_float32_ceil"),
+            Builtin::Float32Round => named("em_float32_round"),
+            Builtin::Float32Truncate => named("em_float32_truncate"),
             Builtin::CellNew => {
                 let Some(d) = dst else { return };
                 let content = args

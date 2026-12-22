@@ -258,6 +258,7 @@ fn build_layout(
             Repr::I32 => leaves.push(Repr::I32),
             Repr::I64 => leaves.push(Repr::I64),
             Repr::F64 => leaves.push(Repr::F64),
+            Repr::F32 => leaves.push(Repr::F32),
             // A nested record or tuple, held inline. Anything else is a reference, which has no
             // place in a value. An array element rejects every reference field (see
             // [`all_scalar`]).

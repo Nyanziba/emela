@@ -429,7 +429,7 @@ pub(super) fn pow10(ins: &mut InstructionSink) {
 /// `float_bounds(y)`: writes the exact decimal digits and exponents of the midpoints to the
 /// neighbours of the positive finite `y` into the meta area, and returns the low bit of its
 /// mantissa (the round-to-even tie rule).
-pub(super) fn bounds(b: &mut Builder, ins: &mut InstructionSink) {
+pub(super) fn bounds(b: &mut Builder, ins: &mut InstructionSink, width: Width) {
     const BITS: u32 = 1;
     const F: u32 = 2;
     const M: u32 = 3;
@@ -441,13 +441,14 @@ pub(super) fn bounds(b: &mut Builder, ins: &mut InstructionSink) {
     const POW: u32 = 9;
     const SHIFT: u32 = 10;
     let meta = area(b, AREA_META);
+    let mask = (1i64 << width.mantissa_bits()) - 1;
     ins.local_get(0);
-    ins.i64_reinterpret_f64();
+    width.to_bits(ins);
     ins.local_set(BITS);
     ins.local_get(BITS);
-    ins.i64_const(52);
+    ins.i64_const(width.mantissa_bits());
     ins.i64_shr_u();
-    ins.i64_const(0x7ff);
+    ins.i64_const(width.exponent_mask());
     ins.i64_and();
     ins.i32_wrap_i64();
     ins.local_set(EBITS);
@@ -455,23 +456,23 @@ pub(super) fn bounds(b: &mut Builder, ins: &mut InstructionSink) {
     ins.i32_eqz();
     ins.if_(BlockType::Result(ValType::I64));
     ins.local_get(BITS);
-    ins.i64_const(I64_MASK);
+    ins.i64_const(mask);
     ins.i64_and();
     ins.else_();
     ins.local_get(BITS);
-    ins.i64_const(I64_MASK);
+    ins.i64_const(mask);
     ins.i64_and();
-    ins.i64_const(1i64 << 52);
+    ins.i64_const(1i64 << width.mantissa_bits());
     ins.i64_or();
     ins.end();
     ins.local_set(F);
     ins.local_get(EBITS);
     ins.i32_eqz();
     ins.if_(BlockType::Result(ValType::I32));
-    ins.i32_const(-1074);
+    ins.i32_const(width.min_exponent());
     ins.else_();
     ins.local_get(EBITS);
-    ins.i32_const(1075);
+    ins.i32_const(1 - width.min_exponent());
     ins.i32_sub();
     ins.end();
     ins.local_set(E);
@@ -481,7 +482,7 @@ pub(super) fn bounds(b: &mut Builder, ins: &mut InstructionSink) {
     ins.i32_const(2);
     ins.i32_ge_s();
     ins.local_get(BITS);
-    ins.i64_const(I64_MASK);
+    ins.i64_const(mask);
     ins.i64_and();
     ins.i64_eqz();
     ins.i32_and();
@@ -573,7 +574,7 @@ pub(super) fn bounds(b: &mut Builder, ins: &mut InstructionSink) {
 }
 
 /// `float_some(y, negative, some)`: applies the sign and builds `Some(y)`.
-pub(super) fn some(b: &mut Builder, ins: &mut InstructionSink) {
+pub(super) fn some(b: &mut Builder, ins: &mut InstructionSink, width: Width) {
     const P: u32 = 3;
     ins.local_get(1);
     ins.if_(BlockType::Empty);
@@ -587,6 +588,6 @@ pub(super) fn some(b: &mut Builder, ins: &mut InstructionSink) {
     ins.local_set(P);
     ins.local_get(P);
     ins.local_get(0);
-    ins.f64_store(mem(HDR, 8));
+    width.store(ins);
     ins.local_get(P);
 }

@@ -501,6 +501,10 @@ fn Float: Eq.eq(self%0: Float, other%1: Float) -> Bool {
   (self%0 ==[Float] other%1)
 }
 
+fn Float32: Eq.eq(self%0: Float32, other%1: Float32) -> Bool {
+  (self%0 ==[Float32] other%1)
+}
+
 fn Bool: Eq.eq(self%0: Bool, other%1: Bool) -> Bool {
   (self%0 ==[Bool] other%1)
 }

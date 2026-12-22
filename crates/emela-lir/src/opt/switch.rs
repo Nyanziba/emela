@@ -489,6 +489,7 @@ fn const_order(a: &Const, b: &Const) -> Ordering {
             Const::Float(_) => 3,
             Const::String(_) => 4,
             Const::Unit => 5,
+            Const::Float32(_) => 6,
         }
     }
     match (a, b) {
@@ -496,6 +497,7 @@ fn const_order(a: &Const, b: &Const) -> Ordering {
         (Const::Int64(x), Const::Int64(y)) => x.cmp(y),
         (Const::Bool(x), Const::Bool(y)) => x.cmp(y),
         (Const::Float(x), Const::Float(y)) => x.total_cmp(y),
+        (Const::Float32(x), Const::Float32(y)) => x.total_cmp(y),
         (Const::String(x), Const::String(y)) => x.cmp(y),
         _ => rank(a).cmp(&rank(b)),
     }

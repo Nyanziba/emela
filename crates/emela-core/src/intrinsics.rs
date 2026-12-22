@@ -184,6 +184,23 @@ pub enum Builtin {
     /// `Float.from_f32_bits`: a binary32 bit pattern converted to binary64. Experimental (`float-bits`).
     FloatFromF32Bits,
 
+    // Float32 (`[api.float32]`). Experimental (`single-precision`). The conversions to Int are those of
+    // Float.
+    Float32ToString,
+    /// The body of `Float32.parse`. Reads the forms that `FloatParse` does and rounds once.
+    Float32Parse,
+    /// `Float32.from_float`: rounds to the nearest binary32, ties to even.
+    Float32FromFloat,
+    /// `Float32.to_float`. Exact.
+    Float32ToFloat,
+    /// `Float32.from_int`: rounds to the nearest binary32, ties to even.
+    Float32FromInt,
+    Float32Floor,
+    Float32Ceil,
+    /// Ties round away from zero.
+    Float32Round,
+    Float32Truncate,
+
     // Std.Bytes (`[api.std.bytes]`). The rest of the module is written in Emela over these.
     /// `Bytes.from_list`. `None` if an element is outside 0 to 255.
     BytesFromList,
@@ -285,6 +302,7 @@ pub enum Sig {
     UInt,
     UInt64,
     Float,
+    Float32,
     Bool,
     String,
     /// `Std.Bytes.Bytes`.
@@ -320,6 +338,7 @@ impl Sig {
             Sig::UInt => Ty::UINT,
             Sig::UInt64 => Ty::UINT64,
             Sig::Float => Ty::FLOAT,
+            Sig::Float32 => Ty::FLOAT32,
             Sig::Bool => Ty::BOOL,
             Sig::String => Ty::STRING,
             Sig::Bytes => Ty::named(cons.bytes, []),
@@ -392,6 +411,7 @@ const U8: Option<&str> = Some("UInt8");
 const U: Option<&str> = Some("UInt");
 const U64: Option<&str> = Some("UInt64");
 const F: Option<&str> = Some("Float");
+const F32: Option<&str> = Some("Float32");
 const B: Option<&str> = Some("Std.Bytes");
 const A: Option<&str> = Some("Std.Array");
 
@@ -498,6 +518,15 @@ impl Builtin {
         Builtin::FloatFromBits,
         Builtin::FloatToF32Bits,
         Builtin::FloatFromF32Bits,
+        Builtin::Float32ToString,
+        Builtin::Float32Parse,
+        Builtin::Float32FromFloat,
+        Builtin::Float32ToFloat,
+        Builtin::Float32FromInt,
+        Builtin::Float32Floor,
+        Builtin::Float32Ceil,
+        Builtin::Float32Round,
+        Builtin::Float32Truncate,
         Builtin::BytesFromList,
         Builtin::BytesToList,
         Builtin::BytesSize,
@@ -626,6 +655,15 @@ impl Builtin {
             Builtin::FloatFromBits => info(F, "from_bits", &[Int64], Float),
             Builtin::FloatToF32Bits => info(F, "to_f32_bits", &[Float], Int),
             Builtin::FloatFromF32Bits => info(F, "from_f32_bits", &[Int], Float),
+            Builtin::Float32ToString => info(F32, "to_string", &[Float32], String),
+            Builtin::Float32Parse => info(F32, "parse_or_none", &[String], Option(&Float32)),
+            Builtin::Float32FromFloat => info(F32, "from_float", &[Float], Float32),
+            Builtin::Float32ToFloat => info(F32, "to_float", &[Float32], Float),
+            Builtin::Float32FromInt => info(F32, "from_int", &[Int], Float32),
+            Builtin::Float32Floor => info(F32, "floor", &[Float32], Int),
+            Builtin::Float32Ceil => info(F32, "ceil", &[Float32], Int),
+            Builtin::Float32Round => info(F32, "round", &[Float32], Int),
+            Builtin::Float32Truncate => info(F32, "truncate", &[Float32], Int),
             Builtin::BytesFromList => info(B, "from_list", &[List(&Int)], Option(&Bytes)),
             Builtin::BytesToList => info(B, "to_list", &[Bytes], List(&Int)),
             Builtin::BytesSize => info(B, "size", &[Bytes], Int),

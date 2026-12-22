@@ -55,6 +55,7 @@ typedef union em_word {
   int32_t i;
   int64_t l;
   double f;
+  float s;
   em_ref p;
   void *h;
   em_fnptr fn;
@@ -265,6 +266,15 @@ static inline int64_t em_lrem(int64_t a, int64_t b) { return b == -1 ? 0 : a % b
 
 double em_fmod(double a, double b);
 
+/* `Float32`: a C `float` everywhere, so that a target without a double unit computes in hardware. */
+em_ref em_float32_to_string(float x);
+em_ref em_float32_parse(em_ref s);
+int32_t em_float32_floor(float x);
+int32_t em_float32_ceil(float x);
+int32_t em_float32_round(float x);
+int32_t em_float32_truncate(float x);
+float em_fmodf(float a, float b);
+
 /* Shifts: a negative amount is a defect; an amount at or above the width shifts every bit out. */
 int32_t em_ishl(int32_t a, int32_t by);
 int32_t em_ishr(int32_t a, int32_t by);
@@ -454,6 +464,7 @@ enum {
   EM_HOST_UINT8 = 8,
   EM_HOST_UINT = 9,
   EM_HOST_UINT64 = 10,
+  EM_HOST_FLOAT32 = 11,
 };
 
 em_task *em_task_new(int32_t kind, const char *function);
@@ -478,7 +489,14 @@ em_word em_task_end(em_task *task);
 extern bool em_suspending;
 
 /* The value representations, for the runtime functions that move values of any type. */
-enum { EM_REPR_VOID = 0, EM_REPR_I32 = 1, EM_REPR_I64 = 2, EM_REPR_F64 = 3, EM_REPR_REF = 4 };
+enum {
+  EM_REPR_VOID = 0,
+  EM_REPR_I32 = 1,
+  EM_REPR_I64 = 2,
+  EM_REPR_F64 = 3,
+  EM_REPR_REF = 4,
+  EM_REPR_F32 = 5
+};
 
 typedef em_word (*em_resume_fn)(em_ref frame, em_word in);
 

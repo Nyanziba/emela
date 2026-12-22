@@ -300,6 +300,7 @@ impl<'m> Values<'m> {
             Repr::I32 => Some(("int32_t".to_owned(), true, 8)),
             Repr::I64 => Some(("int64_t".to_owned(), false, 8)),
             Repr::F64 => Some(("double".to_owned(), false, 8)),
+            Repr::F32 => Some(("float".to_owned(), true, 8)),
             // A nested record or tuple, held inline. Anything else is a reference, which has no
             // place in a value.
             Repr::Ref => {

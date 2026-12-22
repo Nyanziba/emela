@@ -365,6 +365,7 @@ impl<'s> Lower<'s> {
             Sig::UInt => TypeId::UINT,
             Sig::UInt64 => TypeId::UINT64,
             Sig::Float => TypeId::FLOAT,
+            Sig::Float32 => TypeId::FLOAT32,
             Sig::Bool => TypeId::BOOL,
             Sig::String => TypeId::STRING,
             Sig::Bytes => TypeId::BYTES,
@@ -623,6 +624,7 @@ pub(super) fn lit_val(lit: &Lit) -> Val {
         Lit::UInt(n) => (Const::Int(*n as i32), TypeId::UINT),
         Lit::UInt64(n) => (Const::Int64(*n as i64), TypeId::UINT64),
         Lit::Float(x) => (Const::Float(*x), TypeId::FLOAT),
+        Lit::Float32(x) => (Const::Float32(*x), TypeId::FLOAT32),
         Lit::Bool(b) => (Const::Bool(*b), TypeId::BOOL),
         Lit::String(s) => (Const::String(s.clone()), TypeId::STRING),
         Lit::Unit => {
@@ -653,6 +655,7 @@ pub(super) fn prim_ty(ty: OpTy) -> PrimTy {
         OpTy::UInt => PrimTy::U32,
         OpTy::UInt64 => PrimTy::U64,
         OpTy::Float => PrimTy::F64,
+        OpTy::Float32 => PrimTy::F32,
         OpTy::String | OpTy::Structural => PrimTy::String,
     }
 }

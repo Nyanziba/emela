@@ -94,6 +94,7 @@ impl Lower<'_> {
             Type::UInt => builtin(self, Builtin::UIntToString),
             Type::UInt64 => builtin(self, Builtin::UInt64ToString),
             Type::Float => builtin(self, Builtin::FloatToString),
+            Type::Float32 => builtin(self, Builtin::Float32ToString),
             Type::Bool => {
                 if let Operand::Const(Const::Bool(b)) = x {
                     return string(if b { "True" } else { "False" });
@@ -171,6 +172,7 @@ impl Lower<'_> {
             Type::Int | Type::UInt8 | Type::UInt | Type::Bool => prim(self, PrimTy::I32),
             Type::Int64 | Type::UInt64 => prim(self, PrimTy::I64),
             Type::Float => prim(self, PrimTy::F64),
+            Type::Float32 => prim(self, PrimTy::F32),
             Type::String => prim(self, PrimTy::String),
             // An enum of constructors without fields is its tag.
             Type::Enum(id, _) if enum_repr(&self.sh.core, id) == Repr::I32 => {

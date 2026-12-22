@@ -73,11 +73,14 @@ fn inert(e: &Expr) -> bool {
             op, ty, lhs, rhs, ..
         } => {
             // A string or structural operand may call an impl or allocate; only scalars are inert.
-            let scalar = matches!(ty, OpTy::Int | OpTy::Int64 | OpTy::Float | OpTy::Bool);
+            let scalar = matches!(
+                ty,
+                OpTy::Int | OpTy::Int64 | OpTy::Float | OpTy::Float32 | OpTy::Bool
+            );
             let divides = matches!(op, BinOp::Div | BinOp::Rem)
                 && !matches!(rhs.as_ref(), Expr::Lit(Lit::Int(n)) if *n != 0)
                 && !matches!(rhs.as_ref(), Expr::Lit(Lit::Int64(n)) if *n != 0)
-                && !matches!(rhs.as_ref(), Expr::Lit(Lit::Float(_)));
+                && !matches!(rhs.as_ref(), Expr::Lit(Lit::Float(_) | Lit::Float32(_)));
             scalar && !divides && inert(lhs) && inert(rhs)
         }
         Expr::Unary { operand, .. } => inert(operand),

@@ -364,6 +364,7 @@ impl Context<'_> {
             | OpTy::UInt
             | OpTy::UInt64
             | OpTy::Float
+            | OpTy::Float32
             | OpTy::Bool
             | OpTy::String
             | OpTy::Structural => return,
