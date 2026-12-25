@@ -28,11 +28,7 @@ pub fn to_list[A](a: Array[A]) -> List[A]
 
 ## `count` copies of `value`. Empty if `count` is not positive.
 pub fn repeat[A](value: A, count: Int) -> Array[A] {
-  from_list(repeat_onto(value, count, []))
-}
-
-fn repeat_onto[A](value: A, count: Int, acc: List[A]) -> List[A] {
-  if count <= 0 { acc } else { repeat_onto(value, count - 1, [value, ..acc]) }
+  from_list(List.map(List.range(0, count), |_| value))
 }
 
 ## The number of elements.

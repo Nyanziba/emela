@@ -331,11 +331,11 @@ impl Default for LirRules {
             rc_cleanup: true,
             rc_borrow: true,
             dce: true,
-            drop_spec: false,
+            drop_spec: std::env::var_os("EXP_DROP").is_some(),
             borrow: true,
-            reuse: false,
+            reuse: std::env::var_os("EXP_REUSE").is_some(),
             switch: true,
-            prune: false,
+            prune: std::env::var_os("EXP_PRUNE").is_some(),
         }
     }
 }
