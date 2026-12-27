@@ -59,9 +59,16 @@ struct AArch64Emitter<'a> {
 }
 
 struct FnCtx {
-    /// Positive byte offset below `x29` (frame pointer) for each `VarId`.
+    /// Positive byte offset below `x29` (frame pointer) for spilled `VarId`s.
     /// Stored at `[x29, #-off]`.
     slots: FxHashMap<VarId, i32>,
+    /// Hot integer/ref `VarId`s pinned directly to callee-saved GPRs `x19..=x26` (never `x18`, never arena `x27`/`x28`).
+    gprs: FxHashMap<VarId, u32>,
+    /// Hot `Repr::F64` `VarId`s pinned directly to callee-saved FPRs `d8..=d15`.
+    fprs: FxHashMap<VarId, u32>,
+    /// Number of callee-saved GPR pairs (`0..=4`) and FPR pairs (`0..=4`) saved in prologue.
+    saved_gpr_pairs: usize,
+    saved_fpr_pairs: usize,
     /// Total stack frame size (16-byte aligned) reserved below `x29`.
     frame_size: u32,
     /// Active `Stmt::Block` exit labels and optional destination slots.
@@ -70,6 +77,254 @@ struct FnCtx {
     loops: Vec<(Label, Vec<VarId>)>,
     /// Epilogue label for `Term::Return`.
     epilogue: Label,
+    /// Total runtime read counts per `VarId` (used for safe compare-and-branch fusion).
+    use_counts: FxHashMap<VarId, u32>,
+}
+
+fn imm12_const(op: &Operand) -> Option<u32> {
+    match op {
+        Operand::Const(Const::Int(i)) if (0..4096).contains(i) => Some(*i as u32),
+        Operand::Const(Const::Int64(i)) if (0..4096).contains(i) => Some(*i as u32),
+        Operand::Var(_)
+        | Operand::Const(
+            Const::Int(_)
+            | Const::Int64(_)
+            | Const::Float(_)
+            | Const::Bool(_)
+            | Const::String(_)
+            | Const::Unit,
+        ) => None,
+    }
+}
+
+fn count_operand(
+    op: &Operand,
+    weight: u32,
+    loop_depth: u32,
+    def_depth: &FxHashMap<VarId, u32>,
+    scores: &mut FxHashMap<VarId, u32>,
+    uses: &mut FxHashMap<VarId, u32>,
+) {
+    if let Operand::Var(v) = op {
+        // Loop-invariant variables (defined outside an enclosing loop and read inside it) get a
+        // 16x priority boost so loop bounds / constants / array bases never spill to stack!
+        let is_loop_inv = def_depth.get(v).is_some_and(|&dd| loop_depth > dd);
+        let boost = if is_loop_inv {
+            weight.saturating_mul(16)
+        } else {
+            weight
+        };
+        *scores.entry(*v).or_insert(0) = scores.get(v).copied().unwrap_or(0).saturating_add(boost);
+        *uses.entry(*v).or_insert(0) += 1;
+    }
+}
+
+pub(super) fn analyze_seq(
+    f: &Function,
+    seq_id: SeqId,
+    loop_depth: u32,
+    def_depth: &mut FxHashMap<VarId, u32>,
+    scores: &mut FxHashMap<VarId, u32>,
+    uses: &mut FxHashMap<VarId, u32>,
+) {
+    let w = 1u32 << (loop_depth.min(3) * 4);
+    let seq = &f.seqs[seq_id];
+    for &stmt_id in &seq.stmts {
+        match &f.stmts[stmt_id] {
+            Stmt::Let { dst, value, .. } => {
+                if let Some(d) = dst {
+                    def_depth.entry(*d).or_insert(loop_depth);
+                    *scores.entry(*d).or_insert(0) =
+                        scores.get(d).copied().unwrap_or(0).saturating_add(w);
+                }
+                match value {
+                    Value::Const(_) => {}
+                    Value::Prim { args, .. }
+                    | Value::Builtin { args, .. }
+                    | Value::Runtime { args, .. }
+                    | Value::Make { args, .. }
+                    | Value::Tuple(args) => {
+                        for a in args {
+                            count_operand(a, w, loop_depth, def_depth, scores, uses);
+                        }
+                    }
+                    Value::Call { callee, args, .. } => {
+                        match callee {
+                            Callee::Direct(_) => {}
+                            Callee::Indirect(v) => {
+                                count_operand(
+                                    &Operand::Var(*v),
+                                    w,
+                                    loop_depth,
+                                    def_depth,
+                                    scores,
+                                    uses,
+                                );
+                            }
+                            Callee::Op { handler, .. } => {
+                                count_operand(
+                                    &Operand::Var(*handler),
+                                    w,
+                                    loop_depth,
+                                    def_depth,
+                                    scores,
+                                    uses,
+                                );
+                            }
+                        }
+                        for a in args {
+                            count_operand(a, w, loop_depth, def_depth, scores, uses);
+                        }
+                    }
+                    Value::Field { base, .. }
+                    | Value::TupleGet { base, .. }
+                    | Value::EnvGet { env: base, .. }
+                    | Value::EvLookup { ev: base, .. }
+                    | Value::Tag(base)
+                    | Value::Coerce(base)
+                    | Value::ListIsEmpty(base)
+                    | Value::ListHead(base)
+                    | Value::ListTail(base)
+                    | Value::IsError { error: base, .. }
+                    | Value::AsError { error: base, .. } => {
+                        count_operand(&Operand::Var(*base), w, loop_depth, def_depth, scores, uses);
+                    }
+                    Value::List { elems, tail } => {
+                        for e in elems {
+                            count_operand(e, w, loop_depth, def_depth, scores, uses);
+                        }
+                        if let Some(t) = tail {
+                            count_operand(t, w, loop_depth, def_depth, scores, uses);
+                        }
+                    }
+                    Value::MakeClosure { captures, .. } => {
+                        for &c in captures {
+                            count_operand(&Operand::Var(c), w, loop_depth, def_depth, scores, uses);
+                        }
+                    }
+                    Value::EvExtend { base, bindings } => {
+                        if let Some(b) = base {
+                            count_operand(
+                                &Operand::Var(*b),
+                                w,
+                                loop_depth,
+                                def_depth,
+                                scores,
+                                uses,
+                            );
+                        }
+                        for &(_, h) in bindings {
+                            count_operand(&Operand::Var(h), w, loop_depth, def_depth, scores, uses);
+                        }
+                    }
+                    Value::Handler { ops, .. } => {
+                        for &o in ops {
+                            count_operand(&Operand::Var(o), w, loop_depth, def_depth, scores, uses);
+                        }
+                    }
+                    Value::Fiber { args, .. } => {
+                        for a in args {
+                            count_operand(a, w, loop_depth, def_depth, scores, uses);
+                        }
+                    }
+                    Value::FnRef(_) | Value::Closure(_) => {}
+                }
+            }
+            Stmt::If {
+                dst,
+                cond,
+                then,
+                else_,
+            } => {
+                if let Some(d) = dst {
+                    def_depth.entry(*d).or_insert(loop_depth);
+                    *scores.entry(*d).or_insert(0) =
+                        scores.get(d).copied().unwrap_or(0).saturating_add(w);
+                }
+                count_operand(cond, w, loop_depth, def_depth, scores, uses);
+                analyze_seq(f, *then, loop_depth, def_depth, scores, uses);
+                analyze_seq(f, *else_, loop_depth, def_depth, scores, uses);
+            }
+            Stmt::Switch {
+                dst,
+                on,
+                cases,
+                default,
+            } => {
+                if let Some(d) = dst {
+                    def_depth.entry(*d).or_insert(loop_depth);
+                    *scores.entry(*d).or_insert(0) =
+                        scores.get(d).copied().unwrap_or(0).saturating_add(w);
+                }
+                let scrut = match *on {
+                    SwitchOn::Tag(v) | SwitchOn::Lit(v) => v,
+                };
+                count_operand(&Operand::Var(scrut), w, loop_depth, def_depth, scores, uses);
+                for c in cases {
+                    analyze_seq(f, c.body, loop_depth, def_depth, scores, uses);
+                }
+                if let Some(d) = default {
+                    analyze_seq(f, *d, loop_depth, def_depth, scores, uses);
+                }
+            }
+            Stmt::Loop {
+                dst,
+                vars,
+                inits,
+                body,
+            } => {
+                if let Some(d) = dst {
+                    def_depth.entry(*d).or_insert(loop_depth);
+                    *scores.entry(*d).or_insert(0) =
+                        scores.get(d).copied().unwrap_or(0).saturating_add(w);
+                }
+                for a in inits {
+                    count_operand(a, w, loop_depth, def_depth, scores, uses);
+                }
+                let inner_w = 1u32 << ((loop_depth + 1).min(3) * 4);
+                for &v in vars {
+                    def_depth.insert(v, loop_depth + 1);
+                    *scores.entry(v).or_insert(0) = scores
+                        .get(&v)
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_add(inner_w.saturating_mul(32));
+                }
+                analyze_seq(f, *body, loop_depth + 1, def_depth, scores, uses);
+            }
+            Stmt::Block { dst, body, .. } => {
+                if let Some(d) = dst {
+                    def_depth.entry(*d).or_insert(loop_depth);
+                    *scores.entry(*d).or_insert(0) =
+                        scores.get(d).copied().unwrap_or(0).saturating_add(w);
+                }
+                analyze_seq(f, *body, loop_depth, def_depth, scores, uses);
+            }
+            Stmt::Dup(_) | Stmt::Drop(_) | Stmt::Protect { .. } => {}
+        }
+    }
+    match &seq.term {
+        Term::Yield(Some(op))
+        | Term::Return(Some(op))
+        | Term::Break {
+            value: Some(op), ..
+        } => {
+            count_operand(op, w, loop_depth, def_depth, scores, uses);
+        }
+        Term::Recur(args) => {
+            for a in args {
+                count_operand(a, w, loop_depth, def_depth, scores, uses);
+            }
+        }
+        Term::Defect(op, _) | Term::Fail(op) => {
+            count_operand(op, w, loop_depth, def_depth, scores, uses);
+        }
+        Term::Yield(None)
+        | Term::Return(None)
+        | Term::Break { value: None, .. }
+        | Term::Unwind
+        | Term::Unreachable => {}
+    }
 }
 
 pub(crate) fn emit_aarch64(
@@ -263,6 +518,9 @@ impl<'a> AArch64Emitter<'a> {
         // Save FP/LR in case LC_MAIN expects a normal frame, though we exit via syscall.
         self.buf.stp_pre(29, 30, 31, -16);
         self.buf.mov_sp_to_reg(29);
+        // Initialize global bump-pointer arena registers: x27 = cur, x28 = end (0 = refill on first alloc).
+        self.buf.movz(27, 0, 0);
+        self.buf.movz(28, 0, 0);
         match run {
             Run::Main(None) => {
                 self.buf.movz(0, 0, 0);
@@ -364,10 +622,34 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.adr(0, arr_msg);
         self.buf.b(self.defect_str_helper);
 
-        // _em_alloc(x0 = byte_size) -> x0 = anonymous RW mmap region
+        // _em_alloc(x0 = byte_size) -> x0 = 8-byte aligned RW memory
+        // Fast path: 8-instruction zero-syscall bump-pointer allocation from 2 MiB mmap chunks
+        // held in global callee-saved registers (x27 = cur, x28 = end).
         self.buf.bind(self.alloc_helper);
-        // mmap(addr=0, len=x0, prot=3 (R|W), flags=MAP_PRIVATE|MAP_ANON, fd=-1, offset=0)
-        self.buf.mov_reg(1, 0); // x1 = len
+        self.buf.add_imm64(9, 0, 7);
+        self.buf.and_align8(9, 9); // x9 = aligned_size (multiple of 8)
+        let alloc_non_zero = self.buf.new_label();
+        self.buf.cbnz(true, 9, alloc_non_zero);
+        self.buf.movz(9, 8, 0);
+        self.buf.bind(alloc_non_zero);
+        self.buf.mov_reg(10, 27); // x10 = cur
+        self.buf.add_reg(true, 11, 10, 9); // x11 = next = cur + aligned_size
+        let alloc_slow = self.buf.new_label();
+        self.buf.cmp_reg(true, 11, 28);
+        self.buf.b_cond(Cond::Hi, alloc_slow);
+        self.buf.mov_reg(27, 11);
+        self.buf.mov_reg(0, 10);
+        self.buf.ret();
+
+        // Slow path: refill 2 MiB (or larger) chunk via OS mmap syscall.
+        self.buf.bind(alloc_slow);
+        self.buf.stp_pre(19, 20, 31, -16);
+        self.buf.mov_reg(19, 9); // x19 = aligned_size
+        self.buf.movz(20, 0x0020, 1); // x20 = 0x20_0000 (2 MiB)
+        self.buf.cmp_reg(true, 19, 20);
+        self.buf.csel(true, 20, 19, 20, Cond::Hi); // x20 = max(aligned_size, 2 MiB)
+        // mmap(addr=0, len=x20, prot=3 (R|W), flags=MAP_PRIVATE|MAP_ANON, fd=-1, offset=0)
+        self.buf.mov_reg(1, 20); // x1 = chunk_size
         self.buf.movz(0, 0, 0); // x0 = NULL
         self.buf.movz(2, 3, 0); // x2 = PROT_READ | PROT_WRITE
         match self.platform {
@@ -389,6 +671,9 @@ impl<'a> AArch64Emitter<'a> {
                 unreachable!("AArch64 emitter only handles AArch64 platforms")
             }
         }
+        self.buf.add_reg(true, 27, 0, 19); // arena_cur = base + aligned_size
+        self.buf.add_reg(true, 28, 0, 20); // arena_end = base + chunk_size
+        self.buf.ldp_post(19, 20, 31, 16);
         self.buf.ret();
 
         // _em_uint_to_str(x0 = unsigned u64) / _em_int_to_str(x0 = signed i64) -> x0 = string_obj_ptr
@@ -889,39 +1174,99 @@ impl<'a> AArch64Emitter<'a> {
             return;
         }
 
-        // Assign an 8-byte stack slot below x29 for every VarId in `f.vars`.
+        // Score variables by loop-weighted hotness and pin the top 8 GPRs (`x19..=x26`) and
+        // top 8 F64s (`d8..=d15`) to callee-saved registers.
+        let mut def_depth = FxHashMap::default();
+        let mut scores = FxHashMap::default();
+        let mut use_counts = FxHashMap::default();
+        for &p in &f.params {
+            def_depth.insert(p, 0);
+            *scores.entry(p).or_insert(0) += 4;
+        }
+        analyze_seq(f, body, 0, &mut def_depth, &mut scores, &mut use_counts);
+
+        let mut int_candidates: Vec<(u32, VarId)> = Vec::new();
+        let mut f64_candidates: Vec<(u32, VarId)> = Vec::new();
+        for (vid, vdata) in f.vars.iter() {
+            let sc = scores.get(&vid).copied().unwrap_or(0);
+            if sc == 0 || vdata.repr == Repr::Void {
+                continue;
+            }
+            if vdata.repr == Repr::F64 {
+                f64_candidates.push((sc, vid));
+            } else {
+                int_candidates.push((sc, vid));
+            }
+        }
+        int_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        f64_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut gprs = FxHashMap::default();
+        for (idx, &(_, vid)) in int_candidates.iter().take(8).enumerate() {
+            gprs.insert(vid, 19 + idx as u32); // x19..=x26 (never x18, never x27/x28 arena!)
+        }
+        let mut fprs = FxHashMap::default();
+        for (idx, &(_, vid)) in f64_candidates.iter().take(8).enumerate() {
+            fprs.insert(vid, 8 + idx as u32); // d8..=d15
+        }
+        let saved_gpr_pairs = gprs.len().div_ceil(2);
+        let saved_fpr_pairs = fprs.len().div_ceil(2);
+
+        // Assign an 8-byte stack slot below x29 only for spilled VarIds.
         let mut slots = FxHashMap::default();
         let mut next_off: i32 = 8;
         for (vid, _) in f.vars.iter() {
-            slots.insert(vid, next_off);
-            next_off += 8;
+            if !gprs.contains_key(&vid) && !fprs.contains_key(&vid) {
+                slots.insert(vid, next_off);
+                next_off += 8;
+            }
         }
         let raw_bytes = (next_off - 8) as usize;
-        // Reserve 16-byte aligned local space below x29 (plus 16 bytes for saved x29/x30).
         let frame_size = ((raw_bytes + 15) & !15) as u32;
         let epilogue = self.buf.new_label();
         let mut ctx = FnCtx {
             slots,
+            gprs,
+            fprs,
+            saved_gpr_pairs,
+            saved_fpr_pairs,
             frame_size,
             blocks: FxHashMap::default(),
             loops: Vec::new(),
             epilogue,
+            use_counts,
         };
 
-        // Prologue: push x29, x30; x29 = sp; sp -= frame_size
+        // Prologue: push x29, x30; x29 = sp; sp -= frame_size; save callee-saved GPR/FPR pairs.
         self.buf.stp_pre(29, 30, 31, -16);
         self.buf.mov_sp_to_reg(29);
         self.sub_sp(ctx.frame_size);
+        for p in 0..ctx.saved_gpr_pairs {
+            let r1 = 19 + (p as u32) * 2;
+            self.buf.stp_pre(r1, r1 + 1, 31, -16);
+        }
+        for p in 0..ctx.saved_fpr_pairs {
+            let d1 = 8 + (p as u32) * 2;
+            self.buf.stp_d_pre(d1, d1 + 1, 31, -16);
+        }
 
-        // Spill incoming register params x0..x7 into their frame slots.
+        // Move incoming register params x0..x7 into their pinned registers or frame slots.
         for (idx, &param_id) in f.params.iter().enumerate() {
             self.store_var(&ctx, param_id, idx as u32);
         }
 
         self.emit_seq(f, &mut ctx, body, None);
 
-        // Epilogue: sp = x29; pop x29, x30; ret
+        // Epilogue: restore callee-saved FPR/GPR pairs; sp = x29; pop x29, x30; ret.
         self.buf.bind(ctx.epilogue);
+        for p in (0..ctx.saved_fpr_pairs).rev() {
+            let d1 = 8 + (p as u32) * 2;
+            self.buf.ldp_d_post(d1, d1 + 1, 31, 16);
+        }
+        for p in (0..ctx.saved_gpr_pairs).rev() {
+            let r1 = 19 + (p as u32) * 2;
+            self.buf.ldp_post(r1, r1 + 1, 31, 16);
+        }
         self.buf.mov_reg_to_sp(29);
         self.buf.ldp_post(29, 30, 31, 16);
         self.buf.ret();
@@ -936,6 +1281,16 @@ impl<'a> AArch64Emitter<'a> {
     }
 
     fn store_var(&mut self, ctx: &FnCtx, var: VarId, reg: u32) {
+        if let Some(&r) = ctx.gprs.get(&var) {
+            if r != reg {
+                self.buf.mov_reg(r, reg);
+            }
+            return;
+        }
+        if let Some(&d) = ctx.fprs.get(&var) {
+            self.buf.fmov_d_from_x(d, reg);
+            return;
+        }
         let off = ctx.slots[&var];
         if off <= 256 {
             self.buf.stur64(reg, 29, -off);
@@ -948,6 +1303,16 @@ impl<'a> AArch64Emitter<'a> {
     }
 
     fn load_var(&mut self, ctx: &FnCtx, var: VarId, reg: u32) {
+        if let Some(&r) = ctx.gprs.get(&var) {
+            if r != reg {
+                self.buf.mov_reg(reg, r);
+            }
+            return;
+        }
+        if let Some(&d) = ctx.fprs.get(&var) {
+            self.buf.fmov_x_from_d(reg, d);
+            return;
+        }
         let off = ctx.slots[&var];
         if off <= 256 {
             self.buf.ldur64(reg, 29, -off);
@@ -955,6 +1320,68 @@ impl<'a> AArch64Emitter<'a> {
             self.buf.load_imm64(17, off as u64);
             self.buf.sub_reg(true, 17, 29, 17);
             self.buf.ldr_uoff64(reg, 17, 0);
+        }
+    }
+
+    /// Returns a GPR holding `op` without copying if `op` is already pinned in a callee-saved GPR.
+    fn gpr_operand(&mut self, ctx: &FnCtx, op: &Operand, fallback: u32) -> u32 {
+        if let Operand::Var(v) = op
+            && let Some(&r) = ctx.gprs.get(v)
+        {
+            return r;
+        }
+        self.load_operand(ctx, op, fallback);
+        fallback
+    }
+
+    fn gpr_dst(ctx: &FnCtx, dst: Option<VarId>, fallback: u32) -> u32 {
+        if let Some(d) = dst
+            && let Some(&r) = ctx.gprs.get(&d)
+        {
+            return r;
+        }
+        fallback
+    }
+
+    fn finish_gpr_dst(&mut self, ctx: &FnCtx, dst: Option<VarId>, reg: u32) {
+        if let Some(d) = dst
+            && ctx.gprs.get(&d) != Some(&reg)
+        {
+            self.store_var(ctx, d, reg);
+        }
+    }
+
+    /// Returns an FPR holding `op` without `fmov` if `op` is already pinned in `d8..=d15`.
+    fn f64_operand(&mut self, ctx: &FnCtx, op: &Operand, fallback_d: u32) -> u32 {
+        if let Operand::Var(v) = op
+            && let Some(&d) = ctx.fprs.get(v)
+        {
+            return d;
+        }
+        self.load_operand(ctx, op, 9);
+        self.buf.fmov_d_from_x(fallback_d, 9);
+        fallback_d
+    }
+
+    fn f64_dst(ctx: &FnCtx, dst: Option<VarId>, fallback_d: u32) -> u32 {
+        if let Some(d) = dst
+            && let Some(&dr) = ctx.fprs.get(&d)
+        {
+            return dr;
+        }
+        fallback_d
+    }
+
+    fn finish_f64_dst(&mut self, ctx: &FnCtx, dst: Option<VarId>, d_reg: u32) {
+        if let Some(d) = dst {
+            if let Some(&target_d) = ctx.fprs.get(&d) {
+                if target_d != d_reg {
+                    self.buf.fmov_d(target_d, d_reg);
+                }
+            } else {
+                self.buf.fmov_x_from_d(9, d_reg);
+                self.store_var(ctx, d, 9);
+            }
         }
     }
 
@@ -977,14 +1404,56 @@ impl<'a> AArch64Emitter<'a> {
 
     fn emit_seq(&mut self, f: &Function, ctx: &mut FnCtx, seq_id: SeqId, yield_dst: Option<VarId>) {
         let seq = &f.seqs[seq_id];
-        for &stmt_id in &seq.stmts {
-            self.emit_stmt(f, ctx, &f.stmts[stmt_id]);
+        let mut idx = 0;
+        while idx < seq.stmts.len() {
+            // Fused compare-and-branch: `let c = a <cmp> b; if c { then } else { else_ }`
+            // when `c` is single-use: emits `cmp/fcmp + b.!cond else_lbl` directly!
+            if idx + 1 < seq.stmts.len()
+                && let Stmt::Let {
+                    dst: Some(cond_var),
+                    value: Value::Prim { op, ty, args },
+                    on_suspend: None,
+                    ..
+                } = &f.stmts[seq.stmts[idx]]
+                && matches!(
+                    op,
+                    PrimOp::Eq | PrimOp::Ne | PrimOp::Lt | PrimOp::Le | PrimOp::Gt | PrimOp::Ge
+                )
+                && *ty != PrimTy::String
+                && ctx.use_counts.get(cond_var).copied().unwrap_or(0) == 1
+                && let Stmt::If {
+                    dst: if_dst,
+                    cond: Operand::Var(if_var),
+                    then,
+                    else_,
+                } = &f.stmts[seq.stmts[idx + 1]]
+                && if_var == cond_var
+            {
+                let else_lbl = self.buf.new_label();
+                let end_lbl = self.buf.new_label();
+                let cond = self.emit_cmp_flags(ctx, *op, *ty, args);
+                self.buf.b_cond(cond.invert(), else_lbl);
+                self.emit_seq(f, ctx, *then, *if_dst);
+                self.buf.b(end_lbl);
+                self.buf.bind(else_lbl);
+                self.emit_seq(f, ctx, *else_, *if_dst);
+                self.buf.bind(end_lbl);
+                idx += 2;
+                continue;
+            }
+            self.emit_stmt(f, ctx, &f.stmts[seq.stmts[idx]]);
+            idx += 1;
         }
         match &seq.term {
             Term::Yield(val) => {
                 if let (Some(dst), Some(op)) = (yield_dst, val) {
-                    self.load_operand(ctx, op, 9);
-                    self.store_var(ctx, dst, 9);
+                    if ctx.fprs.contains_key(&dst) {
+                        let d_src = self.f64_operand(ctx, op, 0);
+                        self.finish_f64_dst(ctx, Some(dst), d_src);
+                    } else {
+                        let r = self.gpr_operand(ctx, op, 9);
+                        self.finish_gpr_dst(ctx, Some(dst), r);
+                    }
                 }
             }
             Term::Return(val) => {
@@ -998,8 +1467,13 @@ impl<'a> AArch64Emitter<'a> {
             Term::Break { label, value } => {
                 if let Some(&(exit_lbl, dst_opt)) = ctx.blocks.get(label) {
                     if let (Some(dst), Some(op)) = (dst_opt, value) {
-                        self.load_operand(ctx, op, 9);
-                        self.store_var(ctx, dst, 9);
+                        if ctx.fprs.contains_key(&dst) {
+                            let d_src = self.f64_operand(ctx, op, 0);
+                            self.finish_f64_dst(ctx, Some(dst), d_src);
+                        } else {
+                            let r = self.gpr_operand(ctx, op, 9);
+                            self.finish_gpr_dst(ctx, Some(dst), r);
+                        }
                     }
                     self.buf.b(exit_lbl);
                 } else {
@@ -1011,25 +1485,73 @@ impl<'a> AArch64Emitter<'a> {
             }
             Term::Recur(args) => {
                 if let Some((hdr_lbl, loop_vars)) = ctx.loops.last().cloned() {
-                    // Evaluate all new loop args first into temp stack slots so parallel rebinding
-                    // never clobbers a loop var read by a later argument!
                     let n = args.len();
-                    let tmp_bytes = (((n * 8) + 15) & !15) as u32;
-                    self.sub_sp(tmp_bytes);
-                    for (i, op) in args.iter().enumerate() {
-                        self.load_operand(ctx, op, 9);
-                        self.buf.str_uoff64(9, 31, (i * 8) as u32);
-                    }
-                    for (i, &lv) in loop_vars.iter().enumerate() {
-                        self.buf.ldr_uoff64(9, 31, (i * 8) as u32);
-                        self.store_var(ctx, lv, 9);
-                    }
-                    // Restore sp to frame bottom before jumping back (constant stack!).
-                    let mut rem = tmp_bytes;
-                    while rem > 0 {
-                        let step = rem.min(4080);
-                        self.buf.add_imm64(31, 31, step);
-                        rem -= step;
+                    let changed: Vec<(&Operand, VarId)> = args
+                        .iter()
+                        .zip(loop_vars.iter().copied())
+                        .filter(|(op, lv)| **op != Operand::Var(*lv))
+                        .collect();
+                    let has_alias = changed.iter().enumerate().any(|(i, (op, _))| {
+                        matches!(op, Operand::Var(v) if changed[..i].iter().any(|(_, lv)| lv == v))
+                    });
+                    if !has_alias {
+                        // Zero-staging direct register update: 1 instruction per changed loop var!
+                        for (op, lv) in changed {
+                            if f.vars[lv].repr == Repr::F64 {
+                                let d = self.f64_operand(ctx, op, 0);
+                                self.finish_f64_dst(ctx, Some(lv), d);
+                            } else if let Some(&dst_r) = ctx.gprs.get(&lv) {
+                                self.load_operand(ctx, op, dst_r);
+                            } else {
+                                let r = self.gpr_operand(ctx, op, 9);
+                                self.store_var(ctx, lv, r);
+                            }
+                        }
+                    } else if n <= 7 {
+                        // Zero-stack register-only parallel rebinding via scratch x9..x15 / d0..d6!
+                        let mut gpr_stage = 9u32;
+                        let mut fpr_stage = 0u32;
+                        let mut plan: Vec<(VarId, bool, u32)> = Vec::with_capacity(changed.len());
+                        for (op, lv) in changed {
+                            if f.vars[lv].repr == Repr::F64 {
+                                let d = fpr_stage;
+                                fpr_stage += 1;
+                                let src_d = self.f64_operand(ctx, op, d);
+                                if src_d != d {
+                                    self.buf.fmov_d(d, src_d);
+                                }
+                                plan.push((lv, true, d));
+                            } else {
+                                let r = gpr_stage;
+                                gpr_stage += 1;
+                                self.load_operand(ctx, op, r);
+                                plan.push((lv, false, r));
+                            }
+                        }
+                        for (lv, is_f64, reg) in plan {
+                            if is_f64 {
+                                self.finish_f64_dst(ctx, Some(lv), reg);
+                            } else {
+                                self.store_var(ctx, lv, reg);
+                            }
+                        }
+                    } else {
+                        let tmp_bytes = (((n * 8) + 15) & !15) as u32;
+                        self.sub_sp(tmp_bytes);
+                        for (i, op) in args.iter().enumerate() {
+                            self.load_operand(ctx, op, 9);
+                            self.buf.str_uoff64(9, 31, (i * 8) as u32);
+                        }
+                        for (i, &lv) in loop_vars.iter().enumerate() {
+                            self.buf.ldr_uoff64(9, 31, (i * 8) as u32);
+                            self.store_var(ctx, lv, 9);
+                        }
+                        let mut rem = tmp_bytes;
+                        while rem > 0 {
+                            let step = rem.min(4080);
+                            self.buf.add_imm64(31, 31, step);
+                            rem -= step;
+                        }
                     }
                     self.buf.b(hdr_lbl);
                 } else {
@@ -1092,8 +1614,8 @@ impl<'a> AArch64Emitter<'a> {
             } => {
                 let else_lbl = self.buf.new_label();
                 let end_lbl = self.buf.new_label();
-                self.load_operand(ctx, cond, 9);
-                self.buf.cbz(false, 9, else_lbl);
+                let cr = self.gpr_operand(ctx, cond, 9);
+                self.buf.cbz(false, cr, else_lbl);
                 self.emit_seq(f, ctx, *then, *dst);
                 self.buf.b(end_lbl);
                 self.buf.bind(else_lbl);
@@ -1489,6 +2011,61 @@ impl<'a> AArch64Emitter<'a> {
         }
     }
 
+    /// Emits `cmp`/`fcmp` for a comparison `PrimOp` and returns the AArch64 `Cond` when true.
+    fn emit_cmp_flags(&mut self, ctx: &FnCtx, op: PrimOp, ty: PrimTy, args: &[Operand]) -> Cond {
+        if ty == PrimTy::F64 {
+            let d0 = self.f64_operand(ctx, &args[0], 0);
+            let d1 = self.f64_operand(ctx, &args[1], 1);
+            self.buf.fcmp_d(d0, d1);
+            return match op {
+                PrimOp::Eq => Cond::Eq,
+                PrimOp::Ne => Cond::Ne,
+                PrimOp::Lt => Cond::Mi,
+                PrimOp::Le => Cond::Ls,
+                PrimOp::Gt => Cond::Gt,
+                PrimOp::Ge => Cond::Ge,
+                PrimOp::Add
+                | PrimOp::Sub
+                | PrimOp::Mul
+                | PrimOp::Div
+                | PrimOp::Rem
+                | PrimOp::Neg
+                | PrimOp::Not => unreachable!(),
+            };
+        }
+        let is64 = matches!(ty, PrimTy::I64 | PrimTy::U64);
+        let is_unsigned = matches!(ty, PrimTy::U8 | PrimTy::U32 | PrimTy::U64);
+        let lhs = self.gpr_operand(ctx, &args[0], 9);
+        if let Some(k) = imm12_const(&args[1]) {
+            self.buf.cmp_imm(is64, lhs, k);
+        } else {
+            let rhs = self.gpr_operand(ctx, &args[1], 10);
+            self.buf.cmp_reg(is64, lhs, rhs);
+        }
+        match (op, is_unsigned) {
+            (PrimOp::Eq, _) => Cond::Eq,
+            (PrimOp::Ne, _) => Cond::Ne,
+            (PrimOp::Lt, false) => Cond::Lt,
+            (PrimOp::Le, false) => Cond::Le,
+            (PrimOp::Gt, false) => Cond::Gt,
+            (PrimOp::Ge, false) => Cond::Ge,
+            (PrimOp::Lt, true) => Cond::Cc,
+            (PrimOp::Le, true) => Cond::Ls,
+            (PrimOp::Gt, true) => Cond::Hi,
+            (PrimOp::Ge, true) => Cond::Cs,
+            (
+                PrimOp::Add
+                | PrimOp::Sub
+                | PrimOp::Mul
+                | PrimOp::Div
+                | PrimOp::Rem
+                | PrimOp::Neg
+                | PrimOp::Not,
+                _,
+            ) => unreachable!(),
+        }
+    }
+
     fn emit_prim(
         &mut self,
         ctx: &FnCtx,
@@ -1511,154 +2088,122 @@ impl<'a> AArch64Emitter<'a> {
         let is64 = matches!(ty, PrimTy::I64 | PrimTy::U64);
         let is_unsigned = matches!(ty, PrimTy::U8 | PrimTy::U32 | PrimTy::U64);
         let is_u8 = ty == PrimTy::U8;
+        let d_reg = Self::gpr_dst(ctx, dst, 9);
 
         match op {
             PrimOp::Neg => {
-                self.load_operand(ctx, &args[0], 9);
-                self.buf.neg_reg(is64, 9, 9);
+                let r0 = self.gpr_operand(ctx, &args[0], 9);
+                self.buf.neg_reg(is64, d_reg, r0);
                 if is_u8 {
-                    self.buf.and_u8_mask(9, 9);
+                    self.buf.and_u8_mask(d_reg, d_reg);
                 }
             }
             PrimOp::Not => {
-                self.load_operand(ctx, &args[0], 9);
-                self.buf.cmp_imm(false, 9, 0);
-                self.buf.cset(9, Cond::Eq);
+                let r0 = self.gpr_operand(ctx, &args[0], 9);
+                self.buf.cmp_imm(false, r0, 0);
+                self.buf.cset(d_reg, Cond::Eq);
             }
             PrimOp::Add => {
-                self.load_operand(ctx, &args[0], 9);
-                self.load_operand(ctx, &args[1], 10);
-                self.buf.add_reg(is64, 9, 9, 10);
-                if is_u8 {
-                    self.buf.and_u8_mask(9, 9);
+                if !is_u8 && let Some(k) = imm12_const(&args[1]) {
+                    let r0 = self.gpr_operand(ctx, &args[0], 9);
+                    self.buf.add_imm(is64, d_reg, r0, k);
+                } else if !is_u8 && let Some(k) = imm12_const(&args[0]) {
+                    let r1 = self.gpr_operand(ctx, &args[1], 9);
+                    self.buf.add_imm(is64, d_reg, r1, k);
+                } else {
+                    let r0 = self.gpr_operand(ctx, &args[0], 9);
+                    let r1 = self.gpr_operand(ctx, &args[1], 10);
+                    self.buf.add_reg(is64, d_reg, r0, r1);
+                    if is_u8 {
+                        self.buf.and_u8_mask(d_reg, d_reg);
+                    }
                 }
             }
             PrimOp::Sub => {
-                self.load_operand(ctx, &args[0], 9);
-                self.load_operand(ctx, &args[1], 10);
-                self.buf.sub_reg(is64, 9, 9, 10);
-                if is_u8 {
-                    self.buf.and_u8_mask(9, 9);
+                if !is_u8 && let Some(k) = imm12_const(&args[1]) {
+                    let r0 = self.gpr_operand(ctx, &args[0], 9);
+                    self.buf.sub_imm(is64, d_reg, r0, k);
+                } else {
+                    let r0 = self.gpr_operand(ctx, &args[0], 9);
+                    let r1 = self.gpr_operand(ctx, &args[1], 10);
+                    self.buf.sub_reg(is64, d_reg, r0, r1);
+                    if is_u8 {
+                        self.buf.and_u8_mask(d_reg, d_reg);
+                    }
                 }
             }
             PrimOp::Mul => {
-                self.load_operand(ctx, &args[0], 9);
-                self.load_operand(ctx, &args[1], 10);
-                self.buf.mul_reg(is64, 9, 9, 10);
+                let r0 = self.gpr_operand(ctx, &args[0], 9);
+                let r1 = self.gpr_operand(ctx, &args[1], 10);
+                self.buf.mul_reg(is64, d_reg, r0, r1);
                 if is_u8 {
-                    self.buf.and_u8_mask(9, 9);
+                    self.buf.and_u8_mask(d_reg, d_reg);
                 }
             }
             PrimOp::Div => {
-                self.load_operand(ctx, &args[0], 9);
-                self.load_operand(ctx, &args[1], 10);
+                let r0 = self.gpr_operand(ctx, &args[0], 9);
+                let r1 = self.gpr_operand(ctx, &args[1], 10);
                 // Spec [target.number]: division by zero is a defect!
-                self.buf.cbz(is64, 10, self.defect_div0);
+                self.buf.cbz(is64, r1, self.defect_div0);
                 if is_unsigned {
-                    self.buf.udiv_reg(is64, 9, 9, 10);
+                    self.buf.udiv_reg(is64, d_reg, r0, r1);
                 } else {
-                    self.buf.sdiv_reg(is64, 9, 9, 10);
+                    self.buf.sdiv_reg(is64, d_reg, r0, r1);
                 }
             }
             PrimOp::Rem => {
-                self.load_operand(ctx, &args[0], 9);
-                self.load_operand(ctx, &args[1], 10);
-                self.buf.cbz(is64, 10, self.defect_div0);
+                let r0 = self.gpr_operand(ctx, &args[0], 9);
+                let r1 = self.gpr_operand(ctx, &args[1], 10);
+                self.buf.cbz(is64, r1, self.defect_div0);
                 if is_unsigned {
-                    self.buf.udiv_reg(is64, 11, 9, 10);
+                    self.buf.udiv_reg(is64, 11, r0, r1);
                 } else {
-                    self.buf.sdiv_reg(is64, 11, 9, 10);
+                    self.buf.sdiv_reg(is64, 11, r0, r1);
                 }
-                self.buf.msub_reg(is64, 9, 11, 10, 9);
+                self.buf.msub_reg(is64, d_reg, 11, r1, r0);
             }
             PrimOp::Eq | PrimOp::Ne | PrimOp::Lt | PrimOp::Le | PrimOp::Gt | PrimOp::Ge => {
-                self.load_operand(ctx, &args[0], 9);
-                self.load_operand(ctx, &args[1], 10);
-                self.buf.cmp_reg(is64, 9, 10);
-                let cond = match (op, is_unsigned) {
-                    (PrimOp::Eq, _) => Cond::Eq,
-                    (PrimOp::Ne, _) => Cond::Ne,
-                    (PrimOp::Lt, false) => Cond::Lt,
-                    (PrimOp::Le, false) => Cond::Le,
-                    (PrimOp::Gt, false) => Cond::Gt,
-                    (PrimOp::Ge, false) => Cond::Ge,
-                    (PrimOp::Lt, true) => Cond::Cc,
-                    (PrimOp::Le, true) => Cond::Ls,
-                    (PrimOp::Gt, true) => Cond::Hi,
-                    (PrimOp::Ge, true) => Cond::Cs,
-                    (
-                        PrimOp::Add
-                        | PrimOp::Sub
-                        | PrimOp::Mul
-                        | PrimOp::Div
-                        | PrimOp::Rem
-                        | PrimOp::Neg
-                        | PrimOp::Not,
-                        _,
-                    ) => unreachable!(),
-                };
-                self.buf.cset(9, cond);
+                let cond = self.emit_cmp_flags(ctx, op, ty, args);
+                self.buf.cset(d_reg, cond);
             }
         }
-        if let Some(d) = dst {
-            self.store_var(ctx, d, 9);
-        }
+        self.finish_gpr_dst(ctx, dst, d_reg);
     }
 
     fn emit_prim_f64(&mut self, ctx: &FnCtx, dst: Option<VarId>, op: PrimOp, args: &[Operand]) {
-        self.load_operand(ctx, &args[0], 9);
-        self.buf.fmov_d_from_x(0, 9);
         match op {
             PrimOp::Neg => {
-                self.buf.fneg_d(0, 0);
-                self.buf.fmov_x_from_d(9, 0);
+                let d0 = self.f64_operand(ctx, &args[0], 0);
+                let dd = Self::f64_dst(ctx, dst, 0);
+                self.buf.fneg_d(dd, d0);
+                self.finish_f64_dst(ctx, dst, dd);
             }
-            PrimOp::Add => {
-                self.load_operand(ctx, &args[1], 10);
-                self.buf.fmov_d_from_x(1, 10);
-                self.buf.fadd_d(0, 0, 1);
-                self.buf.fmov_x_from_d(9, 0);
-            }
-            PrimOp::Sub => {
-                self.load_operand(ctx, &args[1], 10);
-                self.buf.fmov_d_from_x(1, 10);
-                self.buf.fsub_d(0, 0, 1);
-                self.buf.fmov_x_from_d(9, 0);
-            }
-            PrimOp::Mul => {
-                self.load_operand(ctx, &args[1], 10);
-                self.buf.fmov_d_from_x(1, 10);
-                self.buf.fmul_d(0, 0, 1);
-                self.buf.fmov_x_from_d(9, 0);
-            }
-            PrimOp::Div => {
-                self.load_operand(ctx, &args[1], 10);
-                self.buf.fmov_d_from_x(1, 10);
-                self.buf.fdiv_d(0, 0, 1);
-                self.buf.fmov_x_from_d(9, 0);
+            PrimOp::Add | PrimOp::Sub | PrimOp::Mul | PrimOp::Div => {
+                let d0 = self.f64_operand(ctx, &args[0], 0);
+                let d1 = self.f64_operand(ctx, &args[1], 1);
+                let dd = Self::f64_dst(ctx, dst, 0);
+                match op {
+                    PrimOp::Add => self.buf.fadd_d(dd, d0, d1),
+                    PrimOp::Sub => self.buf.fsub_d(dd, d0, d1),
+                    PrimOp::Mul => self.buf.fmul_d(dd, d0, d1),
+                    PrimOp::Div => self.buf.fdiv_d(dd, d0, d1),
+                    PrimOp::Neg
+                    | PrimOp::Rem
+                    | PrimOp::Not
+                    | PrimOp::Eq
+                    | PrimOp::Ne
+                    | PrimOp::Lt
+                    | PrimOp::Le
+                    | PrimOp::Gt
+                    | PrimOp::Ge => unreachable!(),
+                }
+                self.finish_f64_dst(ctx, dst, dd);
             }
             PrimOp::Eq | PrimOp::Ne | PrimOp::Lt | PrimOp::Le | PrimOp::Gt | PrimOp::Ge => {
-                self.load_operand(ctx, &args[1], 10);
-                self.buf.fmov_d_from_x(1, 10);
-                self.buf.fcmp_d(0, 1);
-                // IEEE-754 NaN-exact AArch64 FP condition codes:
-                // NaN yields NZCV=0011 -> Eq/Mi/Ls/Gt/Ge all False, Ne True!
-                let cond = match op {
-                    PrimOp::Eq => Cond::Eq,
-                    PrimOp::Ne => Cond::Ne,
-                    PrimOp::Lt => Cond::Mi,
-                    PrimOp::Le => Cond::Ls,
-                    PrimOp::Gt => Cond::Gt,
-                    PrimOp::Ge => Cond::Ge,
-                    PrimOp::Add
-                    | PrimOp::Sub
-                    | PrimOp::Mul
-                    | PrimOp::Div
-                    | PrimOp::Rem
-                    | PrimOp::Neg
-                    | PrimOp::Not => unreachable!(),
-                };
-                self.buf.cset(9, cond);
+                let cond = self.emit_cmp_flags(ctx, op, PrimTy::F64, args);
+                let d_reg = Self::gpr_dst(ctx, dst, 9);
+                self.buf.cset(d_reg, cond);
+                self.finish_gpr_dst(ctx, dst, d_reg);
             }
             PrimOp::Rem | PrimOp::Not => {
                 self.errors.push(AsmError::new(
@@ -1668,11 +2213,7 @@ impl<'a> AArch64Emitter<'a> {
                         op.symbol()
                     ),
                 ));
-                return;
             }
-        }
-        if let Some(d) = dst {
-            self.store_var(ctx, d, 9);
         }
     }
 
@@ -1856,12 +2397,10 @@ impl<'a> AArch64Emitter<'a> {
                 }
             }
             Builtin::FloatFromInt => {
-                self.load_operand(ctx, &args[0], 9);
-                self.buf.scvtf_d_from_w(0, 9);
-                self.buf.fmov_x_from_d(9, 0);
-                if let Some(d) = dst {
-                    self.store_var(ctx, d, 9);
-                }
+                let r = self.gpr_operand(ctx, &args[0], 9);
+                let dd = Self::f64_dst(ctx, dst, 0);
+                self.buf.scvtf_d_from_w(dd, r);
+                self.finish_f64_dst(ctx, dst, dd);
             }
             Builtin::FloatFloor
             | Builtin::FloatCeil
@@ -1953,32 +2492,49 @@ impl<'a> AArch64Emitter<'a> {
                 }
             }
             Builtin::ArrayGetOr => {
-                self.load_operand(ctx, &args[0], 9); // arr
-                self.load_operand(ctx, &args[1], 10); // idx
-                self.buf.sxtw(10, 10);
-                self.buf.ldr_uoff64(11, 9, 0); // len
+                let arr = self.gpr_operand(ctx, &args[0], 9);
+                let idx = self.gpr_operand(ctx, &args[1], 10);
+                self.buf.sxtw(10, idx);
+                self.buf.ldr_uoff64(11, arr, 0); // len
                 let oob = self.buf.new_label();
                 let done = self.buf.new_label();
                 self.buf.cmp_reg(true, 10, 11);
                 self.buf.b_cond(Cond::Cs, oob);
                 self.buf.add_imm64(10, 10, 1);
-                self.buf.ldr_reg_lsl3(9, 9, 10);
-                self.buf.b(done);
-                self.buf.bind(oob);
-                self.load_operand(ctx, &args[2], 9);
-                self.buf.bind(done);
-                if let Some(d) = dst {
-                    self.store_var(ctx, d, 9);
+                if let Some(d) = dst
+                    && let Some(&dd) = ctx.fprs.get(&d)
+                {
+                    self.buf.ldr_d_reg_lsl3(dd, arr, 10);
+                    self.buf.b(done);
+                    self.buf.bind(oob);
+                    let def_d = self.f64_operand(ctx, &args[2], dd);
+                    if def_d != dd {
+                        self.buf.fmov_d(dd, def_d);
+                    }
+                    self.buf.bind(done);
+                } else {
+                    let out = Self::gpr_dst(ctx, dst, 9);
+                    self.buf.ldr_reg_lsl3(out, arr, 10);
+                    self.buf.b(done);
+                    self.buf.bind(oob);
+                    self.load_operand(ctx, &args[2], out);
+                    self.buf.bind(done);
+                    self.finish_gpr_dst(ctx, dst, out);
                 }
             }
             Builtin::ArrayLoadUnchecked => {
-                self.load_operand(ctx, &args[0], 9);
-                self.load_operand(ctx, &args[1], 10);
-                self.buf.sxtw(10, 10);
+                let arr = self.gpr_operand(ctx, &args[0], 9);
+                let idx = self.gpr_operand(ctx, &args[1], 10);
+                self.buf.sxtw(10, idx);
                 self.buf.add_imm64(10, 10, 1);
-                self.buf.ldr_reg_lsl3(9, 9, 10);
-                if let Some(d) = dst {
-                    self.store_var(ctx, d, 9);
+                if let Some(d) = dst
+                    && let Some(&dd) = ctx.fprs.get(&d)
+                {
+                    self.buf.ldr_d_reg_lsl3(dd, arr, 10);
+                } else {
+                    let out = Self::gpr_dst(ctx, dst, 9);
+                    self.buf.ldr_reg_lsl3(out, arr, 10);
+                    self.finish_gpr_dst(ctx, dst, out);
                 }
             }
             Builtin::ArraySet => {

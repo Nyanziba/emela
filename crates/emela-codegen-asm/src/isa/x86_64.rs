@@ -64,6 +64,26 @@ pub enum Cond {
     G = 0xF,  // signed >
 }
 
+impl Cond {
+    /// Returns the exact logical inverse condition code (XOR low bit).
+    pub const fn invert(self) -> Cond {
+        match self {
+            Cond::B => Cond::Ae,
+            Cond::Ae => Cond::B,
+            Cond::E => Cond::Ne,
+            Cond::Ne => Cond::E,
+            Cond::Be => Cond::A,
+            Cond::A => Cond::Be,
+            Cond::P => Cond::Np,
+            Cond::Np => Cond::P,
+            Cond::L => Cond::Ge,
+            Cond::Ge => Cond::L,
+            Cond::Le => Cond::G,
+            Cond::G => Cond::Le,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Label(pub u32);
 
@@ -386,6 +406,14 @@ impl X86_64Buf {
         self.bytes.push(0x81);
         self.bytes.push(0xE0 | ((dst as u8) & 7));
         self.bytes.extend_from_slice(&0xFFu32.to_le_bytes());
+    }
+
+    /// `and r64/r32, imm8` (sign-extended `imm8`, e.g. `-8` for 8-byte alignment).
+    pub fn and_r_imm8(&mut self, is64: bool, dst: Reg, imm8: i8) {
+        self.emit_rex_if_needed(is64, 0, 0, dst as u8);
+        self.bytes.push(0x83);
+        self.bytes.push(0xE0 | ((dst as u8) & 7));
+        self.bytes.push(imm8 as u8);
     }
 
     pub fn cdq(&mut self) {

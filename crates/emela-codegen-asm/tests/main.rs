@@ -595,6 +595,8 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
     a64.mov_reg_to_sp(29);
     a64.add_imm64(0, 1, 16);
     a64.sub_imm64(2, 3, 32);
+    a64.add_imm(false, 4, 5, 1);
+    a64.sub_imm(false, 6, 7, 2);
     a64.add_reg(true, 0, 1, 2);
     a64.sub_reg(false, 3, 4, 5);
     a64.neg_reg(true, 6, 7);
@@ -613,6 +615,7 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
     a64.sxtw(0, 1);
     a64.uxtw(2, 3);
     a64.and_u8_mask(0, 1);
+    a64.and_align8(9, 10);
     a64.cmp_reg(true, 0, 1);
     a64.cmp_imm(false, 2, 42);
     a64.cset(0, aarch64::Cond::Lt);
@@ -622,6 +625,8 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
     a64.movn(1, 0, 0);
     a64.stp_pre(29, 30, 31, -16);
     a64.ldp_post(29, 30, 31, 16);
+    a64.stp_d_pre(8, 9, 31, -16);
+    a64.ldp_d_post(8, 9, 31, 16);
     a64.str_uoff64(0, 1, 24);
     a64.ldr_uoff64(2, 3, 32);
     a64.stur64(4, 29, -16);
@@ -631,6 +636,9 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
     a64.ldrb_reg(5, 6, 7);
     a64.ldr_reg_lsl3(0, 1, 2);
     a64.str_reg_lsl3(3, 4, 5);
+    a64.ldr_d_reg_lsl3(8, 1, 2);
+    a64.fmov_d(8, 9);
+    a64.fmadd_d(8, 0, 1, 8);
     a64.fmov_d_from_x(0, 1);
     a64.fmov_x_from_d(2, 3);
     a64.fadd_d(0, 1, 2);
@@ -667,6 +675,8 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
   mov sp, x29
   add x0, x1, #16
   sub x2, x3, #32
+  add w4, w5, #1
+  sub w6, w7, #2
   add x0, x1, x2
   sub w3, w4, w5
   neg x6, x7
@@ -685,6 +695,7 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
   sxtw x0, w1
   mov w2, w3
   and w0, w1, #0xff
+  and x9, x10, #-8
   cmp x0, x1
   cmp w2, #42
   cset w0, lt
@@ -694,6 +705,8 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
   movn x1, #0
   stp x29, x30, [sp, #-16]!
   ldp x29, x30, [sp], #16
+  stp d8, d9, [sp, #-16]!
+  ldp d8, d9, [sp], #16
   str x0, [x1, #24]
   ldr x2, [x3, #32]
   stur x4, [x29, #-16]
@@ -703,6 +716,9 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
   ldrb w5, [x6, x7]
   ldr x0, [x1, x2, lsl #3]
   str x3, [x4, x5, lsl #3]
+  ldr d8, [x1, x2, lsl #3]
+  fmov d8, d9
+  fmadd d8, d0, d1, d8
   fmov d0, x1
   fmov x2, d3
   fadd d0, d1, d2
@@ -807,6 +823,7 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
     x64.or_rr(false, Reg::Rdx, Reg::Rsi);
     x64.xor_rr(true, Reg::R8, Reg::R9);
     x64.and_u8_mask(Reg::Rcx);
+    x64.and_r_imm8(true, Reg::Rdi, -8);
     x64.cdq();
     x64.cqo();
     x64.idiv_r(true, Reg::Rcx);
@@ -880,6 +897,7 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
   or edx, esi
   xor r8, r9
   and ecx, 0xff
+  and rdi, -8
   cdq
   cqo
   idiv rcx

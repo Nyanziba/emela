@@ -25,6 +25,28 @@ pub enum Cond {
     Le = 0xD, // signed <=
 }
 
+impl Cond {
+    /// Returns the exact logical inverse condition code (XOR low bit).
+    pub const fn invert(self) -> Cond {
+        match self {
+            Cond::Eq => Cond::Ne,
+            Cond::Ne => Cond::Eq,
+            Cond::Cs => Cond::Cc,
+            Cond::Cc => Cond::Cs,
+            Cond::Mi => Cond::Pl,
+            Cond::Pl => Cond::Mi,
+            Cond::Vs => Cond::Vc,
+            Cond::Vc => Cond::Vs,
+            Cond::Hi => Cond::Ls,
+            Cond::Ls => Cond::Hi,
+            Cond::Ge => Cond::Lt,
+            Cond::Lt => Cond::Ge,
+            Cond::Gt => Cond::Le,
+            Cond::Le => Cond::Gt,
+        }
+    }
+}
+
 /// Symbolic label inside an [`AArch64Buf`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Label(pub u32);
@@ -109,14 +131,24 @@ impl AArch64Buf {
         self.add_imm64(31, rn, 0);
     }
 
-    pub fn add_imm64(&mut self, rd: u32, rn: u32, imm12: u32) {
+    pub fn add_imm(&mut self, is64: bool, rd: u32, rn: u32, imm12: u32) {
         debug_assert!(imm12 < 4096);
-        self.emit(0x9100_0000 | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31));
+        let sf = if is64 { 0x8000_0000 } else { 0 };
+        self.emit(sf | 0x1100_0000 | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31));
+    }
+
+    pub fn sub_imm(&mut self, is64: bool, rd: u32, rn: u32, imm12: u32) {
+        debug_assert!(imm12 < 4096);
+        let sf = if is64 { 0x8000_0000 } else { 0 };
+        self.emit(sf | 0x5100_0000 | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31));
+    }
+
+    pub fn add_imm64(&mut self, rd: u32, rn: u32, imm12: u32) {
+        self.add_imm(true, rd, rn, imm12);
     }
 
     pub fn sub_imm64(&mut self, rd: u32, rn: u32, imm12: u32) {
-        debug_assert!(imm12 < 4096);
-        self.emit(0xD100_0000 | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31));
+        self.sub_imm(true, rd, rn, imm12);
     }
 
     pub fn add_reg(&mut self, is64: bool, rd: u32, rn: u32, rm: u32) {
@@ -216,6 +248,11 @@ impl AArch64Buf {
         self.emit(0x1200_1C00 | ((rn & 31) << 5) | (rd & 31));
     }
 
+    /// `AND Xd, Xn, #-8` (clears low 3 bits for 8-byte alignment: N=1, immr=61, imms=60).
+    pub fn and_align8(&mut self, rd: u32, rn: u32) {
+        self.emit(0x927D_F000 | ((rn & 31) << 5) | (rd & 31));
+    }
+
     pub fn cmp_reg(&mut self, is64: bool, rn: u32, rm: u32) {
         // SUBS ZR, rn, rm
         let sf = if is64 { 0x8000_0000 } else { 0 };
@@ -303,6 +340,20 @@ impl AArch64Buf {
         self.emit(0xA8C0_0000 | (imm7 << 15) | ((rt2 & 31) << 10) | ((rn & 31) << 5) | (rt1 & 31));
     }
 
+    /// `STP Dt1, Dt2, [Xn, #imm7*8]!` (pre-index FP64 callee-save push).
+    pub fn stp_d_pre(&mut self, dt1: u32, dt2: u32, rn: u32, byte_off: i32) {
+        debug_assert!(byte_off % 8 == 0);
+        let imm7 = ((byte_off / 8) as u32) & 0x7F;
+        self.emit(0x6D80_0000 | (imm7 << 15) | ((dt2 & 31) << 10) | ((rn & 31) << 5) | (dt1 & 31));
+    }
+
+    /// `LDP Dt1, Dt2, [Xn], #imm7*8` (post-index FP64 callee-save pop).
+    pub fn ldp_d_post(&mut self, dt1: u32, dt2: u32, rn: u32, byte_off: i32) {
+        debug_assert!(byte_off % 8 == 0);
+        let imm7 = ((byte_off / 8) as u32) & 0x7F;
+        self.emit(0x6CC0_0000 | (imm7 << 15) | ((dt2 & 31) << 10) | ((rn & 31) << 5) | (dt1 & 31));
+    }
+
     /// `STR Xt, [Xn, #uimm12*8]` (unsigned offset, 0..32760).
     pub fn str_uoff64(&mut self, rt: u32, rn: u32, byte_off: u32) {
         debug_assert!(byte_off.is_multiple_of(8) && (byte_off / 8) < 4096);
@@ -355,6 +406,23 @@ impl AArch64Buf {
     /// `STR Xt, [Xn, Xm, LSL #3]` (64-bit word indexed store).
     pub fn str_reg_lsl3(&mut self, rt: u32, rn: u32, rm: u32) {
         self.emit(0xF820_7800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31));
+    }
+
+    /// `LDR Dt, [Xn, Xm, LSL #3]` (direct 64-bit FP indexed load, zero GPR->FPR fmov!).
+    pub fn ldr_d_reg_lsl3(&mut self, dt: u32, rn: u32, rm: u32) {
+        self.emit(0xFC60_7800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (dt & 31));
+    }
+
+    /// `FMOV Dd, Dn` (FP64 register-to-register move).
+    pub fn fmov_d(&mut self, dd: u32, dn: u32) {
+        self.emit(0x1E60_4000 | ((dn & 31) << 5) | (dd & 31));
+    }
+
+    /// `FMADD Dd, Dn, Dm, Da` (`Dd = Da + Dn * Dm`, single-rounding fused multiply-add).
+    pub fn fmadd_d(&mut self, dd: u32, dn: u32, dm: u32, da: u32) {
+        self.emit(
+            0x1F40_0000 | ((dm & 31) << 16) | ((da & 31) << 10) | ((dn & 31) << 5) | (dd & 31),
+        );
     }
 
     // ---- Scalar Float64 (D registers) ----
