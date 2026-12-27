@@ -321,8 +321,12 @@ impl<'a> X86Emitter<'a> {
                 self.buf.syscall();
             }
             Platform::WindowsX86_64 => {
+                // Force 16-byte stack alignment regardless of whether `_em_exit` was reached
+                // via `call` (rsp%16==8) or tail `jmp` (rsp%16==0 or 8), then reserve 32B shadow.
                 self.buf.push(Reg::Rbp);
                 self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+                self.buf.mov_imm64(Reg::Rax, !15u64);
+                self.buf.and_rr(true, Reg::Rsp, Reg::Rax);
                 self.buf.sub_rsp_imm32(32);
                 self.buf.mov_rr32(Reg::Rcx, Reg::Rdi);
                 self.emit_win_iat_call(IAT_EXIT_PROCESS);
@@ -331,13 +335,14 @@ impl<'a> X86Emitter<'a> {
         }
 
         // _em_defect_str(rdi = msg string_obj_ptr)
+        // Always entered via `jmp`/`jcc` (never returns): force 16-byte alignment before calls!
         let prefix = self.intern_string("defect: ");
         let nl = self.intern_string("\n");
         self.buf.bind(self.defect_str_helper);
         self.buf.push(Reg::Rbp);
         self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
-        self.buf.push(Reg::Rbx);
-        self.buf.sub_rsp_imm32(8); // keep 16-byte alignment
+        self.buf.mov_imm64(Reg::Rax, !15u64);
+        self.buf.and_rr(true, Reg::Rsp, Reg::Rax);
         self.buf.mov_rr(Reg::Rbx, Reg::Rdi);
         self.buf.lea_rip_label(Reg::Rdi, prefix);
         self.buf.call(self.write_stderr_helper);
