@@ -17,6 +17,10 @@ on:
     branches: [main, "feat/target-asm"]
   workflow_dispatch:
 
+concurrency:
+  group: ci-asm-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   asm-matrix:
     strategy:
@@ -35,7 +39,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "24"
       - uses: Swatinem/rust-cache@v2

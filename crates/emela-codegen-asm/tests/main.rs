@@ -15,8 +15,11 @@ fn encodes_aarch64_core_instructions_and_branches_bit_accurately() {
 
     let bytes = buf.finish().expect("encode");
     let words: Vec<u32> = bytes
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(u32::from_le_bytes)
         .collect();
     assert_eq!(
         words,
@@ -212,8 +215,11 @@ fn aarch64_bit_exact_alu_div_shift_fp_and_syscall_encodings() {
 
     let bytes = buf.finish().expect("encode aarch64");
     let words: Vec<u32> = bytes
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(u32::from_le_bytes)
         .collect();
     assert_eq!(
         words,
@@ -329,8 +335,8 @@ fn emitted_macho_splits_pure_instructions_and_verifies_sha256_signature_and_no_x
     assert_eq!(text_off, 0x1000);
     assert!(text_size > 0 && text_size.is_multiple_of(4));
 
-    for chunk in exe[text_off..text_off + text_size].chunks_exact(4) {
-        let word = u32::from_le_bytes(chunk.try_into().unwrap());
+    for &chunk in exe[text_off..text_off + text_size].as_chunks::<4>().0 {
+        let word = u32::from_le_bytes(chunk);
         assert_ne!(word, 0, "illegal 0x00000000 UDF instruction in __text");
         // Check instructions that encode a destination register in bits 0..5 never target Darwin x18.
         let op_top = (word >> 24) & 0xFF;
@@ -727,12 +733,18 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
     }
     if let Some(clang_a64) = clang_a64 {
         let our_words: Vec<u32> = our_a64
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
             .collect();
         let ref_words: Vec<u32> = clang_a64
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
             .collect();
         assert_eq!(
             our_words.len(),
