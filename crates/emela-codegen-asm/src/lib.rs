@@ -12,6 +12,8 @@
 //!    `LC_CODE_SIGNATURE` (macOS arm64), static ELF64 (Linux x86_64 and 64 KiB-aligned Linux
 //!    aarch64), and PE32+ (Windows x86_64).
 
+#![deny(clippy::wildcard_enum_match_arm)]
+
 pub mod container;
 mod emit;
 pub mod isa;

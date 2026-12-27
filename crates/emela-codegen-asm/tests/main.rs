@@ -478,3 +478,428 @@ fn emitted_pe32_iat_calls_all_resolve_to_valid_kernel32_slots() {
         "expected >= 5 valid KERNEL32.DLL IAT calls, found {iat_calls}"
     );
 }
+
+// ============================================================================
+// Pillar 3: Official `clang` Integrated-Assembler Bit-for-Bit Cross-Check
+// ============================================================================
+
+/// Extracts raw `.text` / `__TEXT,__text` machine-code bytes from a Mach-O 64-bit or ELF64 `.o` file.
+fn extract_object_text(obj: &[u8]) -> Vec<u8> {
+    if obj.len() >= 32 && u32::from_le_bytes(obj[0..4].try_into().unwrap()) == 0xFEED_FACF {
+        // Mach-O 64-bit relocatable object
+        let ncmds = u32::from_le_bytes(obj[16..20].try_into().unwrap()) as usize;
+        let mut off = 32usize;
+        for _ in 0..ncmds {
+            let cmd = u32::from_le_bytes(obj[off..off + 4].try_into().unwrap());
+            let cmdsize = u32::from_le_bytes(obj[off + 4..off + 8].try_into().unwrap()) as usize;
+            if cmd == 0x19 {
+                // LC_SEGMENT_64
+                let nsects =
+                    u32::from_le_bytes(obj[off + 64..off + 68].try_into().unwrap()) as usize;
+                for s in 0..nsects {
+                    let soff = off + 72 + s * 80;
+                    if obj[soff..soff + 7] == *b"__text\0" {
+                        let size = u64::from_le_bytes(obj[soff + 40..soff + 48].try_into().unwrap())
+                            as usize;
+                        let foff = u32::from_le_bytes(obj[soff + 48..soff + 52].try_into().unwrap())
+                            as usize;
+                        return obj[foff..foff + size].to_vec();
+                    }
+                }
+            }
+            off += cmdsize;
+        }
+        panic!("__TEXT,__text section not found in Mach-O object");
+    } else if obj.len() >= 64 && &obj[0..4] == b"\x7FELF" {
+        // ELF64 relocatable object
+        let shoff = u64::from_le_bytes(obj[40..48].try_into().unwrap()) as usize;
+        let shentsize = u16::from_le_bytes(obj[58..60].try_into().unwrap()) as usize;
+        let shnum = u16::from_le_bytes(obj[60..62].try_into().unwrap()) as usize;
+        let shstrndx = u16::from_le_bytes(obj[62..64].try_into().unwrap()) as usize;
+        let strtab_hdr = shoff + shstrndx * shentsize;
+        let strtab_off =
+            u64::from_le_bytes(obj[strtab_hdr + 24..strtab_hdr + 32].try_into().unwrap()) as usize;
+        let strtab_sz =
+            u64::from_le_bytes(obj[strtab_hdr + 32..strtab_hdr + 40].try_into().unwrap()) as usize;
+        let strtab = &obj[strtab_off..strtab_off + strtab_sz];
+        for i in 0..shnum {
+            let hdr = shoff + i * shentsize;
+            let name_idx = u32::from_le_bytes(obj[hdr..hdr + 4].try_into().unwrap()) as usize;
+            let end = strtab[name_idx..].iter().position(|&b| b == 0).unwrap_or(0);
+            if &strtab[name_idx..name_idx + end] == b".text" {
+                let foff = u64::from_le_bytes(obj[hdr + 24..hdr + 32].try_into().unwrap()) as usize;
+                let size = u64::from_le_bytes(obj[hdr + 32..hdr + 40].try_into().unwrap()) as usize;
+                return obj[foff..foff + size].to_vec();
+            }
+        }
+        panic!(".text section not found in ELF64 object");
+    } else {
+        panic!(
+            "unsupported object format (first 4 bytes: {:02X?})",
+            &obj[..obj.len().min(4)]
+        );
+    }
+}
+
+/// Assembles `asm_src` using the host's `clang` integrated assembler for `arch` (`"arm64"` or
+/// `"x86_64"`), returning the raw `.text` bytes, or `None` if `clang` cannot assemble for `arch`.
+fn assemble_with_clang(tag: &str, arch: &str, asm_src: &str) -> Option<Vec<u8>> {
+    let dir = std::env::temp_dir().join(format!("emela_clang_xcheck_{}_{tag}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let s_path = dir.join("test.s");
+    let o_path = dir.join("test.o");
+    std::fs::write(&s_path, asm_src).expect("write .s");
+
+    let mut cmd = std::process::Command::new("clang");
+    if cfg!(target_os = "macos") {
+        cmd.args(["-arch", arch]);
+    } else {
+        let triple = match arch {
+            "arm64" => "aarch64-linux-gnu",
+            "x86_64" => "x86_64-linux-gnu",
+            other => panic!("unknown arch {other}"),
+        };
+        cmd.arg(format!("--target={triple}"));
+    }
+    let out = cmd
+        .args(["-c", "-x", "assembler"])
+        .arg(&s_path)
+        .arg("-o")
+        .arg(&o_path)
+        .output()
+        .ok()?;
+    let bytes = if out.status.success() {
+        std::fs::read(&o_path)
+            .ok()
+            .map(|obj| extract_object_text(&obj))
+    } else {
+        None
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    bytes
+}
+
+#[test]
+fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
+    // 1. AArch64 cross-check against official LLVM/clang integrated assembler.
+    let mut a64 = aarch64::AArch64Buf::new();
+    let a64_end = a64.new_label();
+    a64.mov_reg(0, 1);
+    a64.mov_sp_to_reg(29);
+    a64.mov_reg_to_sp(29);
+    a64.add_imm64(0, 1, 16);
+    a64.sub_imm64(2, 3, 32);
+    a64.add_reg(true, 0, 1, 2);
+    a64.sub_reg(false, 3, 4, 5);
+    a64.neg_reg(true, 6, 7);
+    a64.mul_reg(true, 6, 7, 8);
+    a64.msub_reg(true, 15, 9, 11, 10);
+    a64.sdiv_reg(true, 9, 10, 11);
+    a64.udiv_reg(false, 12, 13, 14);
+    a64.and_reg(true, 0, 1, 2);
+    a64.orr_reg(true, 3, 4, 5);
+    a64.eor_reg(false, 6, 7, 8);
+    a64.mvn_reg(true, 9, 10);
+    a64.lslv_reg(true, 0, 1, 2);
+    a64.lsrv_reg(false, 0, 1, 2);
+    a64.asrv_reg(true, 0, 1, 2);
+    a64.sxtw(0, 1);
+    a64.uxtw(2, 3);
+    a64.and_u8_mask(0, 1);
+    a64.cmp_reg(true, 0, 1);
+    a64.cmp_imm(false, 2, 42);
+    a64.cset(0, aarch64::Cond::Lt);
+    a64.csel(true, 0, 1, 2, aarch64::Cond::Ge);
+    a64.movz(0, 0x1234, 0);
+    a64.movk(0, 0x5678, 1);
+    a64.movn(1, 0, 0);
+    a64.stp_pre(29, 30, 31, -16);
+    a64.ldp_post(29, 30, 31, 16);
+    a64.str_uoff64(0, 1, 24);
+    a64.ldr_uoff64(2, 3, 32);
+    a64.stur64(4, 29, -16);
+    a64.ldur64(5, 29, -24);
+    a64.strb_uoff(0, 1, 3);
+    a64.strb_reg(2, 3, 4);
+    a64.ldrb_reg(5, 6, 7);
+    a64.fmov_d_from_x(0, 1);
+    a64.fmov_x_from_d(2, 3);
+    a64.fadd_d(0, 1, 2);
+    a64.fsub_d(0, 1, 2);
+    a64.fmul_d(0, 1, 2);
+    a64.fdiv_d(0, 1, 2);
+    a64.fneg_d(0, 1);
+    a64.fcmp_d(0, 1);
+    a64.scvtf_d_from_w(0, 1);
+    a64.fcvtzs_from_d(false, 0, 1);
+    a64.fcvtzs_from_d(true, 0, 1);
+    a64.fcvtms_from_d(false, 0, 1);
+    a64.fcvtms_from_d(true, 0, 1);
+    a64.fcvtps_from_d(false, 0, 1);
+    a64.fcvtps_from_d(true, 0, 1);
+    a64.fcvtas_from_d(false, 0, 1);
+    a64.fcvtas_from_d(true, 0, 1);
+    a64.b(a64_end);
+    a64.bl(a64_end);
+    a64.b_cond(aarch64::Cond::Lt, a64_end);
+    a64.cbz(true, 0, a64_end);
+    a64.cbnz(false, 1, a64_end);
+    a64.bind(a64_end);
+    a64.ret();
+    a64.svc(0);
+    a64.svc(0x80);
+    let our_a64 = a64.finish().expect("encode a64");
+
+    let a64_asm = r#"
+.text
+  mov x0, x1
+  mov x29, sp
+  mov sp, x29
+  add x0, x1, #16
+  sub x2, x3, #32
+  add x0, x1, x2
+  sub w3, w4, w5
+  neg x6, x7
+  mul x6, x7, x8
+  msub x15, x9, x11, x10
+  sdiv x9, x10, x11
+  udiv w12, w13, w14
+  and x0, x1, x2
+  orr x3, x4, x5
+  eor w6, w7, w8
+  mvn x9, x10
+  lsl x0, x1, x2
+  lsr w0, w1, w2
+  asr x0, x1, x2
+  sxtw x0, w1
+  mov w2, w3
+  and w0, w1, #0xff
+  cmp x0, x1
+  cmp w2, #42
+  cset w0, lt
+  csel x0, x1, x2, ge
+  movz x0, #0x1234
+  movk x0, #0x5678, lsl #16
+  movn x1, #0
+  stp x29, x30, [sp, #-16]!
+  ldp x29, x30, [sp], #16
+  str x0, [x1, #24]
+  ldr x2, [x3, #32]
+  stur x4, [x29, #-16]
+  ldur x5, [x29, #-24]
+  strb w0, [x1, #3]
+  strb w2, [x3, x4]
+  ldrb w5, [x6, x7]
+  fmov d0, x1
+  fmov x2, d3
+  fadd d0, d1, d2
+  fsub d0, d1, d2
+  fmul d0, d1, d2
+  fdiv d0, d1, d2
+  fneg d0, d1
+  fcmp d0, d1
+  scvtf d0, w1
+  fcvtzs w0, d1
+  fcvtzs x0, d1
+  fcvtms w0, d1
+  fcvtms x0, d1
+  fcvtps w0, d1
+  fcvtps x0, d1
+  fcvtas w0, d1
+  fcvtas x0, d1
+  b 1f
+  bl 1f
+  b.lt 1f
+  cbz x0, 1f
+  cbnz w1, 1f
+1:
+  ret
+  svc #0
+  svc #0x80
+"#;
+
+    let clang_a64 = assemble_with_clang("a64", "arm64", a64_asm);
+    if cfg!(target_os = "macos") {
+        assert!(
+            clang_a64.is_some(),
+            "clang -arch arm64 must succeed on macOS"
+        );
+    }
+    if let Some(clang_a64) = clang_a64 {
+        let our_words: Vec<u32> = our_a64
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let ref_words: Vec<u32> = clang_a64
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(
+            our_words.len(),
+            ref_words.len(),
+            "AArch64 instruction count mismatch (ours={}, clang={})",
+            our_words.len(),
+            ref_words.len()
+        );
+        for (i, (ours, clang)) in our_words.iter().zip(ref_words.iter()).enumerate() {
+            assert_eq!(
+                ours, clang,
+                "AArch64 word #{i} encoding mismatch: ours={ours:#010X}, clang={clang:#010X}"
+            );
+        }
+    }
+
+    // 2. x86_64 cross-check against official LLVM/clang integrated assembler.
+    use x86_64::Reg;
+    let mut x64 = x86_64::X86_64Buf::new();
+    let x64_target = x64.new_label();
+    // Forward rel32 jump/jcc across >128 bytes of body so clang also emits 5/6-byte rel32 forms.
+    x64.jmp(x64_target);
+    x64.jcc(x86_64::Cond::L, x64_target);
+    x64.call(x64_target);
+    x64.push(Reg::Rbp);
+    x64.push(Reg::R12);
+    x64.mov_rr(Reg::Rbp, Reg::Rsp);
+    x64.mov_rr32(Reg::Rdi, Reg::Rsi);
+    x64.movsxd(Reg::Rax, Reg::Rcx);
+    x64.mov_imm32(Reg::Rax, 0x1234_5678);
+    x64.mov_imm32(Reg::R9, 42);
+    x64.mov_imm64(Reg::Rdx, 0x0123_4567_89AB_CDEF);
+    x64.mov_mr_disp32(Reg::Rbp, -0x120, Reg::R10);
+    x64.mov_rm_disp32(Reg::R11, Reg::Rbp, -0x120);
+    x64.lea_rm_disp32(Reg::R8, Reg::Rsp, 0x100);
+    x64.mov_mr8_disp0(Reg::R9, Reg::R10);
+    x64.mov_mr8_indexed(Reg::Rdi, Reg::Rcx, Reg::R11);
+    x64.movzx_rm8_indexed(Reg::Rdx, Reg::R9, Reg::Rcx);
+    x64.add_rr(Reg::Rax, Reg::Rcx);
+    x64.add_rr_sized(false, Reg::R8, Reg::R9);
+    x64.sub_rr(Reg::Rdx, Reg::Rsi);
+    x64.sub_rr_sized(false, Reg::Rax, Reg::Rcx);
+    x64.add_r_imm32(Reg::Rcx, 0x1234);
+    x64.sub_r_imm32(Reg::Rsp, 0x100);
+    x64.imul_rr(Reg::Rax, Reg::Rcx);
+    x64.imul_rr_sized(false, Reg::R8, Reg::R9);
+    x64.neg_r(true, Reg::Rax);
+    x64.not_r(false, Reg::R8);
+    x64.and_rr(true, Reg::Rax, Reg::Rcx);
+    x64.or_rr(false, Reg::Rdx, Reg::Rsi);
+    x64.xor_rr(true, Reg::R8, Reg::R9);
+    x64.and_u8_mask(Reg::Rcx);
+    x64.cdq();
+    x64.cqo();
+    x64.idiv_r(true, Reg::Rcx);
+    x64.idiv_r(false, Reg::R9);
+    x64.div_r(true, Reg::R8);
+    x64.shl_cl(true, Reg::Rax);
+    x64.shr_cl(false, Reg::Rdx);
+    x64.sar_cl(true, Reg::R8);
+    x64.sar_imm(true, Reg::Rax, 63);
+    x64.cmp_rr(Reg::Rax, Reg::Rcx);
+    x64.cmp_rr_sized(false, Reg::R8, Reg::R9);
+    x64.cmp_r_imm32(true, Reg::Rcx, 0x1234);
+    x64.test_rr(true, Reg::R10, Reg::R10);
+    x64.setcc_bool(x86_64::Cond::L, Reg::Rdi);
+    x64.setcc_bool(x86_64::Cond::Ae, Reg::R8);
+    x64.movq_xmm_r64(0, Reg::Rax);
+    x64.movq_r64_xmm(Reg::R8, 1);
+    x64.addsd(0, 1);
+    x64.subsd(0, 1);
+    x64.mulsd(0, 1);
+    x64.divsd(0, 1);
+    x64.ucomisd(0, 1);
+    x64.cvtsi2sd(false, 0, Reg::Rax);
+    x64.cvtsi2sd(true, 1, Reg::R8);
+    x64.cvttsd2si(false, Reg::Rax, 0);
+    x64.cvttsd2si(true, Reg::R9, 1);
+    x64.bind(x64_target);
+    x64.pop(Reg::R12);
+    x64.pop(Reg::Rbp);
+    x64.syscall();
+    x64.ret();
+    let our_x64 = x64.finish().expect("encode x64");
+    assert!(our_x64.len() > 140, "body must exceed rel8 range");
+
+    let x64_asm = r#"
+.intel_syntax noprefix
+.text
+  jmp 1f
+  jl 1f
+  call 1f
+  push rbp
+  push r12
+  mov rbp, rsp
+  mov edi, esi
+  movsxd rax, ecx
+  mov eax, 0x12345678
+  mov r9d, 42
+  movabs rdx, 0x0123456789abcdef
+  mov qword ptr [rbp - 0x120], r10
+  mov r11, qword ptr [rbp - 0x120]
+  lea r8, [rsp + 0x100]
+  mov byte ptr [r9], r10b
+  mov byte ptr [rdi + rcx], r11b
+  movzx rdx, byte ptr [r9 + rcx]
+  add rax, rcx
+  add r8d, r9d
+  sub rdx, rsi
+  sub eax, ecx
+  add rcx, 0x1234
+  sub rsp, 0x100
+  imul rax, rcx
+  imul r8d, r9d
+  neg rax
+  not r8d
+  and rax, rcx
+  or edx, esi
+  xor r8, r9
+  and ecx, 0xff
+  cdq
+  cqo
+  idiv rcx
+  idiv r9d
+  div r8
+  shl rax, cl
+  shr edx, cl
+  sar r8, cl
+  sar rax, 63
+  cmp rax, rcx
+  cmp r8d, r9d
+  cmp rcx, 0x1234
+  test r10, r10
+  setl dil
+  movzx rdi, dil
+  setae r8b
+  movzx r8, r8b
+  movq xmm0, rax
+  movq r8, xmm1
+  addsd xmm0, xmm1
+  subsd xmm0, xmm1
+  mulsd xmm0, xmm1
+  divsd xmm0, xmm1
+  ucomisd xmm0, xmm1
+  cvtsi2sd xmm0, eax
+  cvtsi2sd xmm1, r8
+  cvttsd2si eax, xmm0
+  cvttsd2si r9, xmm1
+1:
+  pop r12
+  pop rbp
+  syscall
+  ret
+"#;
+
+    let clang_x64 = assemble_with_clang("x64", "x86_64", x64_asm);
+    if cfg!(target_os = "macos") {
+        assert!(
+            clang_x64.is_some(),
+            "clang -arch x86_64 must succeed on macOS"
+        );
+    }
+    if let Some(clang_x64) = clang_x64 {
+        assert_eq!(
+            our_x64, clang_x64,
+            "x86_64 machine-code mismatch against clang integrated assembler!\nours : {:02X?}\nclang: {:02X?}",
+            our_x64, clang_x64
+        );
+    }
+}

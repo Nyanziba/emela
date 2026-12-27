@@ -380,24 +380,48 @@ impl AArch64Buf {
         self.emit(0x1E62_0000 | ((wn & 31) << 5) | (dd & 31));
     }
 
+    /// `FCVTZS Xd/Wd, Dn` (truncate toward zero f64 -> i64/i32).
+    pub fn fcvtzs_from_d(&mut self, is64: bool, rd: u32, dn: u32) {
+        let sf = if is64 { 0x8000_0000 } else { 0 };
+        self.emit(sf | 0x1E78_0000 | ((dn & 31) << 5) | (rd & 31));
+    }
+
+    /// `FCVTMS Xd/Wd, Dn` (floor toward -inf f64 -> i64/i32).
+    pub fn fcvtms_from_d(&mut self, is64: bool, rd: u32, dn: u32) {
+        let sf = if is64 { 0x8000_0000 } else { 0 };
+        self.emit(sf | 0x1E70_0000 | ((dn & 31) << 5) | (rd & 31));
+    }
+
+    /// `FCVTPS Xd/Wd, Dn` (ceil toward +inf f64 -> i64/i32).
+    pub fn fcvtps_from_d(&mut self, is64: bool, rd: u32, dn: u32) {
+        let sf = if is64 { 0x8000_0000 } else { 0 };
+        self.emit(sf | 0x1E68_0000 | ((dn & 31) << 5) | (rd & 31));
+    }
+
+    /// `FCVTAS Xd/Wd, Dn` (round ties away from zero f64 -> i64/i32: exact match for `Float.round`!).
+    pub fn fcvtas_from_d(&mut self, is64: bool, rd: u32, dn: u32) {
+        let sf = if is64 { 0x8000_0000 } else { 0 };
+        self.emit(sf | 0x1E64_0000 | ((dn & 31) << 5) | (rd & 31));
+    }
+
     /// `FCVTZS Wd, Dn` (truncate toward zero f64 -> i32).
     pub fn fcvtzs_w_from_d(&mut self, wd: u32, dn: u32) {
-        self.emit(0x1E78_0000 | ((dn & 31) << 5) | (wd & 31));
+        self.fcvtzs_from_d(false, wd, dn);
     }
 
     /// `FCVTMS Wd, Dn` (floor toward -inf f64 -> i32).
     pub fn fcvtms_w_from_d(&mut self, wd: u32, dn: u32) {
-        self.emit(0x1E70_0000 | ((dn & 31) << 5) | (wd & 31));
+        self.fcvtms_from_d(false, wd, dn);
     }
 
     /// `FCVTPS Wd, Dn` (ceil toward +inf f64 -> i32).
     pub fn fcvtps_w_from_d(&mut self, wd: u32, dn: u32) {
-        self.emit(0x1E68_0000 | ((dn & 31) << 5) | (wd & 31));
+        self.fcvtps_from_d(false, wd, dn);
     }
 
-    /// `FCVTAS Wd, Dn` (round ties away from zero f64 -> i32: exact match for `Float.round`!).
+    /// `FCVTAS Wd, Dn` (round ties away from zero f64 -> i32).
     pub fn fcvtas_w_from_d(&mut self, wd: u32, dn: u32) {
-        self.emit(0x1E64_0000 | ((dn & 31) << 5) | (wd & 31));
+        self.fcvtas_from_d(false, wd, dn);
     }
 
     // ---- Branches, Calls, PC-relative Addressing, Syscalls ----

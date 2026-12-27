@@ -619,7 +619,7 @@ pub(crate) fn lower_typed(
         paths,
         shown_paths,
         bundled_files: emela_core::bundled_files(),
-        language: (target != Target::Asm).then(|| target.language()),
+        language: Some(target.language()),
     };
     match emela_core::lower_with(&input, roots, optimize) {
         Ok(lowered) => {

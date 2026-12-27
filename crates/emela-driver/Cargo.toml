@@ -30,6 +30,7 @@ pulldown-cmark.workspace = true
 
 [dev-dependencies]
 insta.workspace = true
+proptest.workspace = true
 tempfile.workspace = true
 libtest-mimic.workspace = true
 # The differential harness builds an `Input`, which wants a `Fetcher`; `Http` is behind `net`,
@@ -39,6 +40,9 @@ emela-pome = { workspace = true, features = ["net"] }
 [[test]]
 name = "parity"
 harness = false
+
+[[test]]
+name = "asm_parity"
 
 [[test]]
 name = "wasm_corpus"

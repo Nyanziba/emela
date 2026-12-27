@@ -427,7 +427,9 @@ pub(super) fn unannotated_reachable(m: &Module, entries: &[FnId], target: &str) 
         }
         let func = &m.functions[f];
         if let Some(ext) = &func.external {
-            if ext.binding(target).is_none() {
+            // Bundled `Std.Process.set_exit_code` is emitted directly by the `asm` runtime.
+            let handled_by_asm = target == "asm" && func.name == "Std.Process.set_exit_code";
+            if ext.binding(target).is_none() && !handled_by_asm {
                 missing.push(f);
             }
             continue;

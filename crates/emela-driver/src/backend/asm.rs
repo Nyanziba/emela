@@ -183,8 +183,8 @@ fn check_semantics() -> Int {
   ok1 = if (int_min / -1) == int_min { 1 } else { 0 }
   ok2 = if (int_min % -1) == 0 { 1 } else { 0 }
   ok3 = if Float.round(2.5) == 3 && Float.round(-2.5) == -3 { 1 } else { 0 }
-  ok4 = if Float.floor(-2.1) == -3 && Float.ceil(2.1) == 3 { 1 } else { 0 }
-  ok5 = if Int.shift_left(1, 32) == 0 { 1 } else { 0 }
+  ok4 = if Float.floor(2147483647.5) == 2147483647 && Float.ceil(-2147483648.5) == int_min { 1 } else { 0 }
+  ok5 = if Int.shift_left(1, 32) == 0 && Ord.compare(int_min, 1) == Less { 1 } else { 0 }
   ok1 + ok2 + ok3 + ok4 + ok5
 }
 
@@ -192,7 +192,8 @@ fn main() -> ExitCode {
   a = fib(10)
   b = sum_to(5)
   c = check_semantics()
-  _ = dbg("asm-cross: fib=#{a} sum=#{b} sem=#{c}")
+  u: UInt64 = 18446744073709551615
+  _ = dbg("asm-cross: fib=#{a} sum=#{b} sem=#{c} u64=#{u}")
   exit_code(a + b + c)
 }
 "#;
@@ -202,7 +203,7 @@ fn main() -> ExitCode {
         let fs = MemoryFiles::new([
             (
                 "/proj/Pome.toml",
-                "[pome]\nname = \"cross\"\nversion = \"0.1.0\"\nemela = \"0.29.2\"\n",
+                "[pome]\nname = \"cross\"\nversion = \"0.1.0\"\nemela = \"0.29.2\"\n\n[experimental]\nunsigned-int = true\n",
             ),
             ("/proj/src/main.emel", E2E_SRC),
         ]);
@@ -243,7 +244,7 @@ fn main() -> ExitCode {
                 let stderr = String::from_utf8_lossy(&out.stderr);
                 assert_eq!(out.status.code(), Some(75), "host stderr: {stderr}");
                 assert!(
-                    stderr.contains("asm-cross: fib=55 sum=15 sem=5"),
+                    stderr.contains("asm-cross: fib=55 sum=15 sem=5 u64=18446744073709551615"),
                     "host stderr: {stderr}"
                 );
             }
@@ -278,7 +279,7 @@ fn main() -> ExitCode {
                     "docker {docker_plat} failed: stderr={stderr}"
                 );
                 assert!(
-                    stderr.contains("asm-cross: fib=55 sum=15 sem=5"),
+                    stderr.contains("asm-cross: fib=55 sum=15 sem=5 u64=18446744073709551615"),
                     "docker {docker_plat} stderr={stderr}"
                 );
             }

@@ -44,6 +44,7 @@ struct AArch64Emitter<'a> {
     exit_helper: Label,
     alloc_helper: Label,
     int_to_str_helper: Label,
+    uint_to_str_helper: Label,
     concat2_helper: Label,
     errors: Vec<AsmError>,
 }
@@ -159,6 +160,7 @@ impl<'a> AArch64Emitter<'a> {
         let exit_helper = buf.new_label();
         let alloc_helper = buf.new_label();
         let int_to_str_helper = buf.new_label();
+        let uint_to_str_helper = buf.new_label();
         let concat2_helper = buf.new_label();
         Self {
             m,
@@ -175,6 +177,7 @@ impl<'a> AArch64Emitter<'a> {
             exit_helper,
             alloc_helper,
             int_to_str_helper,
+            uint_to_str_helper,
             concat2_helper,
             errors: Vec::new(),
         }
@@ -206,7 +209,9 @@ impl<'a> AArch64Emitter<'a> {
                 self.buf.movz(8, 64, 0); // __NR_write = 64
                 self.buf.svc(0);
             }
-            _ => {}
+            Platform::LinuxX86_64 | Platform::WindowsX86_64 => {
+                unreachable!("AArch64 emitter only handles AArch64 platforms")
+            }
         }
     }
 
@@ -221,7 +226,9 @@ impl<'a> AArch64Emitter<'a> {
                 self.buf.movz(8, 94, 0); // __NR_exit_group = 94
                 self.buf.svc(0);
             }
-            _ => {}
+            Platform::LinuxX86_64 | Platform::WindowsX86_64 => {
+                unreachable!("AArch64 emitter only handles AArch64 platforms")
+            }
         }
     }
 
@@ -346,24 +353,36 @@ impl<'a> AArch64Emitter<'a> {
                 self.buf.movz(8, 222, 0); // __NR_mmap = 222
                 self.buf.svc(0);
             }
-            _ => {}
+            Platform::LinuxX86_64 | Platform::WindowsX86_64 => {
+                unreachable!("AArch64 emitter only handles AArch64 platforms")
+            }
         }
         self.buf.ret();
 
-        // _em_int_to_str(x0 = signed i64) -> x0 = string_obj_ptr { u64 len; u8 bytes[]; }
+        // _em_uint_to_str(x0 = unsigned u64) / _em_int_to_str(x0 = signed i64) -> x0 = string_obj_ptr
+        let fmt_int_common = self.buf.new_label();
+        self.buf.bind(self.uint_to_str_helper);
+        self.buf.movz(1, 0, 0); // is_signed = 0
+        self.buf.b(fmt_int_common);
+
         self.buf.bind(self.int_to_str_helper);
+        self.buf.movz(1, 1, 0); // is_signed = 1
+        self.buf.bind(fmt_int_common);
         self.buf.stp_pre(29, 30, 31, -64);
         self.buf.stp_pre(19, 20, 31, -16);
-        self.buf.mov_reg(19, 0); // save input i64 in x19
+        self.buf.stp_pre(21, 22, 31, -16);
+        self.buf.mov_reg(19, 0); // save input i64/u64 in x19
+        self.buf.mov_reg(21, 1); // save is_signed in x21
         self.buf.movz(0, 64, 0);
         self.buf.bl(self.alloc_helper);
         self.buf.mov_reg(20, 0); // x20 = newly allocated string object
-        // Format digits backwards into stack scratch [sp, #32..#64]
-        self.buf.add_imm64(9, 31, 64); // x9 = end of scratch
+        // Format digits backwards into stack scratch [sp, #48..#80]
+        self.buf.add_imm64(9, 31, 80); // x9 = end of scratch
         self.buf.movz(11, 0, 0); // x11 = len
         self.buf.mov_reg(0, 19);
         self.buf.movz(12, 0, 0); // x12 = is_neg
         let non_neg = self.buf.new_label();
+        self.buf.cbz(true, 21, non_neg);
         self.buf.cmp_imm(true, 0, 0);
         self.buf.b_cond(Cond::Ge, non_neg);
         self.buf.movz(12, 1, 0);
@@ -402,6 +421,7 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.b(copy_loop);
         self.buf.bind(copy_done);
         self.buf.mov_reg(0, 20);
+        self.buf.ldp_post(21, 22, 31, 16);
         self.buf.ldp_post(19, 20, 31, 16);
         self.buf.ldp_post(29, 30, 31, 64);
         self.buf.ret();
@@ -717,7 +737,7 @@ impl<'a> AArch64Emitter<'a> {
                             CaseKey::Lit(Const::Int(i)) => (*i as i64) as u64,
                             CaseKey::Lit(Const::Int64(i)) => *i as u64,
                             CaseKey::Lit(Const::Bool(b)) => u64::from(*b),
-                            _ => {
+                            CaseKey::Lit(Const::Float(_) | Const::String(_) | Const::Unit) => {
                                 self.errors.push(AsmError::new(
                                     AsmErrorKind::Unsupported,
                                     format!("unsupported switch key in `{}`", f.name),
@@ -874,7 +894,13 @@ impl<'a> AArch64Emitter<'a> {
                         }
                     }
                 }
-                _ => {
+                RuntimeOp::Retire
+                | RuntimeOp::DefectTake
+                | RuntimeOp::DefectResume
+                | RuntimeOp::Hold
+                | RuntimeOp::Unhold
+                | RuntimeOp::Yield
+                | RuntimeOp::YieldPerform => {
                     self.errors.push(AsmError::new(
                         AsmErrorKind::Unsupported,
                         format!(
@@ -937,7 +963,45 @@ impl<'a> AArch64Emitter<'a> {
                     self.store_var(ctx, d, 9);
                 }
             }
-            _ => {
+            Value::Tuple(elems) => {
+                if let Some(d) = dst {
+                    if elems.is_empty() {
+                        self.buf.movz(9, 0, 0);
+                        self.store_var(ctx, d, 9);
+                    } else {
+                        let bytes = (elems.len() * 8) as u64;
+                        self.buf.load_imm64(0, bytes);
+                        self.buf.bl(self.alloc_helper);
+                        self.store_var(ctx, d, 0);
+                        for (i, elem) in elems.iter().enumerate() {
+                            self.load_operand(ctx, elem, 9);
+                            self.load_var(ctx, d, 10);
+                            self.buf.str_uoff64(9, 10, (i * 8) as u32);
+                        }
+                    }
+                }
+            }
+            Value::TupleGet { base, index } => {
+                if let Some(d) = dst {
+                    self.load_var(ctx, *base, 10);
+                    self.buf.ldr_uoff64(9, 10, (*index * 8) as u32);
+                    self.store_var(ctx, d, 9);
+                }
+            }
+            Value::List { .. }
+            | Value::ListIsEmpty(_)
+            | Value::ListHead(_)
+            | Value::ListTail(_)
+            | Value::FnRef(_)
+            | Value::Closure(_)
+            | Value::MakeClosure { .. }
+            | Value::EnvGet { .. }
+            | Value::EvLookup { .. }
+            | Value::EvExtend { .. }
+            | Value::Handler { .. }
+            | Value::Fiber { .. }
+            | Value::IsError { .. }
+            | Value::AsError { .. } => {
                 self.errors.push(AsmError::new(
                     AsmErrorKind::Unsupported,
                     format!(
@@ -1046,7 +1110,16 @@ impl<'a> AArch64Emitter<'a> {
                     (PrimOp::Le, true) => Cond::Ls,
                     (PrimOp::Gt, true) => Cond::Hi,
                     (PrimOp::Ge, true) => Cond::Cs,
-                    _ => unreachable!(),
+                    (
+                        PrimOp::Add
+                        | PrimOp::Sub
+                        | PrimOp::Mul
+                        | PrimOp::Div
+                        | PrimOp::Rem
+                        | PrimOp::Neg
+                        | PrimOp::Not,
+                        _,
+                    ) => unreachable!(),
                 };
                 self.buf.cset(9, cond);
             }
@@ -1064,16 +1137,28 @@ impl<'a> AArch64Emitter<'a> {
                 self.buf.fneg_d(0, 0);
                 self.buf.fmov_x_from_d(9, 0);
             }
-            PrimOp::Add | PrimOp::Sub | PrimOp::Mul | PrimOp::Div => {
+            PrimOp::Add => {
                 self.load_operand(ctx, &args[1], 10);
                 self.buf.fmov_d_from_x(1, 10);
-                match op {
-                    PrimOp::Add => self.buf.fadd_d(0, 0, 1),
-                    PrimOp::Sub => self.buf.fsub_d(0, 0, 1),
-                    PrimOp::Mul => self.buf.fmul_d(0, 0, 1),
-                    PrimOp::Div => self.buf.fdiv_d(0, 0, 1),
-                    _ => unreachable!(),
-                }
+                self.buf.fadd_d(0, 0, 1);
+                self.buf.fmov_x_from_d(9, 0);
+            }
+            PrimOp::Sub => {
+                self.load_operand(ctx, &args[1], 10);
+                self.buf.fmov_d_from_x(1, 10);
+                self.buf.fsub_d(0, 0, 1);
+                self.buf.fmov_x_from_d(9, 0);
+            }
+            PrimOp::Mul => {
+                self.load_operand(ctx, &args[1], 10);
+                self.buf.fmov_d_from_x(1, 10);
+                self.buf.fmul_d(0, 0, 1);
+                self.buf.fmov_x_from_d(9, 0);
+            }
+            PrimOp::Div => {
+                self.load_operand(ctx, &args[1], 10);
+                self.buf.fmov_d_from_x(1, 10);
+                self.buf.fdiv_d(0, 0, 1);
                 self.buf.fmov_x_from_d(9, 0);
             }
             PrimOp::Eq | PrimOp::Ne | PrimOp::Lt | PrimOp::Le | PrimOp::Gt | PrimOp::Ge => {
@@ -1089,11 +1174,17 @@ impl<'a> AArch64Emitter<'a> {
                     PrimOp::Le => Cond::Ls,
                     PrimOp::Gt => Cond::Gt,
                     PrimOp::Ge => Cond::Ge,
-                    _ => unreachable!(),
+                    PrimOp::Add
+                    | PrimOp::Sub
+                    | PrimOp::Mul
+                    | PrimOp::Div
+                    | PrimOp::Rem
+                    | PrimOp::Neg
+                    | PrimOp::Not => unreachable!(),
                 };
                 self.buf.cset(9, cond);
             }
-            _ => {
+            PrimOp::Rem | PrimOp::Not => {
                 self.errors.push(AsmError::new(
                     AsmErrorKind::Unsupported,
                     format!(
@@ -1227,15 +1318,36 @@ impl<'a> AArch64Emitter<'a> {
             | Builtin::IntShiftRightUnsigned
             | Builtin::Int64ShiftLeft
             | Builtin::Int64ShiftRight
-            | Builtin::Int64ShiftRightUnsigned => {
-                let is64 = matches!(
-                    op,
-                    Builtin::Int64ShiftLeft
-                        | Builtin::Int64ShiftRight
-                        | Builtin::Int64ShiftRightUnsigned
-                );
-                let width: u32 = if is64 { 64 } else { 32 };
+            | Builtin::Int64ShiftRightUnsigned
+            | Builtin::UInt8ShiftLeft
+            | Builtin::UInt8ShiftRight
+            | Builtin::UIntShiftLeft
+            | Builtin::UIntShiftRight
+            | Builtin::UInt64ShiftLeft
+            | Builtin::UInt64ShiftRight => {
+                let (is64, width, is_u8, is_left, is_signed_right) =
+                    if matches!(op, Builtin::IntShiftLeft | Builtin::UIntShiftLeft) {
+                        (false, 32u32, false, true, false)
+                    } else if matches!(op, Builtin::IntShiftRight) {
+                        (false, 32u32, false, false, true)
+                    } else if matches!(op, Builtin::IntShiftRightUnsigned | Builtin::UIntShiftRight)
+                    {
+                        (false, 32u32, false, false, false)
+                    } else if matches!(op, Builtin::UInt8ShiftLeft) {
+                        (false, 8u32, true, true, false)
+                    } else if matches!(op, Builtin::UInt8ShiftRight) {
+                        (false, 8u32, true, false, false)
+                    } else if matches!(op, Builtin::Int64ShiftLeft | Builtin::UInt64ShiftLeft) {
+                        (true, 64u32, false, true, false)
+                    } else if matches!(op, Builtin::Int64ShiftRight) {
+                        (true, 64u32, false, false, true)
+                    } else {
+                        (true, 64u32, false, false, false)
+                    };
                 self.load_operand(ctx, &args[0], 9);
+                if is_u8 {
+                    self.buf.and_u8_mask(9, 9);
+                }
                 self.load_operand(ctx, &args[1], 10);
                 // Spec [target.number]: negative shift count -> defect!
                 self.buf.cmp_imm(false, 10, 0);
@@ -1244,22 +1356,19 @@ impl<'a> AArch64Emitter<'a> {
                 let done = self.buf.new_label();
                 self.buf.cmp_imm(false, 10, width);
                 self.buf.b_cond(Cond::Ge, clamped);
-                match op {
-                    Builtin::IntShiftLeft | Builtin::Int64ShiftLeft => {
-                        self.buf.lslv_reg(is64, 9, 9, 10)
+                if is_left {
+                    self.buf.lslv_reg(is64, 9, 9, 10);
+                    if is_u8 {
+                        self.buf.and_u8_mask(9, 9);
                     }
-                    Builtin::IntShiftRight | Builtin::Int64ShiftRight => {
-                        self.buf.asrv_reg(is64, 9, 9, 10)
-                    }
-                    Builtin::IntShiftRightUnsigned | Builtin::Int64ShiftRightUnsigned => {
-                        self.buf.lsrv_reg(is64, 9, 9, 10)
-                    }
-                    _ => unreachable!(),
+                } else if is_signed_right {
+                    self.buf.asrv_reg(is64, 9, 9, 10);
+                } else {
+                    self.buf.lsrv_reg(is64, 9, 9, 10);
                 }
                 self.buf.b(done);
                 self.buf.bind(clamped);
-                if matches!(op, Builtin::IntShiftRight | Builtin::Int64ShiftRight) {
-                    // Sign-fill: shift by width-1
+                if is_signed_right {
                     self.buf.movz(11, (width - 1) as u16, 0);
                     self.buf.asrv_reg(is64, 9, 9, 11);
                 } else {
@@ -1282,27 +1391,35 @@ impl<'a> AArch64Emitter<'a> {
             | Builtin::FloatCeil
             | Builtin::FloatRound
             | Builtin::FloatTruncate => {
+                // Exact spec [target.number]: check NaN & coarse bounds, convert to i64 using
+                // exact rounding mode, then check the rounded result fits in [INT32_MIN, INT32_MAX].
                 self.load_operand(ctx, &args[0], 9);
                 self.buf.fmov_d_from_x(0, 9);
-                // NaN check: fcmp d0, d0 -> Vs if NaN
                 self.buf.fcmp_d(0, 0);
                 self.buf.b_cond(Cond::Vs, self.defect_float_range);
-                // Range check: [-2147483648.0, 2147483647.0]
-                self.buf.load_imm64(10, (-2_147_483_648.0_f64).to_bits());
+                self.buf.load_imm64(10, (-2_147_483_649.0_f64).to_bits());
                 self.buf.fmov_d_from_x(1, 10);
                 self.buf.fcmp_d(0, 1);
                 self.buf.b_cond(Cond::Mi, self.defect_float_range);
-                self.buf.load_imm64(10, (2_147_483_647.0_f64).to_bits());
+                self.buf.load_imm64(10, (2_147_483_649.0_f64).to_bits());
                 self.buf.fmov_d_from_x(1, 10);
                 self.buf.fcmp_d(0, 1);
                 self.buf.b_cond(Cond::Gt, self.defect_float_range);
-                match op {
-                    Builtin::FloatFloor => self.buf.fcvtms_w_from_d(9, 0),
-                    Builtin::FloatCeil => self.buf.fcvtps_w_from_d(9, 0),
-                    Builtin::FloatRound => self.buf.fcvtas_w_from_d(9, 0),
-                    Builtin::FloatTruncate => self.buf.fcvtzs_w_from_d(9, 0),
-                    _ => unreachable!(),
+                if op == Builtin::FloatFloor {
+                    self.buf.fcvtms_from_d(true, 9, 0);
+                } else if op == Builtin::FloatCeil {
+                    self.buf.fcvtps_from_d(true, 9, 0);
+                } else if op == Builtin::FloatRound {
+                    self.buf.fcvtas_from_d(true, 9, 0);
+                } else {
+                    self.buf.fcvtzs_from_d(true, 9, 0);
                 }
+                self.buf.load_imm64(10, (i32::MIN as i64) as u64);
+                self.buf.cmp_reg(true, 9, 10);
+                self.buf.b_cond(Cond::Lt, self.defect_float_range);
+                self.buf.load_imm64(10, (i32::MAX as i64) as u64);
+                self.buf.cmp_reg(true, 9, 10);
+                self.buf.b_cond(Cond::Gt, self.defect_float_range);
                 if let Some(d) = dst {
                     self.store_var(ctx, d, 9);
                 }
@@ -1337,7 +1454,92 @@ impl<'a> AArch64Emitter<'a> {
                     self.store_var(ctx, d, 0);
                 }
             }
-            _ => {
+            Builtin::UInt8ToString => {
+                self.load_operand(ctx, &args[0], 0);
+                self.buf.and_u8_mask(0, 0);
+                self.buf.bl(self.uint_to_str_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, 0);
+                }
+            }
+            Builtin::UIntToString => {
+                self.load_operand(ctx, &args[0], 0);
+                self.buf.uxtw(0, 0);
+                self.buf.bl(self.uint_to_str_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, 0);
+                }
+            }
+            Builtin::UInt64ToString => {
+                self.load_operand(ctx, &args[0], 0);
+                self.buf.bl(self.uint_to_str_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, 0);
+                }
+            }
+            // Explicit burndown list of not-yet-implemented builtins (no `_` wildcard allowed!).
+            Builtin::StringLength
+            | Builtin::StringContains
+            | Builtin::StringStartsWith
+            | Builtin::StringEndsWith
+            | Builtin::StringSplit
+            | Builtin::StringChars
+            | Builtin::StringJoin
+            | Builtin::StringTrim
+            | Builtin::StringCodePoints
+            | Builtin::StringFromCodePoint
+            | Builtin::StringAsciiLower
+            | Builtin::StringAsciiUpper
+            | Builtin::ShowNested
+            | Builtin::IntParse
+            | Builtin::IntCheckedAdd
+            | Builtin::IntCheckedSub
+            | Builtin::Int64CheckedAdd
+            | Builtin::Int64CheckedSub
+            | Builtin::UInt8FromInt
+            | Builtin::UInt8Parse
+            | Builtin::UInt8CheckedAdd
+            | Builtin::UInt8CheckedSub
+            | Builtin::UIntFromInt64
+            | Builtin::UIntParse
+            | Builtin::UIntCheckedAdd
+            | Builtin::UIntCheckedSub
+            | Builtin::UInt64ToUInt
+            | Builtin::UInt64FromInt64
+            | Builtin::UInt64ToInt64
+            | Builtin::UInt64Parse
+            | Builtin::UInt64CheckedAdd
+            | Builtin::UInt64CheckedSub
+            | Builtin::FloatToString
+            | Builtin::FloatParse
+            | Builtin::BytesFromList
+            | Builtin::BytesToList
+            | Builtin::BytesSize
+            | Builtin::BytesGet
+            | Builtin::BytesSlice
+            | Builtin::BytesConcat
+            | Builtin::BytesEncodeUtf8
+            | Builtin::BytesDecodeValidUtf8
+            | Builtin::ArrayFromList
+            | Builtin::ArrayToList
+            | Builtin::ArraySize
+            | Builtin::ArrayGet
+            | Builtin::ArraySet
+            | Builtin::ArraySlice
+            | Builtin::ArrayConcat
+            | Builtin::Panic
+            | Builtin::Todo
+            | Builtin::Dbg
+            | Builtin::Inspect
+            | Builtin::CellNew
+            | Builtin::CellGet
+            | Builtin::CellSet
+            | Builtin::ShowString
+            | Builtin::DebugPrint
+            | Builtin::AssertFail
+            | Builtin::ArrayGetOr
+            | Builtin::ArrayLoadUnchecked
+            | Builtin::ArrayMapRange => {
                 self.errors.push(AsmError::new(
                     AsmErrorKind::Unsupported,
                     format!(

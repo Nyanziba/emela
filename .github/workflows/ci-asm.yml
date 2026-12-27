@@ -8,6 +8,7 @@ on:
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
+      - "crates/emela-core/**"
       - "crates/emela-codegen-asm/**"
       - "crates/emela-driver/**"
       - "crates/emela-cli/**"
@@ -34,12 +35,21 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: asm-${{ matrix.name }}
 
-      - name: Test emela-codegen-asm crate
+      - name: Lint emela-codegen-asm (enforces exhaustive IR & Builtin matching)
+        run: cargo clippy --no-deps -p emela-codegen-asm --all-targets --locked -- -D warnings
+
+      - name: Test emela-codegen-asm crate (including clang bit-exact cross-check)
         run: cargo test -p emela-codegen-asm --locked
+
+      - name: Differential parity, strict XFAIL ledger, and proptest fuzzer (JS oracle vs asm)
+        run: cargo test -p emela-driver --test asm_parity --locked
 
       - name: Build emela CLI
         run: cargo build -p emela-cli --locked

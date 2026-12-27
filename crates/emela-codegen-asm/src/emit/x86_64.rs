@@ -54,6 +54,7 @@ struct X86Emitter<'a> {
     exit_helper: Label,
     alloc_helper: Label,
     int_to_str_helper: Label,
+    uint_to_str_helper: Label,
     concat2_helper: Label,
     errors: Vec<AsmError>,
 }
@@ -164,6 +165,7 @@ impl<'a> X86Emitter<'a> {
         let exit_helper = buf.new_label();
         let alloc_helper = buf.new_label();
         let int_to_str_helper = buf.new_label();
+        let uint_to_str_helper = buf.new_label();
         let concat2_helper = buf.new_label();
         Self {
             m,
@@ -181,6 +183,7 @@ impl<'a> X86Emitter<'a> {
             exit_helper,
             alloc_helper,
             int_to_str_helper,
+            uint_to_str_helper,
             concat2_helper,
             errors: Vec::new(),
         }
@@ -303,7 +306,9 @@ impl<'a> X86Emitter<'a> {
                 self.buf.add_rsp_imm32(56);
                 self.buf.pop(Reg::Rbx);
             }
-            _ => {}
+            Platform::MacOsArm64 | Platform::LinuxAarch64 => {
+                unreachable!("x86_64 emitter only handles x86_64 platforms")
+            }
         }
         self.buf.pop(Reg::Rbp);
         self.buf.ret();
@@ -331,7 +336,9 @@ impl<'a> X86Emitter<'a> {
                 self.buf.mov_rr32(Reg::Rcx, Reg::Rdi);
                 self.emit_win_iat_call(IAT_EXIT_PROCESS);
             }
-            _ => {}
+            Platform::MacOsArm64 | Platform::LinuxAarch64 => {
+                unreachable!("x86_64 emitter only handles x86_64 platforms")
+            }
         }
 
         // _em_defect_str(rdi = msg string_obj_ptr)
@@ -393,28 +400,41 @@ impl<'a> X86Emitter<'a> {
                 self.emit_win_iat_call(IAT_VIRTUAL_ALLOC);
                 self.buf.add_rsp_imm32(32);
             }
-            _ => {}
+            Platform::MacOsArm64 | Platform::LinuxAarch64 => {
+                unreachable!("x86_64 emitter only handles x86_64 platforms")
+            }
         }
         self.buf.pop(Reg::Rbp);
         self.buf.ret();
 
-        // _em_int_to_str(rdi = signed i64) -> rax = string_obj_ptr
+        // _em_uint_to_str(rdi = unsigned u64) / _em_int_to_str(rdi = signed i64) -> rax = string_obj_ptr
+        let fmt_int_common = self.buf.new_label();
+        self.buf.bind(self.uint_to_str_helper);
+        self.buf.mov_imm32(Reg::Rsi, 0); // is_signed = 0
+        self.buf.jmp(fmt_int_common);
+
         self.buf.bind(self.int_to_str_helper);
+        self.buf.mov_imm32(Reg::Rsi, 1); // is_signed = 1
+        self.buf.bind(fmt_int_common);
         self.buf.push(Reg::Rbp);
         self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
         self.buf.push(Reg::Rbx);
         self.buf.push(Reg::R12);
-        self.buf.sub_rsp_imm32(48); // 48B scratch (rsp%16==0 because rbp+rbx+r12=24, +8ret=32, +48=80)
-        self.buf.mov_rr(Reg::Rbx, Reg::Rdi); // input i64
+        self.buf.push(Reg::R13);
+        self.buf.sub_rsp_imm32(56); // 8ret+8rbp+24(3 regs)+56=96 (16B aligned)
+        self.buf.mov_rr(Reg::Rbx, Reg::Rdi); // input i64/u64
+        self.buf.mov_rr(Reg::R13, Reg::Rsi); // is_signed
         self.buf.mov_imm32(Reg::Rdi, 64);
         self.buf.call(self.alloc_helper);
         self.buf.mov_rr(Reg::R12, Reg::Rax); // string object ptr
-        // Write digits backwards starting from r9 = rbp - 24 (end of 32B scratch [rbp-56..rbp-24])
-        self.buf.lea_rm_disp32(Reg::R9, Reg::Rbp, -24);
+        // Write digits backwards starting from r9 = rbp - 32 (end of 32B scratch [rbp-64..rbp-32])
+        self.buf.lea_rm_disp32(Reg::R9, Reg::Rbp, -32);
         self.buf.mov_imm32(Reg::R11, 0); // len = 0
         self.buf.mov_rr(Reg::Rax, Reg::Rbx);
         self.buf.mov_imm32(Reg::R10, 0); // is_neg = 0
         let non_neg = self.buf.new_label();
+        self.buf.test_rr(true, Reg::R13, Reg::R13);
+        self.buf.jcc(Cond::E, non_neg);
         self.buf.cmp_r_imm32(true, Reg::Rax, 0);
         self.buf.jcc(Cond::Ge, non_neg);
         self.buf.mov_imm32(Reg::R10, 1);
@@ -454,7 +474,8 @@ impl<'a> X86Emitter<'a> {
         self.buf.jmp(cp);
         self.buf.bind(cp_end);
         self.buf.mov_rr(Reg::Rax, Reg::R12);
-        self.buf.add_rsp_imm32(48);
+        self.buf.add_rsp_imm32(56);
+        self.buf.pop(Reg::R13);
         self.buf.pop(Reg::R12);
         self.buf.pop(Reg::Rbx);
         self.buf.pop(Reg::Rbp);
@@ -748,7 +769,7 @@ impl<'a> X86Emitter<'a> {
                             CaseKey::Lit(Const::Int(i)) => (*i as i64) as u64,
                             CaseKey::Lit(Const::Int64(i)) => *i as u64,
                             CaseKey::Lit(Const::Bool(b)) => u64::from(*b),
-                            _ => {
+                            CaseKey::Lit(Const::Float(_) | Const::String(_) | Const::Unit) => {
                                 self.errors.push(AsmError::new(
                                     AsmErrorKind::Unsupported,
                                     format!("unsupported switch key in `{}`", f.name),
@@ -904,7 +925,13 @@ impl<'a> X86Emitter<'a> {
                         }
                     }
                 }
-                _ => {
+                RuntimeOp::Retire
+                | RuntimeOp::DefectTake
+                | RuntimeOp::DefectResume
+                | RuntimeOp::Hold
+                | RuntimeOp::Unhold
+                | RuntimeOp::Yield
+                | RuntimeOp::YieldPerform => {
                     self.errors.push(AsmError::new(
                         AsmErrorKind::Unsupported,
                         format!(
@@ -959,7 +986,46 @@ impl<'a> X86Emitter<'a> {
                     self.store_var(ctx, d, Reg::Rax);
                 }
             }
-            _ => {
+            Value::Tuple(elems) => {
+                if let Some(d) = dst {
+                    if elems.is_empty() {
+                        self.buf.mov_imm32(Reg::Rax, 0);
+                        self.store_var(ctx, d, Reg::Rax);
+                    } else {
+                        let bytes = (elems.len() * 8) as u32;
+                        self.buf.mov_imm32(Reg::Rdi, bytes);
+                        self.buf.call(self.alloc_helper);
+                        self.store_var(ctx, d, Reg::Rax);
+                        for (i, elem) in elems.iter().enumerate() {
+                            self.load_operand(ctx, elem, Reg::Rax);
+                            self.load_var(ctx, d, Reg::Rcx);
+                            self.buf.mov_mr_disp32(Reg::Rcx, (i * 8) as i32, Reg::Rax);
+                        }
+                    }
+                }
+            }
+            Value::TupleGet { base, index } => {
+                if let Some(d) = dst {
+                    self.load_var(ctx, *base, Reg::Rcx);
+                    self.buf
+                        .mov_rm_disp32(Reg::Rax, Reg::Rcx, (*index * 8) as i32);
+                    self.store_var(ctx, d, Reg::Rax);
+                }
+            }
+            Value::List { .. }
+            | Value::ListIsEmpty(_)
+            | Value::ListHead(_)
+            | Value::ListTail(_)
+            | Value::FnRef(_)
+            | Value::Closure(_)
+            | Value::MakeClosure { .. }
+            | Value::EnvGet { .. }
+            | Value::EvLookup { .. }
+            | Value::EvExtend { .. }
+            | Value::Handler { .. }
+            | Value::Fiber { .. }
+            | Value::IsError { .. }
+            | Value::AsError { .. } => {
                 self.errors.push(AsmError::new(
                     AsmErrorKind::Unsupported,
                     format!(
@@ -1092,7 +1158,16 @@ impl<'a> X86Emitter<'a> {
                     (PrimOp::Le, true) => Cond::Be,
                     (PrimOp::Gt, true) => Cond::A,
                     (PrimOp::Ge, true) => Cond::Ae,
-                    _ => unreachable!(),
+                    (
+                        PrimOp::Add
+                        | PrimOp::Sub
+                        | PrimOp::Mul
+                        | PrimOp::Div
+                        | PrimOp::Rem
+                        | PrimOp::Neg
+                        | PrimOp::Not,
+                        _,
+                    ) => unreachable!(),
                 };
                 self.buf.setcc_bool(cond, Reg::Rax);
             }
@@ -1109,18 +1184,36 @@ impl<'a> X86Emitter<'a> {
                 self.buf.mov_imm64(Reg::Rcx, 0x8000_0000_0000_0000);
                 self.buf.xor_rr(true, Reg::Rax, Reg::Rcx);
             }
-            PrimOp::Add | PrimOp::Sub | PrimOp::Mul | PrimOp::Div => {
+            PrimOp::Add => {
                 self.load_operand(ctx, &args[0], Reg::Rax);
                 self.load_operand(ctx, &args[1], Reg::Rcx);
                 self.buf.movq_xmm_r64(0, Reg::Rax);
                 self.buf.movq_xmm_r64(1, Reg::Rcx);
-                match op {
-                    PrimOp::Add => self.buf.addsd(0, 1),
-                    PrimOp::Sub => self.buf.subsd(0, 1),
-                    PrimOp::Mul => self.buf.mulsd(0, 1),
-                    PrimOp::Div => self.buf.divsd(0, 1),
-                    _ => unreachable!(),
-                }
+                self.buf.addsd(0, 1);
+                self.buf.movq_r64_xmm(Reg::Rax, 0);
+            }
+            PrimOp::Sub => {
+                self.load_operand(ctx, &args[0], Reg::Rax);
+                self.load_operand(ctx, &args[1], Reg::Rcx);
+                self.buf.movq_xmm_r64(0, Reg::Rax);
+                self.buf.movq_xmm_r64(1, Reg::Rcx);
+                self.buf.subsd(0, 1);
+                self.buf.movq_r64_xmm(Reg::Rax, 0);
+            }
+            PrimOp::Mul => {
+                self.load_operand(ctx, &args[0], Reg::Rax);
+                self.load_operand(ctx, &args[1], Reg::Rcx);
+                self.buf.movq_xmm_r64(0, Reg::Rax);
+                self.buf.movq_xmm_r64(1, Reg::Rcx);
+                self.buf.mulsd(0, 1);
+                self.buf.movq_r64_xmm(Reg::Rax, 0);
+            }
+            PrimOp::Div => {
+                self.load_operand(ctx, &args[0], Reg::Rax);
+                self.load_operand(ctx, &args[1], Reg::Rcx);
+                self.buf.movq_xmm_r64(0, Reg::Rax);
+                self.buf.movq_xmm_r64(1, Reg::Rcx);
+                self.buf.divsd(0, 1);
                 self.buf.movq_r64_xmm(Reg::Rax, 0);
             }
             PrimOp::Eq | PrimOp::Ne | PrimOp::Lt | PrimOp::Le | PrimOp::Gt | PrimOp::Ge => {
@@ -1160,10 +1253,16 @@ impl<'a> X86Emitter<'a> {
                         self.buf.ucomisd(1, 0);
                         self.buf.setcc_bool(Cond::Ae, Reg::Rax);
                     }
-                    _ => unreachable!(),
+                    PrimOp::Add
+                    | PrimOp::Sub
+                    | PrimOp::Mul
+                    | PrimOp::Div
+                    | PrimOp::Rem
+                    | PrimOp::Neg
+                    | PrimOp::Not => unreachable!(),
                 }
             }
-            _ => {
+            PrimOp::Rem | PrimOp::Not => {
                 self.errors.push(AsmError::new(
                     AsmErrorKind::Unsupported,
                     format!(
@@ -1293,15 +1392,36 @@ impl<'a> X86Emitter<'a> {
             | Builtin::IntShiftRightUnsigned
             | Builtin::Int64ShiftLeft
             | Builtin::Int64ShiftRight
-            | Builtin::Int64ShiftRightUnsigned => {
-                let is64 = matches!(
-                    op,
-                    Builtin::Int64ShiftLeft
-                        | Builtin::Int64ShiftRight
-                        | Builtin::Int64ShiftRightUnsigned
-                );
-                let width: i32 = if is64 { 64 } else { 32 };
+            | Builtin::Int64ShiftRightUnsigned
+            | Builtin::UInt8ShiftLeft
+            | Builtin::UInt8ShiftRight
+            | Builtin::UIntShiftLeft
+            | Builtin::UIntShiftRight
+            | Builtin::UInt64ShiftLeft
+            | Builtin::UInt64ShiftRight => {
+                let (is64, width, is_u8, is_left, is_signed_right) = if op == Builtin::IntShiftLeft
+                    || op == Builtin::UIntShiftLeft
+                {
+                    (false, 32i32, false, true, false)
+                } else if op == Builtin::IntShiftRight {
+                    (false, 32i32, false, false, true)
+                } else if op == Builtin::IntShiftRightUnsigned || op == Builtin::UIntShiftRight {
+                    (false, 32i32, false, false, false)
+                } else if op == Builtin::UInt8ShiftLeft {
+                    (false, 8i32, true, true, false)
+                } else if op == Builtin::UInt8ShiftRight {
+                    (false, 8i32, true, false, false)
+                } else if op == Builtin::Int64ShiftLeft || op == Builtin::UInt64ShiftLeft {
+                    (true, 64i32, false, true, false)
+                } else if op == Builtin::Int64ShiftRight {
+                    (true, 64i32, false, false, true)
+                } else {
+                    (true, 64i32, false, false, false)
+                };
                 self.load_operand(ctx, &args[0], Reg::Rax);
+                if is_u8 {
+                    self.buf.and_u8_mask(Reg::Rax);
+                }
                 self.load_operand(ctx, &args[1], Reg::Rcx);
                 self.buf.cmp_r_imm32(false, Reg::Rcx, 0);
                 self.buf.jcc(Cond::L, self.defect_shift);
@@ -1309,21 +1429,19 @@ impl<'a> X86Emitter<'a> {
                 let done = self.buf.new_label();
                 self.buf.cmp_r_imm32(false, Reg::Rcx, width);
                 self.buf.jcc(Cond::Ge, clamped);
-                match op {
-                    Builtin::IntShiftLeft | Builtin::Int64ShiftLeft => {
-                        self.buf.shl_cl(is64, Reg::Rax)
+                if is_left {
+                    self.buf.shl_cl(is64, Reg::Rax);
+                    if is_u8 {
+                        self.buf.and_u8_mask(Reg::Rax);
                     }
-                    Builtin::IntShiftRight | Builtin::Int64ShiftRight => {
-                        self.buf.sar_cl(is64, Reg::Rax)
-                    }
-                    Builtin::IntShiftRightUnsigned | Builtin::Int64ShiftRightUnsigned => {
-                        self.buf.shr_cl(is64, Reg::Rax)
-                    }
-                    _ => unreachable!(),
+                } else if is_signed_right {
+                    self.buf.sar_cl(is64, Reg::Rax);
+                } else {
+                    self.buf.shr_cl(is64, Reg::Rax);
                 }
                 self.buf.jmp(done);
                 self.buf.bind(clamped);
-                if matches!(op, Builtin::IntShiftRight | Builtin::Int64ShiftRight) {
+                if is_signed_right {
                     self.buf.sar_imm(is64, Reg::Rax, (width - 1) as u8);
                 } else {
                     self.buf.mov_imm32(Reg::Rax, 0);
@@ -1346,15 +1464,10 @@ impl<'a> X86Emitter<'a> {
             | Builtin::FloatRound
             | Builtin::FloatTruncate => {
                 // Pure x86-64-v1 SSE2 implementation (no SSE4.1 `roundsd`!):
-                // 1. Reject NaN and coarse out-of-range (outside [-2^31 - 1, 2^31 + 1]).
-                // 2. Truncate to i64 (`t`), convert back (`tf`), apply exact floor/ceil/round-ties-away.
-                // 3. Final exact Int32 range check `[-2147483648, 2147483647]` -> defect if outside!
                 self.load_operand(ctx, &args[0], Reg::Rax);
                 self.buf.movq_xmm_r64(0, Reg::Rax);
-                // NaN check: ucomisd xmm0, xmm0 -> PF=1 if NaN
                 self.buf.ucomisd(0, 0);
                 self.buf.jcc(Cond::P, self.defect_float_range);
-                // Coarse bounds so cvttsd2si (64-bit) never overflows
                 self.buf
                     .mov_imm64(Reg::Rcx, (-2_147_483_649.0_f64).to_bits());
                 self.buf.movq_xmm_r64(1, Reg::Rcx);
@@ -1366,55 +1479,40 @@ impl<'a> X86Emitter<'a> {
                 self.buf.ucomisd(0, 1);
                 self.buf.jcc(Cond::A, self.defect_float_range);
 
-                // rax = trunc64(xmm0), xmm1 = (f64)rax
                 self.buf.cvttsd2si(true, Reg::Rax, 0);
-                match op {
-                    Builtin::FloatTruncate => {}
-                    Builtin::FloatFloor => {
-                        self.buf.cvtsi2sd(true, 1, Reg::Rax);
-                        let done = self.buf.new_label();
-                        // if xmm0 < xmm1 (i.e. xmm1 > xmm0) -> rax -= 1
-                        self.buf.ucomisd(1, 0);
-                        self.buf.jcc(Cond::Be, done);
-                        self.buf.sub_r_imm32(Reg::Rax, 1);
-                        self.buf.bind(done);
-                    }
-                    Builtin::FloatCeil => {
-                        self.buf.cvtsi2sd(true, 1, Reg::Rax);
-                        let done = self.buf.new_label();
-                        // if xmm0 > xmm1 -> rax += 1
-                        self.buf.ucomisd(0, 1);
-                        self.buf.jcc(Cond::Be, done);
-                        self.buf.add_r_imm32(Reg::Rax, 1);
-                        self.buf.bind(done);
-                    }
-                    Builtin::FloatRound => {
-                        // Ties away from zero:
-                        // diff = xmm0 - (f64)t
-                        // if diff >= 0.5 -> t += 1
-                        // else if diff <= -0.5 -> t -= 1
-                        self.buf.cvtsi2sd(true, 1, Reg::Rax);
-                        self.buf.subsd(0, 1); // xmm0 = frac = x - trunc(x)
-                        let check_neg = self.buf.new_label();
-                        let done = self.buf.new_label();
-                        self.buf.mov_imm64(Reg::Rcx, 0.5_f64.to_bits());
-                        self.buf.movq_xmm_r64(2, Reg::Rcx);
-                        self.buf.ucomisd(0, 2);
-                        self.buf.jcc(Cond::B, check_neg);
-                        self.buf.add_r_imm32(Reg::Rax, 1);
-                        self.buf.jmp(done);
-                        self.buf.bind(check_neg);
-                        self.buf.mov_imm64(Reg::Rcx, (-0.5_f64).to_bits());
-                        self.buf.movq_xmm_r64(2, Reg::Rcx);
-                        // diff <= -0.5 <=> -0.5 >= diff
-                        self.buf.ucomisd(2, 0);
-                        self.buf.jcc(Cond::B, done);
-                        self.buf.sub_r_imm32(Reg::Rax, 1);
-                        self.buf.bind(done);
-                    }
-                    _ => unreachable!(),
+                if op == Builtin::FloatFloor {
+                    self.buf.cvtsi2sd(true, 1, Reg::Rax);
+                    let done = self.buf.new_label();
+                    self.buf.ucomisd(1, 0);
+                    self.buf.jcc(Cond::Be, done);
+                    self.buf.sub_r_imm32(Reg::Rax, 1);
+                    self.buf.bind(done);
+                } else if op == Builtin::FloatCeil {
+                    self.buf.cvtsi2sd(true, 1, Reg::Rax);
+                    let done = self.buf.new_label();
+                    self.buf.ucomisd(0, 1);
+                    self.buf.jcc(Cond::Be, done);
+                    self.buf.add_r_imm32(Reg::Rax, 1);
+                    self.buf.bind(done);
+                } else if op == Builtin::FloatRound {
+                    self.buf.cvtsi2sd(true, 1, Reg::Rax);
+                    self.buf.subsd(0, 1);
+                    let check_neg = self.buf.new_label();
+                    let done = self.buf.new_label();
+                    self.buf.mov_imm64(Reg::Rcx, 0.5_f64.to_bits());
+                    self.buf.movq_xmm_r64(2, Reg::Rcx);
+                    self.buf.ucomisd(0, 2);
+                    self.buf.jcc(Cond::B, check_neg);
+                    self.buf.add_r_imm32(Reg::Rax, 1);
+                    self.buf.jmp(done);
+                    self.buf.bind(check_neg);
+                    self.buf.mov_imm64(Reg::Rcx, (-0.5_f64).to_bits());
+                    self.buf.movq_xmm_r64(2, Reg::Rcx);
+                    self.buf.ucomisd(2, 0);
+                    self.buf.jcc(Cond::B, done);
+                    self.buf.sub_r_imm32(Reg::Rax, 1);
+                    self.buf.bind(done);
                 }
-                // Exact Int32 range check on rounded i64 result!
                 self.buf.mov_imm64(Reg::Rcx, (i32::MIN as i64) as u64);
                 self.buf.cmp_rr(Reg::Rax, Reg::Rcx);
                 self.buf.jcc(Cond::L, self.defect_float_range);
@@ -1456,7 +1554,92 @@ impl<'a> X86Emitter<'a> {
                     self.store_var(ctx, d, Reg::Rax);
                 }
             }
-            _ => {
+            Builtin::UInt8ToString => {
+                self.load_operand(ctx, &args[0], Reg::Rdi);
+                self.buf.and_u8_mask(Reg::Rdi);
+                self.buf.call(self.uint_to_str_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, Reg::Rax);
+                }
+            }
+            Builtin::UIntToString => {
+                self.load_operand(ctx, &args[0], Reg::Rdi);
+                self.buf.mov_rr32(Reg::Rdi, Reg::Rdi);
+                self.buf.call(self.uint_to_str_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, Reg::Rax);
+                }
+            }
+            Builtin::UInt64ToString => {
+                self.load_operand(ctx, &args[0], Reg::Rdi);
+                self.buf.call(self.uint_to_str_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, Reg::Rax);
+                }
+            }
+            // Explicit burndown list of not-yet-implemented builtins (no `_` wildcard allowed!).
+            Builtin::StringLength
+            | Builtin::StringContains
+            | Builtin::StringStartsWith
+            | Builtin::StringEndsWith
+            | Builtin::StringSplit
+            | Builtin::StringChars
+            | Builtin::StringJoin
+            | Builtin::StringTrim
+            | Builtin::StringCodePoints
+            | Builtin::StringFromCodePoint
+            | Builtin::StringAsciiLower
+            | Builtin::StringAsciiUpper
+            | Builtin::ShowNested
+            | Builtin::IntParse
+            | Builtin::IntCheckedAdd
+            | Builtin::IntCheckedSub
+            | Builtin::Int64CheckedAdd
+            | Builtin::Int64CheckedSub
+            | Builtin::UInt8FromInt
+            | Builtin::UInt8Parse
+            | Builtin::UInt8CheckedAdd
+            | Builtin::UInt8CheckedSub
+            | Builtin::UIntFromInt64
+            | Builtin::UIntParse
+            | Builtin::UIntCheckedAdd
+            | Builtin::UIntCheckedSub
+            | Builtin::UInt64ToUInt
+            | Builtin::UInt64FromInt64
+            | Builtin::UInt64ToInt64
+            | Builtin::UInt64Parse
+            | Builtin::UInt64CheckedAdd
+            | Builtin::UInt64CheckedSub
+            | Builtin::FloatToString
+            | Builtin::FloatParse
+            | Builtin::BytesFromList
+            | Builtin::BytesToList
+            | Builtin::BytesSize
+            | Builtin::BytesGet
+            | Builtin::BytesSlice
+            | Builtin::BytesConcat
+            | Builtin::BytesEncodeUtf8
+            | Builtin::BytesDecodeValidUtf8
+            | Builtin::ArrayFromList
+            | Builtin::ArrayToList
+            | Builtin::ArraySize
+            | Builtin::ArrayGet
+            | Builtin::ArraySet
+            | Builtin::ArraySlice
+            | Builtin::ArrayConcat
+            | Builtin::Panic
+            | Builtin::Todo
+            | Builtin::Dbg
+            | Builtin::Inspect
+            | Builtin::CellNew
+            | Builtin::CellGet
+            | Builtin::CellSet
+            | Builtin::ShowString
+            | Builtin::DebugPrint
+            | Builtin::AssertFail
+            | Builtin::ArrayGetOr
+            | Builtin::ArrayLoadUnchecked
+            | Builtin::ArrayMapRange => {
                 self.errors.push(AsmError::new(
                     AsmErrorKind::Unsupported,
                     format!(
