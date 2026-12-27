@@ -569,10 +569,25 @@ impl X86_64Buf {
         self.bytes.push(0xC0 | ((xmm & 7) << 3) | ((dst as u8) & 7));
     }
 
-    /// `movsd dst_xmm, src_xmm` (`F2 0F 10 /r`, `xmm0..xmm7`).
-    pub fn movsd_rr(&mut self, dst: u8, src: u8) {
+    /// `movapd dst_xmm, src_xmm` (`66 0F 28 /r`, `xmm0..xmm7`): 128-bit move avoids SSE2
+    /// `movsd reg, reg` partial-register false dependency stalls on Intel & AMD CPUs!
+    pub fn movapd_rr(&mut self, dst: u8, src: u8) {
         self.bytes
-            .extend_from_slice(&[0xF2, 0x0F, 0x10, 0xC0 | ((dst & 7) << 3) | (src & 7)]);
+            .extend_from_slice(&[0x66, 0x0F, 0x28, 0xC0 | ((dst & 7) << 3) | (src & 7)]);
+    }
+
+    /// `movsd dst_xmm, qword ptr [rip + rel32]` targeting a `.rodata` f64 literal (`xmm0..xmm7`).
+    pub fn movsd_rip_label(&mut self, dst: u8, target: Label) {
+        self.bytes
+            .extend_from_slice(&[0xF2, 0x0F, 0x10, ((dst & 7) << 3) | 0x05]);
+        let patch_off = self.bytes.len();
+        self.bytes.extend_from_slice(&0i32.to_le_bytes());
+        let next_ip = self.bytes.len();
+        self.fixups.push(Rel32Fixup {
+            patch_off,
+            next_ip,
+            target,
+        });
     }
 
     /// `movsd dst_xmm, qword ptr [base + disp32]` (`xmm0..xmm7`).

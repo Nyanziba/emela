@@ -2630,33 +2630,59 @@ impl<'a> AArch64Emitter<'a> {
         // x0 = out; store total len
         self.buf.add_reg(true, 9, 21, 22);
         self.buf.str_uoff64(9, 0, 0);
-        // Copy a bytes -> out + 8
+        // Copy a bytes -> out + 8 (8-byte word loop + byte tail)
         self.buf.add_imm64(10, 0, 8);
         self.buf.add_imm64(11, 19, 8);
-        self.buf.movz(12, 0, 0);
-        let c1 = self.buf.new_label();
+        self.buf.mov_reg(12, 21);
+        let c1_w8 = self.buf.new_label();
+        let c1_b1 = self.buf.new_label();
         let c1_end = self.buf.new_label();
-        self.buf.bind(c1);
-        self.buf.cmp_reg(true, 12, 21);
+        self.buf.bind(c1_w8);
+        self.buf.cmp_imm(true, 12, 8);
+        self.buf.b_cond(Cond::Lt, c1_b1);
+        self.buf.ldr_uoff64(15, 11, 0);
+        self.buf.str_uoff64(15, 10, 0);
+        self.buf.add_imm64(11, 11, 8);
+        self.buf.add_imm64(10, 10, 8);
+        self.buf.sub_imm64(12, 12, 8);
+        self.buf.b(c1_w8);
+        self.buf.bind(c1_b1);
+        self.buf.movz(13, 0, 0);
+        let c1_blp = self.buf.new_label();
+        self.buf.bind(c1_blp);
+        self.buf.cmp_reg(true, 13, 12);
         self.buf.b_cond(Cond::Ge, c1_end);
-        self.buf.ldrb_reg(15, 11, 12);
-        self.buf.strb_reg(15, 10, 12);
-        self.buf.add_imm64(12, 12, 1);
-        self.buf.b(c1);
+        self.buf.ldrb_reg(15, 11, 13);
+        self.buf.strb_reg(15, 10, 13);
+        self.buf.add_imm64(13, 13, 1);
+        self.buf.b(c1_blp);
         self.buf.bind(c1_end);
-        // Copy b bytes -> out + 8 + len_a
-        self.buf.add_reg(true, 10, 10, 21);
+        self.buf.add_reg(true, 10, 10, 12);
+        // Copy b bytes -> out + 8 + len_a (8-byte word loop + byte tail)
         self.buf.add_imm64(11, 20, 8);
-        self.buf.movz(12, 0, 0);
-        let c2 = self.buf.new_label();
+        self.buf.mov_reg(12, 22);
+        let c2_w8 = self.buf.new_label();
+        let c2_b1 = self.buf.new_label();
         let c2_end = self.buf.new_label();
-        self.buf.bind(c2);
-        self.buf.cmp_reg(true, 12, 22);
+        self.buf.bind(c2_w8);
+        self.buf.cmp_imm(true, 12, 8);
+        self.buf.b_cond(Cond::Lt, c2_b1);
+        self.buf.ldr_uoff64(15, 11, 0);
+        self.buf.str_uoff64(15, 10, 0);
+        self.buf.add_imm64(11, 11, 8);
+        self.buf.add_imm64(10, 10, 8);
+        self.buf.sub_imm64(12, 12, 8);
+        self.buf.b(c2_w8);
+        self.buf.bind(c2_b1);
+        self.buf.movz(13, 0, 0);
+        let c2_blp = self.buf.new_label();
+        self.buf.bind(c2_blp);
+        self.buf.cmp_reg(true, 13, 12);
         self.buf.b_cond(Cond::Ge, c2_end);
-        self.buf.ldrb_reg(15, 11, 12);
-        self.buf.strb_reg(15, 10, 12);
-        self.buf.add_imm64(12, 12, 1);
-        self.buf.b(c2);
+        self.buf.ldrb_reg(15, 11, 13);
+        self.buf.strb_reg(15, 10, 13);
+        self.buf.add_imm64(13, 13, 1);
+        self.buf.b(c2_blp);
         self.buf.bind(c2_end);
         self.buf.ldp_post(21, 22, 31, 16);
         self.buf.ldp_post(19, 20, 31, 16);
@@ -2724,13 +2750,25 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.bind(sj_sep_done);
         self.buf.add_reg(true, 10, 10, 12);
         self.buf.bind(sj_skip_sep);
-        // Copy part bytes
+        // Copy part bytes (8-byte word loop + byte tail)
         self.buf.ldr_uoff64(13, 9, 0); // part str
         self.buf.ldr_uoff64(12, 13, 0); // part.len
         self.buf.add_imm64(13, 13, 8); // part.bytes
+        let sj_part_w8 = self.buf.new_label();
+        let sj_part_b1 = self.buf.new_label();
+        let sj_part_done = self.buf.new_label();
+        self.buf.bind(sj_part_w8);
+        self.buf.cmp_imm(true, 12, 8);
+        self.buf.b_cond(Cond::Lt, sj_part_b1);
+        self.buf.ldr_uoff64(15, 13, 0);
+        self.buf.str_uoff64(15, 10, 0);
+        self.buf.add_imm64(13, 13, 8);
+        self.buf.add_imm64(10, 10, 8);
+        self.buf.sub_imm64(12, 12, 8);
+        self.buf.b(sj_part_w8);
+        self.buf.bind(sj_part_b1);
         self.buf.movz(14, 0, 0);
         let sj_part_cp = self.buf.new_label();
-        let sj_part_done = self.buf.new_label();
         self.buf.bind(sj_part_cp);
         self.buf.cmp_reg(true, 14, 12);
         self.buf.b_cond(Cond::Ge, sj_part_done);
@@ -5090,38 +5128,28 @@ impl<'a> AArch64Emitter<'a> {
             | Builtin::FloatCeil
             | Builtin::FloatRound
             | Builtin::FloatTruncate => {
-                // Exact spec [target.number]: check NaN & coarse bounds, convert to i64 using
-                // exact rounding mode, then check the rounded result fits in [INT32_MIN, INT32_MAX].
-                self.load_operand(ctx, &args[0], 9);
-                self.buf.fmov_d_from_x(0, 9);
-                self.buf.fcmp_d(0, 0);
+                // Fast exact spec [target.number] (6 instructions!):
+                // 1. `fcmp d, d; b.vs defect` rejects NaN.
+                // 2. `fcvt{m,p,a,z}s x9, d` converts with exact rounding and saturates ±Inf / |x|>=2^63
+                //    to i64::MIN / i64::MAX.
+                // 3. `sxtw x10, w9; cmp x9, x10; b.ne defect` holds iff `x9 in [i32::MIN, i32::MAX]`!
+                let d_in = self.f64_operand(ctx, &args[0], 0);
+                self.buf.fcmp_d(d_in, d_in);
                 self.buf.b_cond(Cond::Vs, self.defect_float_range);
-                self.buf.load_imm64(10, (-2_147_483_649.0_f64).to_bits());
-                self.buf.fmov_d_from_x(1, 10);
-                self.buf.fcmp_d(0, 1);
-                self.buf.b_cond(Cond::Mi, self.defect_float_range);
-                self.buf.load_imm64(10, (2_147_483_649.0_f64).to_bits());
-                self.buf.fmov_d_from_x(1, 10);
-                self.buf.fcmp_d(0, 1);
-                self.buf.b_cond(Cond::Gt, self.defect_float_range);
+                let out = Self::gpr_dst(ctx, dst, 9);
                 if op == Builtin::FloatFloor {
-                    self.buf.fcvtms_from_d(true, 9, 0);
+                    self.buf.fcvtms_from_d(true, out, d_in);
                 } else if op == Builtin::FloatCeil {
-                    self.buf.fcvtps_from_d(true, 9, 0);
+                    self.buf.fcvtps_from_d(true, out, d_in);
                 } else if op == Builtin::FloatRound {
-                    self.buf.fcvtas_from_d(true, 9, 0);
+                    self.buf.fcvtas_from_d(true, out, d_in);
                 } else {
-                    self.buf.fcvtzs_from_d(true, 9, 0);
+                    self.buf.fcvtzs_from_d(true, out, d_in);
                 }
-                self.buf.load_imm64(10, (i32::MIN as i64) as u64);
-                self.buf.cmp_reg(true, 9, 10);
-                self.buf.b_cond(Cond::Lt, self.defect_float_range);
-                self.buf.load_imm64(10, (i32::MAX as i64) as u64);
-                self.buf.cmp_reg(true, 9, 10);
-                self.buf.b_cond(Cond::Gt, self.defect_float_range);
-                if let Some(d) = dst {
-                    self.store_var(ctx, d, 9);
-                }
+                self.buf.sxtw(10, out);
+                self.buf.cmp_reg(true, out, 10);
+                self.buf.b_cond(Cond::Ne, self.defect_float_range);
+                self.finish_gpr_dst(ctx, dst, out);
             }
             Builtin::StringByteSize => {
                 self.load_operand(ctx, &args[0], 9);

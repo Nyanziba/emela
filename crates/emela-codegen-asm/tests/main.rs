@@ -856,7 +856,8 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
     x64.setcc_bool(x86_64::Cond::Ae, Reg::R8);
     x64.movq_xmm_r64(0, Reg::Rax);
     x64.movq_r64_xmm(Reg::R8, 1);
-    x64.movsd_rr(3, 4);
+    x64.movapd_rr(3, 4);
+    x64.movsd_rip_label(5, x64_target);
     x64.movsd_rm_disp32(5, Reg::Rbp, -0x120);
     x64.movsd_mr_disp32(Reg::Rbp, -0x120, 6);
     x64.movsd_rm_indexed8_disp8(3, Reg::R13, Reg::Rbx, 8);
@@ -940,7 +941,8 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
   movzx r8, r8b
   movq xmm0, rax
   movq r8, xmm1
-  movsd xmm3, xmm4
+  movapd xmm3, xmm4
+  movsd xmm5, qword ptr [rip + 1f]
   movsd xmm5, qword ptr [rbp - 0x120]
   movsd qword ptr [rbp - 0x120], xmm6
   movsd xmm3, qword ptr [r13 + rbx*8 + 8]

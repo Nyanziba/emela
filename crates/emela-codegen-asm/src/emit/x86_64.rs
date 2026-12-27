@@ -45,6 +45,7 @@ struct X86Emitter<'a> {
     win_iat_fixups: Vec<(usize, usize, usize)>,
     fn_labels: FxHashMap<FnId, Label>,
     strings: FxHashMap<String, Label>,
+    f64_lits: FxHashMap<u64, Label>,
     defect_div0: Label,
     defect_shift: Label,
     defect_float_range: Label,
@@ -210,6 +211,7 @@ impl<'a> X86Emitter<'a> {
             win_iat_fixups: Vec::new(),
             fn_labels: FxHashMap::default(),
             strings: FxHashMap::default(),
+            f64_lits: FxHashMap::default(),
             defect_div0,
             defect_shift,
             defect_float_range,
@@ -244,6 +246,16 @@ impl<'a> X86Emitter<'a> {
         blob.push(0);
         let lbl = self.buf.add_rodata(blob);
         self.strings.insert(s.to_owned(), lbl);
+        lbl
+    }
+
+    /// Interns an 8-byte IEEE-754 f64 constant in `.rodata` for 1-instruction `movsd xmm, [rip + rel32]`.
+    fn intern_f64(&mut self, bits: u64) -> Label {
+        if let Some(&lbl) = self.f64_lits.get(&bits) {
+            return lbl;
+        }
+        let lbl = self.buf.add_rodata(bits.to_le_bytes().to_vec());
+        self.f64_lits.insert(bits, lbl);
         lbl
     }
 
@@ -593,33 +605,59 @@ impl<'a> X86Emitter<'a> {
         self.buf.mov_rr(Reg::Rcx, Reg::R13);
         self.buf.add_rr(Reg::Rcx, Reg::R8);
         self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::Rcx);
-        // Copy a -> out + 8
+        // Copy a -> out + 8 (8-byte word loop + byte tail)
         self.buf.lea_rm_disp32(Reg::Rdi, Reg::Rax, 8);
         self.buf.lea_rm_disp32(Reg::Rsi, Reg::Rbx, 8);
-        self.buf.mov_imm32(Reg::Rcx, 0);
-        let c1 = self.buf.new_label();
+        self.buf.mov_rr(Reg::Rcx, Reg::R13);
+        let c1_w8 = self.buf.new_label();
+        let c1_b1 = self.buf.new_label();
         let c1_end = self.buf.new_label();
-        self.buf.bind(c1);
-        self.buf.cmp_rr(Reg::Rcx, Reg::R13);
+        self.buf.bind(c1_w8);
+        self.buf.cmp_r_imm32(true, Reg::Rcx, 8);
+        self.buf.jcc(Cond::L, c1_b1);
+        self.buf.mov_rm_disp32(Reg::Rdx, Reg::Rsi, 0);
+        self.buf.mov_mr_disp32(Reg::Rdi, 0, Reg::Rdx);
+        self.buf.add_r_imm32_sized(true, Reg::Rsi, 8);
+        self.buf.add_r_imm32_sized(true, Reg::Rdi, 8);
+        self.buf.sub_r_imm32_sized(true, Reg::Rcx, 8);
+        self.buf.jmp(c1_w8);
+        self.buf.bind(c1_b1);
+        self.buf.mov_imm32(Reg::R11, 0);
+        let c1_blp = self.buf.new_label();
+        self.buf.bind(c1_blp);
+        self.buf.cmp_rr(Reg::R11, Reg::Rcx);
         self.buf.jcc(Cond::Ge, c1_end);
-        self.buf.movzx_rm8_indexed(Reg::Rdx, Reg::Rsi, Reg::Rcx);
-        self.buf.mov_mr8_indexed(Reg::Rdi, Reg::Rcx, Reg::Rdx);
-        self.buf.add_r_imm32(Reg::Rcx, 1);
-        self.buf.jmp(c1);
+        self.buf.movzx_rm8_indexed(Reg::Rdx, Reg::Rsi, Reg::R11);
+        self.buf.mov_mr8_indexed(Reg::Rdi, Reg::R11, Reg::Rdx);
+        self.buf.add_r_imm32_sized(true, Reg::R11, 1);
+        self.buf.jmp(c1_blp);
         self.buf.bind(c1_end);
-        // Copy b -> out + 8 + len_a
-        self.buf.add_rr(Reg::Rdi, Reg::R13);
+        self.buf.add_rr(Reg::Rdi, Reg::Rcx);
+        // Copy b -> out + 8 + len_a (8-byte word loop + byte tail)
         self.buf.lea_rm_disp32(Reg::Rsi, Reg::R12, 8);
-        self.buf.mov_imm32(Reg::Rcx, 0);
-        let c2 = self.buf.new_label();
+        self.buf.mov_rr(Reg::Rcx, Reg::R8);
+        let c2_w8 = self.buf.new_label();
+        let c2_b1 = self.buf.new_label();
         let c2_end = self.buf.new_label();
-        self.buf.bind(c2);
-        self.buf.cmp_rr(Reg::Rcx, Reg::R8);
+        self.buf.bind(c2_w8);
+        self.buf.cmp_r_imm32(true, Reg::Rcx, 8);
+        self.buf.jcc(Cond::L, c2_b1);
+        self.buf.mov_rm_disp32(Reg::Rdx, Reg::Rsi, 0);
+        self.buf.mov_mr_disp32(Reg::Rdi, 0, Reg::Rdx);
+        self.buf.add_r_imm32_sized(true, Reg::Rsi, 8);
+        self.buf.add_r_imm32_sized(true, Reg::Rdi, 8);
+        self.buf.sub_r_imm32_sized(true, Reg::Rcx, 8);
+        self.buf.jmp(c2_w8);
+        self.buf.bind(c2_b1);
+        self.buf.mov_imm32(Reg::R11, 0);
+        let c2_blp = self.buf.new_label();
+        self.buf.bind(c2_blp);
+        self.buf.cmp_rr(Reg::R11, Reg::Rcx);
         self.buf.jcc(Cond::Ge, c2_end);
-        self.buf.movzx_rm8_indexed(Reg::Rdx, Reg::Rsi, Reg::Rcx);
-        self.buf.mov_mr8_indexed(Reg::Rdi, Reg::Rcx, Reg::Rdx);
-        self.buf.add_r_imm32(Reg::Rcx, 1);
-        self.buf.jmp(c2);
+        self.buf.movzx_rm8_indexed(Reg::Rdx, Reg::Rsi, Reg::R11);
+        self.buf.mov_mr8_indexed(Reg::Rdi, Reg::R11, Reg::Rdx);
+        self.buf.add_r_imm32_sized(true, Reg::R11, 1);
+        self.buf.jmp(c2_blp);
         self.buf.bind(c2_end);
         self.buf.add_rsp_imm32(24);
         self.buf.pop(Reg::R13);
@@ -696,22 +734,34 @@ impl<'a> X86Emitter<'a> {
         self.buf.bind(sj_sep_done);
         self.buf.add_rr(Reg::Rdi, Reg::R10);
         self.buf.bind(sj_skip_sep);
-        // Copy part bytes
+        // Copy part bytes (8-byte word loop + byte tail)
         self.buf.mov_rm_disp32(Reg::R11, Reg::R8, 0); // part str
-        self.buf.mov_rm_disp32(Reg::R10, Reg::R11, 0); // part.len
+        self.buf.mov_rm_disp32(Reg::Rcx, Reg::R11, 0); // part.len
         self.buf.lea_rm_disp32(Reg::Rsi, Reg::R11, 8); // part.bytes
-        self.buf.mov_imm32(Reg::Rcx, 0);
-        let sj_part_cp = self.buf.new_label();
+        let sj_part_w8 = self.buf.new_label();
+        let sj_part_b1 = self.buf.new_label();
         let sj_part_done = self.buf.new_label();
+        self.buf.bind(sj_part_w8);
+        self.buf.cmp_r_imm32(true, Reg::Rcx, 8);
+        self.buf.jcc(Cond::L, sj_part_b1);
+        self.buf.mov_rm_disp32(Reg::Rdx, Reg::Rsi, 0);
+        self.buf.mov_mr_disp32(Reg::Rdi, 0, Reg::Rdx);
+        self.buf.add_r_imm32_sized(true, Reg::Rsi, 8);
+        self.buf.add_r_imm32_sized(true, Reg::Rdi, 8);
+        self.buf.sub_r_imm32_sized(true, Reg::Rcx, 8);
+        self.buf.jmp(sj_part_w8);
+        self.buf.bind(sj_part_b1);
+        self.buf.mov_imm32(Reg::R11, 0);
+        let sj_part_cp = self.buf.new_label();
         self.buf.bind(sj_part_cp);
-        self.buf.cmp_rr(Reg::Rcx, Reg::R10);
+        self.buf.cmp_rr(Reg::R11, Reg::Rcx);
         self.buf.jcc(Cond::Ge, sj_part_done);
-        self.buf.movzx_rm8_indexed(Reg::Rdx, Reg::Rsi, Reg::Rcx);
-        self.buf.mov_mr8_indexed(Reg::Rdi, Reg::Rcx, Reg::Rdx);
-        self.buf.add_r_imm32(Reg::Rcx, 1);
+        self.buf.movzx_rm8_indexed(Reg::Rdx, Reg::Rsi, Reg::R11);
+        self.buf.mov_mr8_indexed(Reg::Rdi, Reg::R11, Reg::Rdx);
+        self.buf.add_r_imm32_sized(true, Reg::R11, 1);
         self.buf.jmp(sj_part_cp);
         self.buf.bind(sj_part_done);
-        self.buf.add_rr(Reg::Rdi, Reg::R10);
+        self.buf.add_rr(Reg::Rdi, Reg::Rcx);
         self.buf.add_r_imm32(Reg::R9, 1);
         self.buf.mov_rm_disp32(Reg::R8, Reg::R8, 8);
         self.buf.jmp(sj_p2);
@@ -1208,7 +1258,80 @@ impl<'a> X86Emitter<'a> {
         self.buf.ret();
 
         // 2. Recursive path: minimal callee-saved footprint + accumulator in `rbx`!
+        // Assign call-free straight-line temporaries in `rec_prefix_stmts` to caller-saved
+        // `r8, r9, r10` (safe since `f.params.len() <= 4`, so calls only use `rdi..rcx`!).
         self.buf.bind(rec_entry);
+        let mut temp_locals: FxHashMap<VarId, Reg> = FxHashMap::default();
+        let pool = [Reg::R8, Reg::R9, Reg::R10];
+        let mut intervals: Vec<(usize, usize, VarId)> = Vec::new();
+        for (def_idx, &sid) in tco.rec_prefix_stmts.iter().enumerate() {
+            if let Stmt::Let {
+                dst: Some(v),
+                on_suspend: None,
+                ..
+            } = &f.stmts[sid]
+            {
+                if f.params.contains(v) || matches!(f.vars[*v].repr, Repr::Void | Repr::F64) {
+                    continue;
+                }
+                let mut crossed_barrier = false;
+                let mut last_use = def_idx;
+                let mut uses_found = 0u32;
+                let total_uses = use_counts.get(v).copied().unwrap_or(0);
+                for (u_idx, &u_sid) in tco.rec_prefix_stmts.iter().enumerate().skip(def_idx + 1) {
+                    let is_multi_call = matches!(
+                        &f.stmts[u_sid],
+                        Stmt::Let {
+                            value: Value::Make { .. }
+                                | Value::List { .. }
+                                | Value::Tuple(_)
+                                | Value::MakeClosure { .. }
+                                | Value::Runtime { .. },
+                            ..
+                        }
+                    );
+                    if is_multi_call {
+                        crossed_barrier = true;
+                        break;
+                    }
+                    let c = super::count_stmt_var_reads(&f.stmts[u_sid], *v);
+                    if c > 0 {
+                        uses_found += c;
+                        last_use = u_idx;
+                    }
+                    if uses_found < total_uses
+                        && super::stmt_is_barrier_for_caller_saved(f, &f.stmts[u_sid])
+                    {
+                        crossed_barrier = true;
+                        break;
+                    }
+                }
+                if !crossed_barrier {
+                    let tail_c = u32::from(tco.add_other == Operand::Var(*v))
+                        + tco
+                            .tail_args
+                            .iter()
+                            .map(|a| u32::from(*a == Operand::Var(*v)))
+                            .sum::<u32>();
+                    if tail_c > 0 {
+                        uses_found += tail_c;
+                        last_use = tco.rec_prefix_stmts.len();
+                    }
+                }
+                if !crossed_barrier && uses_found == total_uses && total_uses > 0 {
+                    intervals.push((def_idx, last_use, *v));
+                }
+            }
+        }
+        let mut active: Vec<(usize, Reg)> = Vec::new();
+        for (start, end, v) in intervals {
+            active.retain(|&(a_end, _)| a_end >= start);
+            if let Some(&reg) = pool.iter().find(|r| !active.iter().any(|(_, ar)| ar == *r)) {
+                temp_locals.insert(v, reg);
+                active.push((end, reg));
+            }
+        }
+
         let acc_reg = Reg::Rbx;
         let mut needed: Vec<VarId> = Vec::new();
         for &p in &f.params {
@@ -1216,6 +1339,7 @@ impl<'a> X86Emitter<'a> {
         }
         for &sid in &tco.rec_prefix_stmts {
             if let Stmt::Let { dst: Some(d), .. } = &f.stmts[sid]
+                && !temp_locals.contains_key(d)
                 && !needed.contains(d)
             {
                 needed.push(*d);
@@ -1227,6 +1351,9 @@ impl<'a> X86Emitter<'a> {
         for (i, &vid) in needed.iter().take(extra_callee.len()).enumerate() {
             gprs.insert(vid, extra_callee[i]);
             saved_gprs.push(extra_callee[i]);
+        }
+        for (vid, reg) in temp_locals {
+            gprs.entry(vid).or_insert(reg);
         }
         let mut slots = FxHashMap::default();
         let mut next_off: i32 = 8;
@@ -1251,15 +1378,23 @@ impl<'a> X86Emitter<'a> {
             loops: Vec::new(),
             epilogue,
             use_counts,
-            uses_caller_saved_pins: false,
+            uses_caller_saved_pins: true,
             in_bounds_iv: None,
             in_bounds_arrays: Vec::new(),
         };
 
-        self.buf.push(Reg::Rbp);
-        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
-        if ctx.frame_size > 0 {
-            self.buf.sub_rsp_imm32(ctx.frame_size);
+        // Keep `rsp % 16 == 0` before nested `call`s! When no spills (`spill_bytes == 0`), skip
+        // `rbp` frame setup if `saved_gprs.len()` is odd (e.g. `push rbx; push r12; push r13`),
+        // or push `rbp` as padding when even!
+        let use_frame = spill_bytes > 0 || ctx.saved_gprs.len().is_multiple_of(2);
+        if use_frame {
+            self.buf.push(Reg::Rbp);
+            if spill_bytes > 0 {
+                self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+            }
+            if ctx.frame_size > 0 {
+                self.buf.sub_rsp_imm32(ctx.frame_size);
+            }
         }
         for &reg in &ctx.saved_gprs {
             self.buf.push(reg);
@@ -1285,8 +1420,12 @@ impl<'a> X86Emitter<'a> {
         for &reg in ctx.saved_gprs.iter().rev() {
             self.buf.pop(reg);
         }
-        self.buf.mov_rr(Reg::Rsp, Reg::Rbp);
-        self.buf.pop(Reg::Rbp);
+        if use_frame {
+            if ctx.frame_size > 0 {
+                self.buf.add_rsp_imm32(ctx.frame_size);
+            }
+            self.buf.pop(Reg::Rbp);
+        }
         self.buf.ret();
     }
 
@@ -1512,6 +1651,11 @@ impl<'a> X86Emitter<'a> {
                 return fallback_xmm;
             }
         }
+        if let Operand::Const(Const::Float(fv)) = op {
+            let lbl = self.intern_f64(fv.to_bits());
+            self.buf.movsd_rip_label(fallback_xmm, lbl);
+            return fallback_xmm;
+        }
         self.load_operand(ctx, op, Reg::Rax);
         self.buf.movq_xmm_r64(fallback_xmm, Reg::Rax);
         fallback_xmm
@@ -1523,7 +1667,7 @@ impl<'a> X86Emitter<'a> {
         };
         if let Some(&dx) = ctx.fprs.get(&d) {
             if dx != src_xmm {
-                self.buf.movsd_rr(dx, src_xmm);
+                self.buf.movapd_rr(dx, src_xmm);
             }
         } else if let Some(&off) = ctx.slots.get(&d) {
             self.buf.movsd_mr_disp32(Reg::Rbp, -off, src_xmm);
@@ -2739,7 +2883,7 @@ impl<'a> X86Emitter<'a> {
                 } else if dst_x == x1 {
                     (dst_x, x0)
                 } else {
-                    self.buf.movsd_rr(dst_x, x0);
+                    self.buf.movapd_rr(dst_x, x0);
                     (dst_x, x1)
                 };
                 if op == PrimOp::Add {
@@ -2757,11 +2901,11 @@ impl<'a> X86Emitter<'a> {
                 let out_x = if dst_x == x0 {
                     dst_x
                 } else if dst_x != x1 {
-                    self.buf.movsd_rr(dst_x, x0);
+                    self.buf.movapd_rr(dst_x, x0);
                     dst_x
                 } else {
                     if x0 != 0 {
-                        self.buf.movsd_rr(0, x0);
+                        self.buf.movapd_rr(0, x0);
                     }
                     0
                 };
@@ -3017,18 +3161,18 @@ impl<'a> X86Emitter<'a> {
             | Builtin::FloatRound
             | Builtin::FloatTruncate => {
                 // Pure x86-64-v1 SSE2 implementation (no SSE4.1 `roundsd`!):
-                self.load_operand(ctx, &args[0], Reg::Rax);
-                self.buf.movq_xmm_r64(0, Reg::Rax);
+                let x_in = self.f64_operand(ctx, &args[0], 0);
+                if x_in != 0 {
+                    self.buf.movapd_rr(0, x_in);
+                }
                 self.buf.ucomisd(0, 0);
                 self.buf.jcc(Cond::P, self.defect_float_range);
-                self.buf
-                    .mov_imm64(Reg::Rcx, (-2_147_483_649.0_f64).to_bits());
-                self.buf.movq_xmm_r64(1, Reg::Rcx);
+                let lo_lbl = self.intern_f64((-2_147_483_649.0_f64).to_bits());
+                self.buf.movsd_rip_label(1, lo_lbl);
                 self.buf.ucomisd(0, 1);
                 self.buf.jcc(Cond::B, self.defect_float_range);
-                self.buf
-                    .mov_imm64(Reg::Rcx, (2_147_483_649.0_f64).to_bits());
-                self.buf.movq_xmm_r64(1, Reg::Rcx);
+                let hi_lbl = self.intern_f64((2_147_483_649.0_f64).to_bits());
+                self.buf.movsd_rip_label(1, hi_lbl);
                 self.buf.ucomisd(0, 1);
                 self.buf.jcc(Cond::A, self.defect_float_range);
 
@@ -3038,40 +3182,38 @@ impl<'a> X86Emitter<'a> {
                     let done = self.buf.new_label();
                     self.buf.ucomisd(1, 0);
                     self.buf.jcc(Cond::Be, done);
-                    self.buf.sub_r_imm32(Reg::Rax, 1);
+                    self.buf.sub_r_imm32_sized(true, Reg::Rax, 1);
                     self.buf.bind(done);
                 } else if op == Builtin::FloatCeil {
                     self.buf.cvtsi2sd(true, 1, Reg::Rax);
                     let done = self.buf.new_label();
                     self.buf.ucomisd(0, 1);
                     self.buf.jcc(Cond::Be, done);
-                    self.buf.add_r_imm32(Reg::Rax, 1);
+                    self.buf.add_r_imm32_sized(true, Reg::Rax, 1);
                     self.buf.bind(done);
                 } else if op == Builtin::FloatRound {
                     self.buf.cvtsi2sd(true, 1, Reg::Rax);
                     self.buf.subsd(0, 1);
                     let check_neg = self.buf.new_label();
                     let done = self.buf.new_label();
-                    self.buf.mov_imm64(Reg::Rcx, 0.5_f64.to_bits());
-                    self.buf.movq_xmm_r64(2, Reg::Rcx);
+                    let half_lbl = self.intern_f64(0.5_f64.to_bits());
+                    self.buf.movsd_rip_label(2, half_lbl);
                     self.buf.ucomisd(0, 2);
                     self.buf.jcc(Cond::B, check_neg);
-                    self.buf.add_r_imm32(Reg::Rax, 1);
+                    self.buf.add_r_imm32_sized(true, Reg::Rax, 1);
                     self.buf.jmp(done);
                     self.buf.bind(check_neg);
-                    self.buf.mov_imm64(Reg::Rcx, (-0.5_f64).to_bits());
-                    self.buf.movq_xmm_r64(2, Reg::Rcx);
+                    let nhalf_lbl = self.intern_f64((-0.5_f64).to_bits());
+                    self.buf.movsd_rip_label(2, nhalf_lbl);
                     self.buf.ucomisd(2, 0);
                     self.buf.jcc(Cond::B, done);
-                    self.buf.sub_r_imm32(Reg::Rax, 1);
+                    self.buf.sub_r_imm32_sized(true, Reg::Rax, 1);
                     self.buf.bind(done);
                 }
-                self.buf.mov_imm64(Reg::Rcx, (i32::MIN as i64) as u64);
+                // `movsxd rcx, eax; cmp rax, rcx; jne defect` holds iff `rax in [i32::MIN, i32::MAX]`!
+                self.buf.movsxd(Reg::Rcx, Reg::Rax);
                 self.buf.cmp_rr(Reg::Rax, Reg::Rcx);
-                self.buf.jcc(Cond::L, self.defect_float_range);
-                self.buf.mov_imm64(Reg::Rcx, (i32::MAX as i64) as u64);
-                self.buf.cmp_rr(Reg::Rax, Reg::Rcx);
-                self.buf.jcc(Cond::G, self.defect_float_range);
+                self.buf.jcc(Cond::Ne, self.defect_float_range);
 
                 if let Some(d) = dst {
                     self.store_var(ctx, d, Reg::Rax);
@@ -3171,7 +3313,7 @@ impl<'a> X86Emitter<'a> {
                     self.buf.bind(oob);
                     let def_x = self.f64_operand(ctx, &args[2], dx);
                     if def_x != dx {
-                        self.buf.movsd_rr(dx, def_x);
+                        self.buf.movapd_rr(dx, def_x);
                     }
                     self.buf.bind(done);
                 } else {
