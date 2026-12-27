@@ -499,6 +499,13 @@ impl X86_64Buf {
         self.bytes.push(imm8);
     }
 
+    pub fn shr_imm(&mut self, is64: bool, dst: Reg, imm8: u8) {
+        self.emit_rex_if_needed(is64, 0, 0, dst as u8);
+        self.bytes.push(0xC1);
+        self.bytes.push(0xE8 | ((dst as u8) & 7));
+        self.bytes.push(imm8);
+    }
+
     pub fn shl_imm(&mut self, is64: bool, dst: Reg, imm8: u8) {
         self.emit_rex_if_needed(is64, 0, 0, dst as u8);
         self.bytes.push(0xC1);

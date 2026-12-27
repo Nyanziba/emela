@@ -601,6 +601,9 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
     a64.sub_reg(false, 3, 4, 5);
     a64.neg_reg(true, 6, 7);
     a64.mul_reg(true, 6, 7, 8);
+    a64.smull_reg(9, 10, 11);
+    a64.asr_imm64(9, 9, 37);
+    a64.lsr_imm64(10, 9, 63);
     a64.madd_reg(true, 0, 1, 2, 3);
     a64.madd_reg(false, 4, 5, 6, 7);
     a64.msub_reg(true, 15, 9, 11, 10);
@@ -683,6 +686,9 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
   sub w3, w4, w5
   neg x6, x7
   mul x6, x7, x8
+  smull x9, w10, w11
+  asr x9, x9, #37
+  lsr x10, x9, #63
   madd x0, x1, x2, x3
   madd w4, w5, w6, w7
   msub x15, x9, x11, x10
@@ -840,6 +846,7 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
     x64.shr_cl(false, Reg::Rdx);
     x64.sar_cl(true, Reg::R8);
     x64.sar_imm(true, Reg::Rax, 63);
+    x64.shr_imm(true, Reg::Rdx, 63);
     x64.shl_imm(true, Reg::Rcx, 3);
     x64.cmp_rr(Reg::Rax, Reg::Rcx);
     x64.cmp_rr_sized(false, Reg::R8, Reg::R9);
@@ -921,6 +928,7 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
   shr edx, cl
   sar r8, cl
   sar rax, 63
+  shr rdx, 63
   shl rcx, 3
   cmp rax, rcx
   cmp r8d, r9d

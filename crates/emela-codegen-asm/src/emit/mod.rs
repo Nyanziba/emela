@@ -85,6 +85,91 @@ struct FnCtx {
     in_bounds_iv: Option<VarId>,
     /// Array variables whose lengths are proven `>= limit` on entry to the current fast loop.
     in_bounds_arrays: Vec<VarId>,
+    /// Leaf-function loop-invariant F64 constants (`f64::to_bits()`) hoisted into `d24..=d31`.
+    f64_consts: FxHashMap<u64, u32>,
+}
+
+/// Computes Warren's exact unsigned 32-bit magic multiplier `(m_u32, shift)` for signed 32-bit
+/// division by constant `d >= 2`. For ALL `n: i32` (`i32::MIN..=i32::MAX`):
+/// `let q = ((n as i64) * (m_u32 as i64)) >> (32 + shift);`
+/// `n / d == (q as i32) + ((q as u64) >> 63) as i32`.
+pub(super) fn magic_u32_for_signed_div32(d: i32) -> (u32, u32) {
+    debug_assert!(d >= 2);
+    let ad = d as u64;
+    let two31: u64 = 1u64 << 31;
+    let anc = two31 - 1 - (two31 % ad);
+    let mut p: u32 = 31;
+    let mut q1 = two31 / anc;
+    let mut r1 = two31 - q1 * anc;
+    let mut q2 = two31 / ad;
+    let mut r2 = two31 - q2 * ad;
+    loop {
+        p += 1;
+        q1 <<= 1;
+        r1 <<= 1;
+        if r1 >= anc {
+            q1 += 1;
+            r1 -= anc;
+        }
+        q2 <<= 1;
+        r2 <<= 1;
+        if r2 >= ad {
+            q2 += 1;
+            r2 -= ad;
+        }
+        let delta = ad - r2;
+        if !(q1 < delta || (q1 == delta && r1 == 0)) {
+            break;
+        }
+    }
+    ((q2 + 1) as u32, p - 32)
+}
+
+/// Describes a counted `0 <= iv < limit` (+1) loop with internal `If`/`Switch` branches where
+/// every `Term::Recur` increments `iv` by `+1` and loop-invariant arrays are read via `ArrayGetOr`.
+pub(super) struct BranchingArrayLoop {
+    pub(super) cmp_op: PrimOp,
+    pub(super) cmp_ty: PrimTy,
+    pub(super) cmp_args: Vec<Operand>,
+    pub(super) if_dst: Option<VarId>,
+    pub(super) cont_seq: SeqId,
+    pub(super) exit_seq: SeqId,
+    pub(super) continue_on_true: bool,
+    pub(super) iv: VarId,
+    pub(super) limit: Operand,
+    pub(super) hoisted_arrays: Vec<VarId>,
+}
+
+/// Base-case expression eligible for zero-frame shrink-wrapped return before prologue.
+pub(super) enum BaseExpr {
+    Param(usize),
+    Const(Const),
+    ParamField { param_idx: usize, field_idx: usize },
+}
+
+/// Base-case guard shape for shrink-wrapped additive tail-recursion elimination.
+pub(super) enum TailRecGuard {
+    IfCmp {
+        op: PrimOp,
+        ty: PrimTy,
+        args: Vec<Operand>,
+        base_on_true: bool,
+    },
+    SwitchTag {
+        param_idx: usize,
+        rec_variant: u32,
+    },
+}
+
+/// Describes a self-recursive function whose recursive arm ends in `other + self(tail_args)`
+/// (e.g. `fib`, `sum_tree`, `list_sum`), eligible for shrink-wrapping + accumulator loop TCO.
+pub(super) struct AdditiveTailRec {
+    pub(super) guard: TailRecGuard,
+    pub(super) base_expr: BaseExpr,
+    pub(super) rec_prefix_stmts: Vec<emela_lir::StmtId>,
+    pub(super) add_other: Operand,
+    pub(super) acc_ty: PrimTy,
+    pub(super) tail_args: Vec<Operand>,
 }
 
 /// Describes a canonical single-exit loop eligible for bottom-tested rotation and coalescing.
@@ -572,6 +657,43 @@ fn coalesce_recur_stmts(
     }
 }
 
+fn coalesce_nested_loop_arms(
+    f: &Function,
+    vars: &[VarId],
+    seq_id: SeqId,
+    use_counts: &FxHashMap<VarId, u32>,
+    coalesced: &mut FxHashMap<VarId, VarId>,
+) {
+    let seq = &f.seqs[seq_id];
+    if let Term::Recur(recur_args) = &seq.term {
+        coalesce_recur_stmts(f, vars, &seq.stmts, recur_args, use_counts, coalesced);
+    }
+    for &sid in &seq.stmts {
+        match &f.stmts[sid] {
+            Stmt::If { then, else_, .. } => {
+                coalesce_nested_loop_arms(f, vars, *then, use_counts, coalesced);
+                coalesce_nested_loop_arms(f, vars, *else_, use_counts, coalesced);
+            }
+            Stmt::Switch { cases, default, .. } => {
+                for c in cases {
+                    coalesce_nested_loop_arms(f, vars, c.body, use_counts, coalesced);
+                }
+                if let Some(d) = default {
+                    coalesce_nested_loop_arms(f, vars, *d, use_counts, coalesced);
+                }
+            }
+            Stmt::Block { body, .. } => {
+                coalesce_nested_loop_arms(f, vars, *body, use_counts, coalesced);
+            }
+            Stmt::Let { .. }
+            | Stmt::Loop { .. }
+            | Stmt::Dup(_)
+            | Stmt::Drop(_)
+            | Stmt::Protect { .. } => {}
+        }
+    }
+}
+
 pub(super) fn collect_loop_coalescing(
     f: &Function,
     seq_id: SeqId,
@@ -600,6 +722,8 @@ pub(super) fn collect_loop_coalescing(
                         use_counts,
                         coalesced,
                     );
+                } else {
+                    coalesce_nested_loop_arms(f, vars, *body, use_counts, coalesced);
                 }
                 collect_loop_coalescing(f, *body, use_counts, coalesced);
             }
@@ -1110,6 +1234,725 @@ pub(super) fn match_unrollable_counted_loop(
     if is_plus_one { Some((iv, limit)) } else { None }
 }
 
+struct BranchVerifyCtx<'a> {
+    iv: VarId,
+    iv_pos: usize,
+    vars: &'a [VarId],
+    arrays: Vec<VarId>,
+    defined_vars: Vec<VarId>,
+    saw_recur: bool,
+}
+
+fn verify_branching_array_seq(f: &Function, seq_id: SeqId, bctx: &mut BranchVerifyCtx<'_>) -> bool {
+    let seq = &f.seqs[seq_id];
+    for &sid in &seq.stmts {
+        match &f.stmts[sid] {
+            Stmt::Let {
+                dst,
+                value,
+                on_suspend: None,
+                ..
+            } => {
+                if let Some(d) = dst {
+                    bctx.defined_vars.push(*d);
+                }
+                if let Value::Builtin {
+                    op: Builtin::ArrayGetOr,
+                    args,
+                } = value
+                    && let (Operand::Var(arr), Operand::Var(idx)) = (&args[0], &args[1])
+                    && *idx == bctx.iv
+                    && !bctx.vars.contains(arr)
+                    && !bctx.arrays.contains(arr)
+                {
+                    bctx.arrays.push(*arr);
+                }
+            }
+            Stmt::If {
+                dst, then, else_, ..
+            } => {
+                if let Some(d) = dst {
+                    bctx.defined_vars.push(*d);
+                }
+                if !verify_branching_array_seq(f, *then, bctx)
+                    || !verify_branching_array_seq(f, *else_, bctx)
+                {
+                    return false;
+                }
+            }
+            Stmt::Switch {
+                dst,
+                cases,
+                default,
+                ..
+            } => {
+                if let Some(d) = dst {
+                    bctx.defined_vars.push(*d);
+                }
+                for c in cases {
+                    if !verify_branching_array_seq(f, c.body, bctx) {
+                        return false;
+                    }
+                }
+                if let Some(d_seq) = default
+                    && !verify_branching_array_seq(f, *d_seq, bctx)
+                {
+                    return false;
+                }
+            }
+            Stmt::Block { dst, body, .. } => {
+                if let Some(d) = dst {
+                    bctx.defined_vars.push(*d);
+                }
+                if !verify_branching_array_seq(f, *body, bctx) {
+                    return false;
+                }
+            }
+            Stmt::Dup(_) | Stmt::Drop(_) => {}
+            Stmt::Loop { .. }
+            | Stmt::Let {
+                on_suspend: Some(_),
+                ..
+            }
+            | Stmt::Protect { .. } => {
+                return false;
+            }
+        }
+    }
+    if let Term::Recur(rargs) = &seq.term {
+        bctx.saw_recur = true;
+        let Operand::Var(iv_next) = rargs[bctx.iv_pos] else {
+            return false;
+        };
+        let is_plus_one = seq.stmts.iter().any(|&s| {
+            matches!(
+                &f.stmts[s],
+                Stmt::Let {
+                    dst: Some(d),
+                    value: Value::Prim {
+                        op: PrimOp::Add,
+                        ty: PrimTy::I32,
+                        args,
+                    },
+                    ..
+                } if *d == iv_next
+                    && ((args[0] == Operand::Var(bctx.iv)
+                        && args[1] == Operand::Const(Const::Int(1)))
+                        || (args[1] == Operand::Var(bctx.iv)
+                            && args[0] == Operand::Const(Const::Int(1))))
+            )
+        });
+        if !is_plus_one {
+            return false;
+        }
+    }
+    true
+}
+
+/// Matches a counted `0 <= iv < limit` (+1) loop whose body has `If`/`Switch` branches
+/// (e.g. pointcloud range-crop or transaction batch dispatch) accessing loop-invariant arrays
+/// via `ArrayGetOr(arr, iv, _)`, enabling hoisted bounds checks across all branches!
+pub(super) fn match_branching_array_loop(
+    f: &Function,
+    vars: &[VarId],
+    body_seq: SeqId,
+    use_counts: &FxHashMap<VarId, u32>,
+) -> Option<BranchingArrayLoop> {
+    let seq = &f.seqs[body_seq];
+    if seq.stmts.len() != 2 {
+        return None;
+    }
+    let Stmt::Let {
+        dst: Some(cond_var),
+        value: Value::Prim { op, ty, args },
+        on_suspend: None,
+        ..
+    } = &f.stmts[seq.stmts[0]]
+    else {
+        return None;
+    };
+    if *ty != PrimTy::I32 || use_counts.get(cond_var).copied().unwrap_or(0) != 1 {
+        return None;
+    }
+    let Stmt::If {
+        dst: if_dst,
+        cond: Operand::Var(if_var),
+        then,
+        else_,
+    } = &f.stmts[seq.stmts[1]]
+    else {
+        return None;
+    };
+    if if_var != cond_var {
+        return None;
+    }
+    let (continue_on_true, cont_seq, exit_seq) =
+        if *op == PrimOp::Lt && !seq_contains_recur(f, *else_) {
+            (true, *then, *else_)
+        } else if *op == PrimOp::Ge && !seq_contains_recur(f, *then) {
+            (false, *else_, *then)
+        } else {
+            return None;
+        };
+    let Operand::Var(iv) = args[0] else {
+        return None;
+    };
+    let iv_pos = vars.iter().position(|&v| v == iv)?;
+    let limit = args[1].clone();
+    if let Operand::Var(lv) = limit
+        && vars.contains(&lv)
+    {
+        return None;
+    }
+    let mut bctx = BranchVerifyCtx {
+        iv,
+        iv_pos,
+        vars,
+        arrays: Vec::new(),
+        defined_vars: Vec::new(),
+        saw_recur: false,
+    };
+    if !verify_branching_array_seq(f, cont_seq, &mut bctx)
+        || !bctx.saw_recur
+        || bctx.arrays.is_empty()
+    {
+        return None;
+    }
+    if let Operand::Var(lv) = limit
+        && bctx.defined_vars.contains(&lv)
+    {
+        return None;
+    }
+    bctx.arrays.retain(|a| !bctx.defined_vars.contains(a));
+    if bctx.arrays.is_empty() {
+        return None;
+    }
+    Some(BranchingArrayLoop {
+        cmp_op: *op,
+        cmp_ty: *ty,
+        cmp_args: args.clone(),
+        if_dst: *if_dst,
+        cont_seq,
+        exit_seq,
+        continue_on_true,
+        iv,
+        limit,
+        hoisted_arrays: bctx.arrays,
+    })
+}
+
+fn stmt_is_barrier_for_caller_saved(f: &Function, stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Let { dst, value, .. } => !value_is_pure_fast_step(f, *dst, value),
+        Stmt::If { .. } | Stmt::Switch { .. } | Stmt::Loop { .. } | Stmt::Block { .. } => true,
+        Stmt::Dup(_) | Stmt::Drop(_) | Stmt::Protect { .. } => false,
+    }
+}
+
+fn count_term_var_reads(term: &Term, target: VarId) -> u32 {
+    let op_cnt = |o: &Operand| u32::from(*o == Operand::Var(target));
+    match term {
+        Term::Yield(Some(o)) | Term::Return(Some(o)) | Term::Break { value: Some(o), .. } => {
+            op_cnt(o)
+        }
+        Term::Recur(args) => args.iter().map(op_cnt).sum(),
+        Term::Defect(o, _) | Term::Fail(o) => op_cnt(o),
+        Term::Yield(None)
+        | Term::Return(None)
+        | Term::Break { value: None, .. }
+        | Term::Unwind
+        | Term::Unreachable => 0,
+    }
+}
+
+/// Assigns straight-line, call-free local integer temporaries within each `Seq` to caller-saved
+/// scratch registers (`pool`), reusing registers across disjoint `If`/`Switch` branches!
+pub(super) fn assign_call_free_seq_locals<R: Copy + PartialEq>(
+    f: &Function,
+    seq_id: SeqId,
+    use_counts: &FxHashMap<VarId, u32>,
+    coalesced: &FxHashMap<VarId, VarId>,
+    pool: &[R],
+    out: &mut FxHashMap<VarId, R>,
+) {
+    let seq = &f.seqs[seq_id];
+    // Collect eligible local integer/ref intervals `(def_idx, last_use_idx, var)` in this `Seq`.
+    let mut intervals: Vec<(usize, usize, VarId)> = Vec::new();
+    for (def_idx, &sid) in seq.stmts.iter().enumerate() {
+        if let Stmt::Let {
+            dst: Some(v),
+            on_suspend: None,
+            ..
+        } = &f.stmts[sid]
+        {
+            if coalesced.contains_key(v)
+                || out.contains_key(v)
+                || matches!(f.vars[*v].repr, Repr::Void | Repr::F64)
+            {
+                continue;
+            }
+            let total_uses = use_counts.get(v).copied().unwrap_or(0);
+            if total_uses == 0 {
+                continue;
+            }
+            let mut local_uses = 0u32;
+            let mut last_use = def_idx;
+            let mut crossed_barrier = false;
+            for (u_idx, &u_sid) in seq.stmts.iter().enumerate().skip(def_idx + 1) {
+                let is_multi_call_stmt = matches!(
+                    &f.stmts[u_sid],
+                    Stmt::Let {
+                        value: Value::Make { .. }
+                            | Value::List { .. }
+                            | Value::Tuple(_)
+                            | Value::MakeClosure { .. }
+                            | Value::Runtime { .. },
+                        ..
+                    }
+                );
+                if is_multi_call_stmt {
+                    crossed_barrier = true;
+                    break;
+                }
+                let c = count_stmt_var_reads(&f.stmts[u_sid], *v);
+                if c > 0 {
+                    local_uses += c;
+                    last_use = u_idx;
+                }
+                if local_uses < total_uses && stmt_is_barrier_for_caller_saved(f, &f.stmts[u_sid]) {
+                    crossed_barrier = true;
+                    break;
+                }
+            }
+            if !crossed_barrier {
+                let tc = count_term_var_reads(&seq.term, *v);
+                if tc > 0 {
+                    local_uses += tc;
+                    last_use = seq.stmts.len();
+                }
+            }
+            if !crossed_barrier && local_uses == total_uses {
+                intervals.push((def_idx, last_use, *v));
+            }
+        }
+    }
+    // Linear-scan greedy coloring over `pool` within this `Seq`.
+    // Keep intervals with `a_end >= start` active so a statement's dst never aliases its own input!
+    let mut active: Vec<(usize, R)> = Vec::new();
+    for (start, end, v) in intervals {
+        active.retain(|&(a_end, _)| a_end >= start);
+        if let Some(&reg) = pool.iter().find(|r| !active.iter().any(|(_, ar)| ar == *r)) {
+            out.insert(v, reg);
+            active.push((end, reg));
+        }
+    }
+
+    for &sid in &seq.stmts {
+        match &f.stmts[sid] {
+            Stmt::If { then, else_, .. } => {
+                assign_call_free_seq_locals(f, *then, use_counts, coalesced, pool, out);
+                assign_call_free_seq_locals(f, *else_, use_counts, coalesced, pool, out);
+            }
+            Stmt::Switch { cases, default, .. } => {
+                for c in cases {
+                    assign_call_free_seq_locals(f, c.body, use_counts, coalesced, pool, out);
+                }
+                if let Some(d) = default {
+                    assign_call_free_seq_locals(f, *d, use_counts, coalesced, pool, out);
+                }
+            }
+            Stmt::Loop { body, .. } | Stmt::Block { body, .. } => {
+                assign_call_free_seq_locals(f, *body, use_counts, coalesced, pool, out);
+            }
+            Stmt::Let { .. } | Stmt::Dup(_) | Stmt::Drop(_) | Stmt::Protect { .. } => {}
+        }
+    }
+}
+
+fn collect_loop_f64_consts(
+    f: &Function,
+    seq_id: SeqId,
+    in_loop: bool,
+    counts: &mut FxHashMap<u64, u32>,
+) {
+    let seq = &f.seqs[seq_id];
+    for &sid in &seq.stmts {
+        match &f.stmts[sid] {
+            Stmt::Let { value, .. } => match value {
+                Value::Const(Const::Float(v)) if in_loop => {
+                    *counts.entry(v.to_bits()).or_insert(0) += 1;
+                }
+                Value::Prim { args, .. } | Value::Builtin { args, .. } => {
+                    if in_loop {
+                        for a in args {
+                            if let Operand::Const(Const::Float(v)) = a {
+                                *counts.entry(v.to_bits()).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                }
+                Value::Const(_)
+                | Value::Call { .. }
+                | Value::Runtime { .. }
+                | Value::Make { .. }
+                | Value::Field { .. }
+                | Value::Tag(_)
+                | Value::Coerce(_)
+                | Value::Tuple(_)
+                | Value::TupleGet { .. }
+                | Value::List { .. }
+                | Value::ListIsEmpty(_)
+                | Value::ListHead(_)
+                | Value::ListTail(_)
+                | Value::MakeClosure { .. }
+                | Value::EnvGet { .. }
+                | Value::EvLookup { .. }
+                | Value::EvExtend { .. }
+                | Value::FnRef(_)
+                | Value::Closure(_)
+                | Value::Handler { .. }
+                | Value::Fiber { .. }
+                | Value::IsError { .. }
+                | Value::AsError { .. } => {}
+            },
+            Stmt::If { then, else_, .. } => {
+                collect_loop_f64_consts(f, *then, in_loop, counts);
+                collect_loop_f64_consts(f, *else_, in_loop, counts);
+            }
+            Stmt::Switch { cases, default, .. } => {
+                for c in cases {
+                    collect_loop_f64_consts(f, c.body, in_loop, counts);
+                }
+                if let Some(d) = default {
+                    collect_loop_f64_consts(f, *d, in_loop, counts);
+                }
+            }
+            Stmt::Loop { body, .. } => {
+                collect_loop_f64_consts(f, *body, true, counts);
+            }
+            Stmt::Block { body, .. } => {
+                collect_loop_f64_consts(f, *body, in_loop, counts);
+            }
+            Stmt::Dup(_) | Stmt::Drop(_) | Stmt::Protect { .. } => {}
+        }
+    }
+}
+
+fn extract_arm_result_op(term: &Term, break_label: Option<LabelId>) -> Option<&Operand> {
+    match term {
+        Term::Yield(Some(op)) => Some(op),
+        Term::Break {
+            label,
+            value: Some(op),
+        } if break_label == Some(*label) => Some(op),
+        Term::Yield(None)
+        | Term::Return(_)
+        | Term::Break { .. }
+        | Term::Recur(_)
+        | Term::Unwind
+        | Term::Unreachable
+        | Term::Fail(_)
+        | Term::Defect(_, _) => None,
+    }
+}
+
+fn match_simple_base_seq(
+    f: &Function,
+    seq_id: SeqId,
+    break_label: Option<LabelId>,
+) -> Option<BaseExpr> {
+    let seq = &f.seqs[seq_id];
+    let eff: Vec<emela_lir::StmtId> = seq
+        .stmts
+        .iter()
+        .copied()
+        .filter(|&s| !matches!(f.stmts[s], Stmt::Dup(_) | Stmt::Drop(_)))
+        .collect();
+    let y_op = extract_arm_result_op(&seq.term, break_label)?;
+    if eff.is_empty() {
+        match y_op {
+            Operand::Var(v) => f.params.iter().position(|&p| p == *v).map(BaseExpr::Param),
+            Operand::Const(c) => Some(BaseExpr::Const(c.clone())),
+        }
+    } else if eff.len() == 1
+        && let Stmt::Let {
+            dst: Some(fv),
+            value: Value::Field { base, index, .. },
+            on_suspend: None,
+            ..
+        } = &f.stmts[eff[0]]
+        && *y_op == Operand::Var(*fv)
+    {
+        f.params
+            .iter()
+            .position(|&p| p == *base)
+            .map(|param_idx| BaseExpr::ParamField {
+                param_idx,
+                field_idx: *index,
+            })
+    } else {
+        None
+    }
+}
+
+fn match_additive_rec_seq(
+    f: &Function,
+    self_id: FnId,
+    seq_id: SeqId,
+    break_label: Option<LabelId>,
+    use_counts: &FxHashMap<VarId, u32>,
+) -> Option<(Vec<emela_lir::StmtId>, Operand, PrimTy, Vec<Operand>)> {
+    let seq = &f.seqs[seq_id];
+    let eff: Vec<emela_lir::StmtId> = seq
+        .stmts
+        .iter()
+        .copied()
+        .filter(|&s| !matches!(f.stmts[s], Stmt::Dup(_) | Stmt::Drop(_)))
+        .collect();
+    if eff.len() < 2 {
+        return None;
+    }
+    let Operand::Var(ret_v) = extract_arm_result_op(&seq.term, break_label)? else {
+        return None;
+    };
+    let Stmt::Let {
+        dst: Some(sum_v),
+        value:
+            Value::Prim {
+                op: PrimOp::Add,
+                ty: acc_ty,
+                args: add_args,
+            },
+        on_suspend: None,
+        ..
+    } = &f.stmts[eff[eff.len() - 1]]
+    else {
+        return None;
+    };
+    if sum_v != ret_v
+        || !matches!(
+            acc_ty,
+            PrimTy::I32 | PrimTy::I64 | PrimTy::U32 | PrimTy::U64
+        )
+    {
+        return None;
+    }
+    let Stmt::Let {
+        dst: Some(tail_v),
+        value:
+            Value::Call {
+                callee: Callee::Direct(target),
+                args: tail_args,
+                on_fail: None,
+                ..
+            },
+        on_suspend: None,
+        ..
+    } = &f.stmts[eff[eff.len() - 2]]
+    else {
+        return None;
+    };
+    if *target != self_id
+        || tail_args.len() != f.params.len()
+        || use_counts.get(tail_v).copied().unwrap_or(0) != 1
+    {
+        return None;
+    }
+    let other = if add_args[0] == Operand::Var(*tail_v) {
+        add_args[1].clone()
+    } else if add_args[1] == Operand::Var(*tail_v) {
+        add_args[0].clone()
+    } else {
+        return None;
+    };
+    Some((
+        eff[..eff.len() - 2].to_vec(),
+        other,
+        *acc_ty,
+        tail_args.clone(),
+    ))
+}
+
+/// Detects self-recursive functions eligible for shrink-wrapping + additive accumulator TCO
+/// (e.g. `fib(n)` and `sum_tree(t)`).
+pub(super) fn match_additive_tail_rec(
+    f: &Function,
+    self_id: FnId,
+    use_counts: &FxHashMap<VarId, u32>,
+) -> Option<AdditiveTailRec> {
+    let body = f.body?;
+    if f.suspends || f.params.is_empty() || f.params.len() > 4 {
+        return None;
+    }
+    let bseq = &f.seqs[body];
+    let Term::Return(Some(Operand::Var(ret_v))) = &bseq.term else {
+        return None;
+    };
+    let eff: Vec<emela_lir::StmtId> = bseq
+        .stmts
+        .iter()
+        .copied()
+        .filter(|&s| !matches!(f.stmts[s], Stmt::Dup(_) | Stmt::Drop(_)))
+        .collect();
+
+    // Pattern 1: `If` base case + additive recursive arm (e.g. `fib(n)`).
+    if eff.len() == 2
+        && let Stmt::Let {
+            dst: Some(cond_v),
+            value: Value::Prim { op, ty, args },
+            on_suspend: None,
+            ..
+        } = &f.stmts[eff[0]]
+        && matches!(
+            op,
+            PrimOp::Eq | PrimOp::Ne | PrimOp::Lt | PrimOp::Le | PrimOp::Gt | PrimOp::Ge
+        )
+        && !matches!(ty, PrimTy::F64 | PrimTy::String)
+        && use_counts.get(cond_v).copied().unwrap_or(0) == 1
+        && args.iter().all(|a| match a {
+            Operand::Const(_) => true,
+            Operand::Var(v) => f.params.contains(v),
+        })
+        && let Stmt::If {
+            dst: Some(if_dst),
+            cond: Operand::Var(cv),
+            then,
+            else_,
+        } = &f.stmts[eff[1]]
+        && cv == cond_v
+        && if_dst == ret_v
+    {
+        if let (Some(base_expr), Some((rec_prefix_stmts, add_other, acc_ty, tail_args))) = (
+            match_simple_base_seq(f, *then, None),
+            match_additive_rec_seq(f, self_id, *else_, None, use_counts),
+        ) {
+            return Some(AdditiveTailRec {
+                guard: TailRecGuard::IfCmp {
+                    op: *op,
+                    ty: *ty,
+                    args: args.clone(),
+                    base_on_true: true,
+                },
+                base_expr,
+                rec_prefix_stmts,
+                add_other,
+                acc_ty,
+                tail_args,
+            });
+        }
+        if let (Some(base_expr), Some((rec_prefix_stmts, add_other, acc_ty, tail_args))) = (
+            match_simple_base_seq(f, *else_, None),
+            match_additive_rec_seq(f, self_id, *then, None, use_counts),
+        ) {
+            return Some(AdditiveTailRec {
+                guard: TailRecGuard::IfCmp {
+                    op: *op,
+                    ty: *ty,
+                    args: args.clone(),
+                    base_on_true: false,
+                },
+                base_expr,
+                rec_prefix_stmts,
+                add_other,
+                acc_ty,
+                tail_args,
+            });
+        }
+    }
+
+    // Pattern 2: 2-variant `Switch Tag(param)` (directly OR wrapped in `Stmt::Block` with `Term::Break`,
+    // which is how `emela-lir` lowers `match`!) — e.g. `sum_tree(t)`.
+    let (sw_stmt_id, break_label) = if eff.len() == 1 {
+        match &f.stmts[eff[0]] {
+            Stmt::Switch {
+                dst: Some(sw_dst), ..
+            } if sw_dst == ret_v => (Some(eff[0]), None),
+            Stmt::Block {
+                dst: Some(blk_dst),
+                label,
+                body: blk_body,
+            } if blk_dst == ret_v => {
+                let inner_eff: Vec<emela_lir::StmtId> = f.seqs[*blk_body]
+                    .stmts
+                    .iter()
+                    .copied()
+                    .filter(|&s| !matches!(f.stmts[s], Stmt::Dup(_) | Stmt::Drop(_)))
+                    .collect();
+                if inner_eff.len() == 1
+                    && matches!(
+                        f.seqs[*blk_body].term,
+                        Term::Unreachable | Term::Unwind | Term::Yield(_)
+                    )
+                {
+                    (Some(inner_eff[0]), Some(*label))
+                } else {
+                    (None, None)
+                }
+            }
+            Stmt::Let { .. }
+            | Stmt::If { .. }
+            | Stmt::Switch { .. }
+            | Stmt::Loop { .. }
+            | Stmt::Block { .. }
+            | Stmt::Dup(_)
+            | Stmt::Drop(_)
+            | Stmt::Protect { .. } => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+
+    if let Some(sw_sid) = sw_stmt_id
+        && let Stmt::Switch {
+            on: SwitchOn::Tag(scrut),
+            cases,
+            default,
+            ..
+        } = &f.stmts[sw_sid]
+        && f.vars[*scrut].repr == Repr::Ref
+        && cases.len() == 2
+        && cases.iter().all(|c| c.keys.len() == 1)
+        && default.is_none_or(|d| matches!(f.seqs[d].term, Term::Unreachable | Term::Unwind))
+        && let Some(param_idx) = f.params.iter().position(|&p| p == *scrut)
+        && let (CaseKey::Variant(v0), CaseKey::Variant(v1)) = (&cases[0].keys[0], &cases[1].keys[0])
+    {
+        if let (Some(base_expr), Some((rec_prefix_stmts, add_other, acc_ty, tail_args))) = (
+            match_simple_base_seq(f, cases[0].body, break_label),
+            match_additive_rec_seq(f, self_id, cases[1].body, break_label, use_counts),
+        ) {
+            return Some(AdditiveTailRec {
+                guard: TailRecGuard::SwitchTag {
+                    param_idx,
+                    rec_variant: *v1 as u32,
+                },
+                base_expr,
+                rec_prefix_stmts,
+                add_other,
+                acc_ty,
+                tail_args,
+            });
+        }
+        if let (Some(base_expr), Some((rec_prefix_stmts, add_other, acc_ty, tail_args))) = (
+            match_simple_base_seq(f, cases[1].body, break_label),
+            match_additive_rec_seq(f, self_id, cases[0].body, break_label, use_counts),
+        ) {
+            return Some(AdditiveTailRec {
+                guard: TailRecGuard::SwitchTag {
+                    param_idx,
+                    rec_variant: *v0 as u32,
+                },
+                base_expr,
+                rec_prefix_stmts,
+                add_other,
+                acc_ty,
+                tail_args,
+            });
+        }
+    }
+
+    None
+}
+
 fn imm12_const(op: &Operand) -> Option<u32> {
     match op {
         Operand::Const(Const::Int(i)) if (0..4096).contains(i) => Some(*i as u32),
@@ -1406,7 +2249,7 @@ pub(crate) fn emit_aarch64(
             e.buf.b(e.exit_helper);
             continue;
         }
-        e.emit_function(f);
+        e.emit_function(id, f);
     }
 
     if !e.errors.is_empty() {
@@ -2177,7 +3020,350 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.ret();
     }
 
-    fn emit_function(&mut self, f: &Function) {
+    fn emit_inline_alloc(&mut self, bytes: u32, out_reg: u32) {
+        // Fast path (4 instructions, zero `bl`/`ret`): bump `x27` against `x28`!
+        let aligned = (bytes + 7) & !7;
+        let slow_lbl = self.buf.new_label();
+        let done_lbl = self.buf.new_label();
+        if aligned < 4096 {
+            self.buf.add_imm64(9, 27, aligned);
+        } else {
+            self.buf.load_imm64(9, aligned as u64);
+            self.buf.add_reg(true, 9, 27, 9);
+        }
+        self.buf.cmp_reg(true, 9, 28);
+        self.buf.b_cond(Cond::Hi, slow_lbl);
+        self.buf.mov_reg(out_reg, 27);
+        self.buf.mov_reg(27, 9);
+        self.buf.b(done_lbl);
+        self.buf.bind(slow_lbl);
+        self.buf.load_imm64(0, aligned as u64);
+        self.buf.bl(self.alloc_helper);
+        if out_reg != 0 {
+            self.buf.mov_reg(out_reg, 0);
+        }
+        self.buf.bind(done_lbl);
+    }
+
+    fn emit_base_expr_into_x0(&mut self, f: &Function, ctx: Option<&FnCtx>, base: &BaseExpr) {
+        match base {
+            BaseExpr::Param(idx) => {
+                if let Some(c) = ctx {
+                    self.load_var(c, f.params[*idx], 0);
+                } else if *idx != 0 {
+                    self.buf.mov_reg(0, *idx as u32);
+                }
+            }
+            BaseExpr::Const(c) => match c {
+                Const::Int(i) => self.buf.load_imm64(0, (*i as i64) as u64),
+                Const::Int64(i) => self.buf.load_imm64(0, *i as u64),
+                Const::Bool(b) => self.buf.movz(0, u16::from(*b), 0),
+                Const::Float(fv) => self.buf.load_imm64(0, fv.to_bits()),
+                Const::String(s) => {
+                    let lbl = self.intern_string(s);
+                    self.buf.adr(0, lbl);
+                }
+                Const::Unit => self.buf.movz(0, 0, 0),
+            },
+            BaseExpr::ParamField {
+                param_idx,
+                field_idx,
+            } => {
+                let base_r = if let Some(c) = ctx {
+                    self.gpr_operand(c, &Operand::Var(f.params[*param_idx]), 9)
+                } else {
+                    *param_idx as u32
+                };
+                self.buf
+                    .ldr_uoff64(0, base_r, ((*field_idx + 1) * 8) as u32);
+            }
+        }
+    }
+
+    fn emit_tco_guard_branch_if_rec(
+        &mut self,
+        f: &Function,
+        ctx: Option<&FnCtx>,
+        guard: &TailRecGuard,
+        rec_lbl: Label,
+    ) {
+        match guard {
+            TailRecGuard::IfCmp {
+                op,
+                ty,
+                args,
+                base_on_true,
+            } => {
+                let is64 = matches!(ty, PrimTy::I64 | PrimTy::U64);
+                let is_unsigned = matches!(ty, PrimTy::U8 | PrimTy::U32 | PrimTy::U64);
+                let load_arg = |this: &mut Self, opnd: &Operand, scratch: u32| -> u32 {
+                    if let Some(c) = ctx {
+                        this.gpr_operand(c, opnd, scratch)
+                    } else if let Operand::Var(v) = opnd
+                        && let Some(idx) = f.params.iter().position(|&p| p == *v)
+                    {
+                        idx as u32
+                    } else {
+                        match opnd {
+                            Operand::Const(Const::Int(i)) => {
+                                this.buf.load_imm64(scratch, (*i as i64) as u64)
+                            }
+                            Operand::Const(Const::Int64(i)) => {
+                                this.buf.load_imm64(scratch, *i as u64)
+                            }
+                            Operand::Const(Const::Bool(b)) => {
+                                this.buf.movz(scratch, u16::from(*b), 0)
+                            }
+                            Operand::Var(_)
+                            | Operand::Const(Const::Float(_) | Const::String(_) | Const::Unit) => {
+                                unreachable!()
+                            }
+                        }
+                        scratch
+                    }
+                };
+                let r0 = load_arg(self, &args[0], 9);
+                if let Some(k) = imm12_const(&args[1]) {
+                    self.buf.cmp_imm(is64, r0, k);
+                } else {
+                    let r1 = load_arg(self, &args[1], 10);
+                    self.buf.cmp_reg(is64, r0, r1);
+                }
+                let base_cond = match (op, is_unsigned) {
+                    (PrimOp::Eq, _) => Cond::Eq,
+                    (PrimOp::Ne, _) => Cond::Ne,
+                    (PrimOp::Lt, false) => Cond::Lt,
+                    (PrimOp::Le, false) => Cond::Le,
+                    (PrimOp::Gt, false) => Cond::Gt,
+                    (PrimOp::Ge, false) => Cond::Ge,
+                    (PrimOp::Lt, true) => Cond::Cc,
+                    (PrimOp::Le, true) => Cond::Ls,
+                    (PrimOp::Gt, true) => Cond::Hi,
+                    (PrimOp::Ge, true) => Cond::Cs,
+                    (
+                        PrimOp::Add
+                        | PrimOp::Sub
+                        | PrimOp::Mul
+                        | PrimOp::Div
+                        | PrimOp::Rem
+                        | PrimOp::Neg
+                        | PrimOp::Not,
+                        _,
+                    ) => unreachable!(),
+                };
+                let rec_cond = if *base_on_true {
+                    base_cond.invert()
+                } else {
+                    base_cond
+                };
+                self.buf.b_cond(rec_cond, rec_lbl);
+            }
+            TailRecGuard::SwitchTag {
+                param_idx,
+                rec_variant,
+                ..
+            } => {
+                let base_r = if let Some(c) = ctx {
+                    self.gpr_operand(c, &Operand::Var(f.params[*param_idx]), 9)
+                } else {
+                    *param_idx as u32
+                };
+                self.buf.ldr_uoff64(9, base_r, 0);
+                if *rec_variant == 1 {
+                    self.buf.cbnz(false, 9, rec_lbl);
+                } else if *rec_variant == 0 {
+                    self.buf.cbz(false, 9, rec_lbl);
+                } else {
+                    self.buf.cmp_imm(false, 9, *rec_variant);
+                    self.buf.b_cond(Cond::Eq, rec_lbl);
+                }
+            }
+        }
+    }
+
+    fn emit_additive_tail_rec(
+        &mut self,
+        f: &Function,
+        tco: &AdditiveTailRec,
+        use_counts: FxHashMap<VarId, u32>,
+    ) {
+        // 1. Shrink-wrapped ZERO-FRAME fast base case BEFORE prologue!
+        // All leaf calls (e.g. `fib(0)/fib(1)` or `Leaf(v)`) execute ~3 instructions + `ret`!
+        let rec_entry = self.buf.new_label();
+        self.emit_tco_guard_branch_if_rec(f, None, &tco.guard, rec_entry);
+        self.emit_base_expr_into_x0(f, None, &tco.base_expr);
+        self.buf.ret();
+
+        // 2. Recursive path: minimal callee-saved footprint + accumulator register (`acc_reg`).
+        self.buf.bind(rec_entry);
+        // Analyze `rec_prefix_stmts` directly (after stripping the eliminated tail call!) so
+        // values like `f1 = fib(n - 1)` or `vs = v + sum_tree(l)` live in caller-saved `x12..=x15`!
+        let mut temp_locals: FxHashMap<VarId, u32> = FxHashMap::default();
+        let pool = [12u32, 13, 14, 15];
+        let mut intervals: Vec<(usize, usize, VarId)> = Vec::new();
+        for (def_idx, &sid) in tco.rec_prefix_stmts.iter().enumerate() {
+            if let Stmt::Let {
+                dst: Some(v),
+                on_suspend: None,
+                ..
+            } = &f.stmts[sid]
+            {
+                if f.params.contains(v) || matches!(f.vars[*v].repr, Repr::Void | Repr::F64) {
+                    continue;
+                }
+                let mut crossed_barrier = false;
+                let mut last_use = def_idx;
+                let mut uses_found = 0u32;
+                let total_uses = use_counts.get(v).copied().unwrap_or(0);
+                for (u_idx, &u_sid) in tco.rec_prefix_stmts.iter().enumerate().skip(def_idx + 1) {
+                    let is_multi_call = matches!(
+                        &f.stmts[u_sid],
+                        Stmt::Let {
+                            value: Value::Make { .. }
+                                | Value::List { .. }
+                                | Value::Tuple(_)
+                                | Value::MakeClosure { .. }
+                                | Value::Runtime { .. },
+                            ..
+                        }
+                    );
+                    if is_multi_call {
+                        crossed_barrier = true;
+                        break;
+                    }
+                    let c = count_stmt_var_reads(&f.stmts[u_sid], *v);
+                    if c > 0 {
+                        uses_found += c;
+                        last_use = u_idx;
+                    }
+                    if uses_found < total_uses
+                        && stmt_is_barrier_for_caller_saved(f, &f.stmts[u_sid])
+                    {
+                        crossed_barrier = true;
+                        break;
+                    }
+                }
+                if !crossed_barrier {
+                    let tail_c = u32::from(tco.add_other == Operand::Var(*v))
+                        + tco
+                            .tail_args
+                            .iter()
+                            .map(|a| u32::from(*a == Operand::Var(*v)))
+                            .sum::<u32>();
+                    if tail_c > 0 {
+                        uses_found += tail_c;
+                        last_use = tco.rec_prefix_stmts.len();
+                    }
+                }
+                if !crossed_barrier && uses_found == total_uses && total_uses > 0 {
+                    intervals.push((def_idx, last_use, *v));
+                }
+            }
+        }
+        let mut active: Vec<(usize, u32)> = Vec::new();
+        for (start, end, v) in intervals {
+            active.retain(|&(a_end, _)| a_end >= start);
+            if let Some(&reg) = pool.iter().find(|r| !active.iter().any(|(_, ar)| ar == *r)) {
+                temp_locals.insert(v, reg);
+                active.push((end, reg));
+            }
+        }
+
+        let mut gprs: FxHashMap<VarId, u32> = FxHashMap::default();
+        let uses_caller_saved_pins = !temp_locals.is_empty();
+        // Collect ONLY vars live across calls in `rec_prefix_stmts` + `params`.
+        let mut needed: Vec<VarId> = Vec::new();
+        for &p in &f.params {
+            needed.push(p);
+        }
+        for &sid in &tco.rec_prefix_stmts {
+            if let Stmt::Let { dst: Some(d), .. } = &f.stmts[sid]
+                && !temp_locals.contains_key(d)
+                && !needed.contains(d)
+            {
+                needed.push(*d);
+            }
+        }
+        let mut callee_gpr_count = 0usize;
+        let acc_reg = 19u32;
+        callee_gpr_count += 1;
+        for &vid in needed.iter().take(7) {
+            gprs.insert(vid, 19 + callee_gpr_count as u32);
+            callee_gpr_count += 1;
+        }
+        for (vid, reg) in temp_locals {
+            gprs.entry(vid).or_insert(reg);
+        }
+        let saved_gpr_pairs = callee_gpr_count.div_ceil(2);
+        // Only allocate stack slots for vars actually touched by `rec_prefix_stmts` + `params`!
+        let mut slots = FxHashMap::default();
+        let mut next_off: i32 = 8;
+        for &vid in &needed {
+            if !gprs.contains_key(&vid) {
+                slots.insert(vid, next_off);
+                next_off += 8;
+            }
+        }
+        let raw_bytes = (next_off - 8) as usize;
+        let frame_size = ((raw_bytes + 15) & !15) as u32;
+        let epilogue = self.buf.new_label();
+        let mut ctx = FnCtx {
+            slots,
+            gprs,
+            fprs: FxHashMap::default(),
+            saved_gpr_pairs,
+            saved_fpr_pairs: 0,
+            frame_size,
+            blocks: FxHashMap::default(),
+            loops: Vec::new(),
+            epilogue,
+            use_counts,
+            uses_caller_saved_pins,
+            in_bounds_iv: None,
+            in_bounds_arrays: Vec::new(),
+            f64_consts: FxHashMap::default(),
+        };
+
+        self.buf.stp_pre(29, 30, 31, -16);
+        if ctx.frame_size > 0 {
+            self.buf.mov_sp_to_reg(29);
+            self.sub_sp(ctx.frame_size);
+        }
+        for p in 0..ctx.saved_gpr_pairs {
+            let r1 = 19 + (p as u32) * 2;
+            self.buf.stp_pre(r1, r1 + 1, 31, -16);
+        }
+        for (idx, &param_id) in f.params.iter().enumerate() {
+            self.store_var(&ctx, param_id, idx as u32);
+        }
+        self.buf.movz(acc_reg, 0, 0);
+
+        let is64 = matches!(tco.acc_ty, PrimTy::I64 | PrimTy::U64);
+        let loop_lbl = self.buf.new_label();
+        self.buf.bind(loop_lbl);
+        self.emit_stmt_slice(f, &mut ctx, &tco.rec_prefix_stmts);
+        let add_r = self.gpr_operand(&ctx, &tco.add_other, 9);
+        self.buf.add_reg(is64, acc_reg, acc_reg, add_r);
+        self.emit_recur_assigns(f, &ctx, &f.params, &tco.tail_args);
+        self.emit_tco_guard_branch_if_rec(f, Some(&ctx), &tco.guard, loop_lbl);
+
+        // Base case inside loop: return `base_expr + acc_reg`.
+        self.emit_base_expr_into_x0(f, Some(&ctx), &tco.base_expr);
+        self.buf.add_reg(is64, 0, 0, acc_reg);
+
+        self.buf.bind(ctx.epilogue);
+        for p in (0..ctx.saved_gpr_pairs).rev() {
+            let r1 = 19 + (p as u32) * 2;
+            self.buf.ldp_post(r1, r1 + 1, 31, 16);
+        }
+        if ctx.frame_size > 0 {
+            self.buf.mov_reg_to_sp(29);
+        }
+        self.buf.ldp_post(29, 30, 31, 16);
+        self.buf.ret();
+    }
+
+    fn emit_function(&mut self, fn_id: FnId, f: &Function) {
         let Some(body) = f.body else {
             return;
         };
@@ -2187,17 +3373,6 @@ impl<'a> AArch64Emitter<'a> {
                 format!(
                     "function `{}` suspends, which target `asm` does not support yet",
                     f.name
-                ),
-            ));
-            return;
-        }
-        if f.params.len() > 8 {
-            self.errors.push(AsmError::new(
-                AsmErrorKind::Unsupported,
-                format!(
-                    "function `{}` takes {} parameters (> 8), which target `asm` does not support yet",
-                    f.name,
-                    f.params.len()
                 ),
             ));
             return;
@@ -2214,14 +3389,34 @@ impl<'a> AArch64Emitter<'a> {
         }
         analyze_seq(f, body, 0, &mut def_depth, &mut scores, &mut use_counts);
 
+        if let Some(tco) = match_additive_tail_rec(f, fn_id, &use_counts) {
+            self.emit_additive_tail_rec(f, &tco, use_counts);
+            return;
+        }
+
         let mut coalesced = FxHashMap::default();
         collect_loop_coalescing(f, body, &use_counts, &mut coalesced);
         let is_leaf = !fn_has_calls(f, body);
 
+        // In non-leaf functions, assign straight-line call-free local temporaries to caller-saved
+        // `x12..=x15` (reused across disjoint `If`/`Switch` branches!) so they don't consume
+        // callee-saved `x19..=x26` or spill to stack!
+        let mut local_scratch_gprs = FxHashMap::default();
+        if !is_leaf {
+            assign_call_free_seq_locals(
+                f,
+                body,
+                &use_counts,
+                &coalesced,
+                &[12u32, 13, 14, 15],
+                &mut local_scratch_gprs,
+            );
+        }
+
         let mut int_candidates: Vec<(u32, VarId)> = Vec::new();
         let mut f64_candidates: Vec<(u32, VarId)> = Vec::new();
         for (vid, vdata) in f.vars.iter() {
-            if coalesced.contains_key(&vid) {
+            if coalesced.contains_key(&vid) || local_scratch_gprs.contains_key(&vid) {
                 continue;
             }
             let sc = scores.get(&vid).copied().unwrap_or(0);
@@ -2241,7 +3436,7 @@ impl<'a> AArch64Emitter<'a> {
         let fpr_limit = if is_leaf { 16 } else { 8 };
         let mut gprs = FxHashMap::default();
         let mut callee_gpr_count = 0usize;
-        let mut uses_caller_saved_pins = false;
+        let mut uses_caller_saved_pins = !local_scratch_gprs.is_empty();
         for (idx, &(_, vid)) in int_candidates.iter().take(gpr_limit).enumerate() {
             if idx < 8 {
                 gprs.insert(vid, 19 + idx as u32); // x19..=x26 (never x18, never x27/x28 arena!)
@@ -2250,6 +3445,9 @@ impl<'a> AArch64Emitter<'a> {
                 gprs.insert(vid, 12 + (idx - 8) as u32); // x12..=x15 (leaf-only caller-saved!)
                 uses_caller_saved_pins = true;
             }
+        }
+        for (vid, reg) in local_scratch_gprs {
+            gprs.insert(vid, reg);
         }
         let mut fprs = FxHashMap::default();
         let mut callee_fpr_count = 0usize;
@@ -2260,6 +3458,21 @@ impl<'a> AArch64Emitter<'a> {
             } else {
                 fprs.insert(vid, 16 + (idx - 8) as u32); // d16..=d23 (leaf-only caller-saved!)
                 uses_caller_saved_pins = true;
+            }
+        }
+        // Hoist up to 8 loop-invariant F64 constants into `d24..=d31` in leaf functions!
+        let mut f64_consts = FxHashMap::default();
+        let mut hoisted_f64_list: Vec<(u64, u32)> = Vec::new();
+        if is_leaf {
+            let mut f64_counts = FxHashMap::default();
+            collect_loop_f64_consts(f, body, false, &mut f64_counts);
+            let mut pairs: Vec<(u32, u64)> =
+                f64_counts.into_iter().map(|(bits, c)| (c, bits)).collect();
+            pairs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            for (idx, &(_, bits)) in pairs.iter().take(8).enumerate() {
+                let d_reg = 24 + idx as u32;
+                f64_consts.insert(bits, d_reg);
+                hoisted_f64_list.push((bits, d_reg));
             }
         }
         // Apply coalesced loop-recur aliases so temporaries write directly into their loop var's reg!
@@ -2305,6 +3518,7 @@ impl<'a> AArch64Emitter<'a> {
             uses_caller_saved_pins,
             in_bounds_iv: None,
             in_bounds_arrays: Vec::new(),
+            f64_consts,
         };
 
         // Prologue: push x29, x30; x29 = sp; sp -= frame_size; save callee-saved GPR/FPR pairs.
@@ -2319,10 +3533,19 @@ impl<'a> AArch64Emitter<'a> {
             let d1 = 8 + (p as u32) * 2;
             self.buf.stp_d_pre(d1, d1 + 1, 31, -16);
         }
+        for (bits, d_reg) in hoisted_f64_list {
+            self.buf.load_imm64(9, bits);
+            self.buf.fmov_d_from_x(d_reg, 9);
+        }
 
-        // Move incoming register params x0..x7 into their pinned registers or frame slots.
+        // Move incoming register params x0..x7 and stack-passed params [x29, #16 + (idx-8)*8].
         for (idx, &param_id) in f.params.iter().enumerate() {
-            self.store_var(&ctx, param_id, idx as u32);
+            if idx < 8 {
+                self.store_var(&ctx, param_id, idx as u32);
+            } else {
+                self.buf.ldr_uoff64(9, 29, (16 + (idx - 8) * 8) as u32);
+                self.store_var(&ctx, param_id, 9);
+            }
         }
 
         self.emit_seq(f, &mut ctx, body, None);
@@ -2421,10 +3644,15 @@ impl<'a> AArch64Emitter<'a> {
         }
     }
 
-    /// Returns an FPR holding `op` without `fmov` if `op` is already pinned in `d8..=d15`.
+    /// Returns an FPR holding `op` without `fmov` if `op` is pinned in `d8..=d23` or hoisted in `d24..=d31`.
     fn f64_operand(&mut self, ctx: &FnCtx, op: &Operand, fallback_d: u32) -> u32 {
         if let Operand::Var(v) = op
             && let Some(&d) = ctx.fprs.get(v)
+        {
+            return d;
+        }
+        if let Operand::Const(Const::Float(fv)) = op
+            && let Some(&d) = ctx.f64_consts.get(&fv.to_bits())
         {
             return d;
         }
@@ -3028,6 +4256,69 @@ impl<'a> AArch64Emitter<'a> {
                     self.buf.bind(exit_lbl);
                     self.emit_seq(f, ctx, cl.exit_seq, cl.if_dst);
                     self.emit_term(f, ctx, *body, *dst);
+                } else if let Some(bl) = match_branching_array_loop(f, vars, *body, &ctx.use_counts)
+                {
+                    let exit_lbl = self.buf.new_label();
+                    let slow_lbl = self.buf.new_label();
+                    let fast_hdr = self.buf.new_label();
+                    let done_lbl = self.buf.new_label();
+
+                    let entry_cond = self.emit_cmp_flags(ctx, bl.cmp_op, bl.cmp_ty, &bl.cmp_args);
+                    let continue_cond = if bl.continue_on_true {
+                        entry_cond
+                    } else {
+                        entry_cond.invert()
+                    };
+                    self.buf.b_cond(continue_cond.invert(), exit_lbl);
+
+                    let iv_r = self.gpr_operand(ctx, &Operand::Var(bl.iv), 9);
+                    self.buf.cmp_imm(false, iv_r, 0);
+                    self.buf.b_cond(Cond::Lt, slow_lbl);
+                    let lim_r = self.gpr_operand(ctx, &bl.limit, 11);
+                    self.buf.sxtw(11, lim_r);
+                    for &arr in &bl.hoisted_arrays {
+                        let arr_r = self.gpr_operand(ctx, &Operand::Var(arr), 9);
+                        self.buf.ldr_uoff64(10, arr_r, 0);
+                        self.buf.cmp_reg(true, 11, 10);
+                        self.buf.b_cond(Cond::Gt, slow_lbl);
+                    }
+
+                    if let Some(&piv) = ctx.gprs.get(&bl.iv) {
+                        self.buf.sxtw(piv, piv);
+                    }
+                    let prev_iv = ctx.in_bounds_iv.replace(bl.iv);
+                    let prev_arrays =
+                        std::mem::replace(&mut ctx.in_bounds_arrays, bl.hoisted_arrays);
+
+                    self.buf.bind(fast_hdr);
+                    let loop_check = self.buf.new_label();
+                    ctx.loops.push((loop_check, vars.clone()));
+                    self.emit_seq(f, ctx, bl.cont_seq, bl.if_dst);
+                    ctx.loops.pop();
+                    self.buf.b(done_lbl);
+                    self.buf.bind(loop_check);
+                    let bot_cond = self.emit_cmp_flags(ctx, bl.cmp_op, bl.cmp_ty, &bl.cmp_args);
+                    let bot_cont = if bl.continue_on_true {
+                        bot_cond
+                    } else {
+                        bot_cond.invert()
+                    };
+                    self.buf.b_cond(bot_cont, fast_hdr);
+                    self.buf.b(exit_lbl);
+
+                    ctx.in_bounds_iv = prev_iv;
+                    ctx.in_bounds_arrays = prev_arrays;
+
+                    self.buf.bind(slow_lbl);
+                    ctx.loops.push((slow_lbl, vars.clone()));
+                    self.emit_seq(f, ctx, *body, *dst);
+                    ctx.loops.pop();
+                    self.buf.b(done_lbl);
+
+                    self.buf.bind(exit_lbl);
+                    self.emit_seq(f, ctx, bl.exit_seq, bl.if_dst);
+                    self.emit_term(f, ctx, *body, *dst);
+                    self.buf.bind(done_lbl);
                 } else {
                     let hdr_lbl = self.buf.new_label();
                     self.buf.bind(hdr_lbl);
@@ -3085,41 +4376,57 @@ impl<'a> AArch64Emitter<'a> {
                 }
                 match callee {
                     Callee::Direct(target_id) => {
-                        if args.len() > 8 {
-                            self.errors.push(AsmError::new(
-                                AsmErrorKind::Unsupported,
-                                format!("call with {} args (> 8) in `{}`", args.len(), f.name),
-                            ));
-                            return;
+                        let extra = args.len().saturating_sub(8);
+                        let stack_bytes = (((extra * 8) + 15) & !15) as u32;
+                        if stack_bytes > 0 {
+                            self.sub_sp(stack_bytes);
+                            for (k, arg) in args[8..].iter().enumerate() {
+                                self.load_operand(ctx, arg, 9);
+                                self.buf.str_uoff64(9, 31, (k * 8) as u32);
+                            }
                         }
-                        for (i, arg) in args.iter().enumerate() {
+                        for (i, arg) in args.iter().take(8).enumerate() {
                             self.load_operand(ctx, arg, i as u32);
                         }
                         let lbl = self.fn_labels[target_id];
                         self.buf.bl(lbl);
+                        if stack_bytes > 0 {
+                            let mut rem = stack_bytes;
+                            while rem > 0 {
+                                let step = rem.min(4080);
+                                self.buf.add_imm64(31, 31, step);
+                                rem -= step;
+                            }
+                        }
                         if let Some(d) = dst {
                             self.store_var(ctx, d, 0);
                         }
                     }
                     Callee::Indirect(cls_var) => {
-                        if args.len() > 7 {
-                            self.errors.push(AsmError::new(
-                                AsmErrorKind::Unsupported,
-                                format!(
-                                    "closure call with {} args (> 7) in `{}`",
-                                    args.len(),
-                                    f.name
-                                ),
-                            ));
-                            return;
+                        let extra = args.len().saturating_sub(7);
+                        let stack_bytes = (((extra * 8) + 15) & !15) as u32;
+                        if stack_bytes > 0 {
+                            self.sub_sp(stack_bytes);
+                            for (k, arg) in args[7..].iter().enumerate() {
+                                self.load_operand(ctx, arg, 9);
+                                self.buf.str_uoff64(9, 31, (k * 8) as u32);
+                            }
                         }
                         self.load_var(ctx, *cls_var, 0);
-                        for (i, arg) in args.iter().enumerate() {
+                        for (i, arg) in args.iter().take(7).enumerate() {
                             self.load_operand(ctx, arg, (i + 1) as u32);
                         }
                         // Closure object layout: [fn_ptr, capture_0, capture_1, ...]
                         self.buf.ldr_uoff64(16, 0, 0);
                         self.buf.blr(16);
+                        if stack_bytes > 0 {
+                            let mut rem = stack_bytes;
+                            while rem > 0 {
+                                let step = rem.min(4080);
+                                self.buf.add_imm64(31, 31, step);
+                                rem -= step;
+                            }
+                        }
                         if let Some(d) = dst {
                             self.store_var(ctx, d, 0);
                         }
@@ -3200,16 +4507,15 @@ impl<'a> AArch64Emitter<'a> {
                         self.store_var(ctx, d, 9);
                     } else {
                         // Heap enum/record object: [u64 tag, field_0, field_1, ...]
-                        let bytes = ((1 + args.len()) * 8) as u64;
-                        self.buf.load_imm64(0, bytes);
-                        self.buf.bl(self.alloc_helper);
-                        self.store_var(ctx, d, 0);
+                        let bytes = ((1 + args.len()) * 8) as u32;
+                        self.emit_inline_alloc(bytes, 11);
+                        self.store_var(ctx, d, 11);
                         self.buf.load_imm64(9, ctor.variant as u64);
-                        self.buf.str_uoff64(9, 0, 0);
+                        self.buf.str_uoff64(9, 11, 0);
                         for (i, arg) in args.iter().enumerate() {
                             self.load_operand(ctx, arg, 9);
-                            self.load_var(ctx, d, 10);
-                            self.buf.str_uoff64(9, 10, ((i + 1) * 8) as u32);
+                            let obj_r = self.gpr_operand(ctx, &Operand::Var(d), 10);
+                            self.buf.str_uoff64(9, obj_r, ((i + 1) * 8) as u32);
                         }
                     }
                 }
@@ -3242,14 +4548,13 @@ impl<'a> AArch64Emitter<'a> {
                         self.buf.movz(9, 0, 0);
                         self.store_var(ctx, d, 9);
                     } else {
-                        let bytes = (elems.len() * 8) as u64;
-                        self.buf.load_imm64(0, bytes);
-                        self.buf.bl(self.alloc_helper);
-                        self.store_var(ctx, d, 0);
+                        let bytes = (elems.len() * 8) as u32;
+                        self.emit_inline_alloc(bytes, 11);
+                        self.store_var(ctx, d, 11);
                         for (i, elem) in elems.iter().enumerate() {
                             self.load_operand(ctx, elem, 9);
-                            self.load_var(ctx, d, 10);
-                            self.buf.str_uoff64(9, 10, (i * 8) as u32);
+                            let obj_r = self.gpr_operand(ctx, &Operand::Var(d), 10);
+                            self.buf.str_uoff64(9, obj_r, (i * 8) as u32);
                         }
                     }
                 }
@@ -3271,9 +4576,7 @@ impl<'a> AArch64Emitter<'a> {
                     }
                     self.store_var(ctx, d, 9);
                     for elem in elems.iter().rev() {
-                        self.buf.movz(0, 16, 0);
-                        self.buf.bl(self.alloc_helper);
-                        self.buf.mov_reg(11, 0);
+                        self.emit_inline_alloc(16, 11);
                         self.load_operand(ctx, elem, 9);
                         self.load_var(ctx, d, 10);
                         self.buf.str_uoff64(9, 11, 0);
@@ -3484,26 +4787,64 @@ impl<'a> AArch64Emitter<'a> {
                 }
             }
             PrimOp::Div => {
-                let r0 = self.gpr_operand(ctx, &args[0], 9);
-                let r1 = self.gpr_operand(ctx, &args[1], 10);
-                // Spec [target.number]: division by zero is a defect!
-                self.buf.cbz(is64, r1, self.defect_div0);
-                if is_unsigned {
-                    self.buf.udiv_reg(is64, d_reg, r0, r1);
+                if ty == PrimTy::I32
+                    && let Operand::Const(Const::Int(d)) = args[1]
+                    && d >= 2
+                {
+                    let r0 = self.gpr_operand(ctx, &args[0], 9);
+                    let (m_u32, shift) = magic_u32_for_signed_div32(d);
+                    self.buf.load_imm64(10, m_u32 as u64);
+                    if m_u32 < 0x8000_0000 {
+                        self.buf.smull_reg(9, r0, 10);
+                    } else {
+                        self.buf.sxtw(9, r0);
+                        self.buf.mul_reg(true, 9, 9, 10);
+                    }
+                    self.buf.asr_imm64(9, 9, 32 + shift);
+                    self.buf.lsr_imm64(10, 9, 63);
+                    self.buf.add_reg(false, d_reg, 9, 10);
                 } else {
-                    self.buf.sdiv_reg(is64, d_reg, r0, r1);
+                    let r0 = self.gpr_operand(ctx, &args[0], 9);
+                    let r1 = self.gpr_operand(ctx, &args[1], 10);
+                    // Spec [target.number]: division by zero is a defect!
+                    self.buf.cbz(is64, r1, self.defect_div0);
+                    if is_unsigned {
+                        self.buf.udiv_reg(is64, d_reg, r0, r1);
+                    } else {
+                        self.buf.sdiv_reg(is64, d_reg, r0, r1);
+                    }
                 }
             }
             PrimOp::Rem => {
-                let r0 = self.gpr_operand(ctx, &args[0], 9);
-                let r1 = self.gpr_operand(ctx, &args[1], 10);
-                self.buf.cbz(is64, r1, self.defect_div0);
-                if is_unsigned {
-                    self.buf.udiv_reg(is64, 11, r0, r1);
+                if ty == PrimTy::I32
+                    && let Operand::Const(Const::Int(d)) = args[1]
+                    && d >= 2
+                {
+                    let r0 = self.gpr_operand(ctx, &args[0], 11);
+                    let (m_u32, shift) = magic_u32_for_signed_div32(d);
+                    self.buf.load_imm64(10, m_u32 as u64);
+                    if m_u32 < 0x8000_0000 {
+                        self.buf.smull_reg(9, r0, 10);
+                    } else {
+                        self.buf.sxtw(9, r0);
+                        self.buf.mul_reg(true, 9, 9, 10);
+                    }
+                    self.buf.asr_imm64(9, 9, 32 + shift);
+                    self.buf.lsr_imm64(10, 9, 63);
+                    self.buf.add_reg(false, 9, 9, 10);
+                    self.buf.load_imm64(10, d as u64);
+                    self.buf.msub_reg(false, d_reg, 9, 10, r0);
                 } else {
-                    self.buf.sdiv_reg(is64, 11, r0, r1);
+                    let r0 = self.gpr_operand(ctx, &args[0], 9);
+                    let r1 = self.gpr_operand(ctx, &args[1], 10);
+                    self.buf.cbz(is64, r1, self.defect_div0);
+                    if is_unsigned {
+                        self.buf.udiv_reg(is64, 11, r0, r1);
+                    } else {
+                        self.buf.sdiv_reg(is64, 11, r0, r1);
+                    }
+                    self.buf.msub_reg(is64, d_reg, 11, r1, r0);
                 }
-                self.buf.msub_reg(is64, d_reg, 11, r1, r0);
             }
             PrimOp::Eq | PrimOp::Ne | PrimOp::Lt | PrimOp::Le | PrimOp::Gt | PrimOp::Ge => {
                 let cond = self.emit_cmp_flags(ctx, op, ty, args);

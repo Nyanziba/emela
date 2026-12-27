@@ -322,6 +322,250 @@ jobs:
             ()
           }
           """,
+              "bench_fib": r"""
+          fn fib(n: Int) -> Int {
+            if n <= 1 {
+              n
+            } else {
+              fib(n - 1) + fib(n - 2)
+            }
+          }
+
+          fn main() {
+            k = String.byte_size(String.join(["a", "b"], ""))
+            r = fib(34 + k)
+            _ = dbg("fib=#{r}")
+            ()
+          }
+          """,
+              "bench_tree": r"""
+          enum Tree {
+            Leaf(Int)
+            Node(Int, Tree, Tree)
+          }
+
+          fn build(depth: Int, seed: Int) -> Tree {
+            if depth <= 0 {
+              Leaf(seed)
+            } else {
+              next = seed * 1664525 + 1013904223
+              Node(seed % 97, build(depth - 1, next), build(depth - 1, next + 1))
+            }
+          }
+
+          fn sum_tree(t: Tree) -> Int {
+            t match {
+              Leaf(v) -> v
+              Node(v, l, r) -> v + sum_tree(l) + sum_tree(r)
+            }
+          }
+
+          fn main() {
+            k = String.byte_size(String.join(["a", "b"], ""))
+            t = build(15 + k, 1)
+            s = loop rep(i: 0, acc: 0) {
+              if i < 40 {
+                rep(i + 1, acc + sum_tree(t))
+              } else {
+                acc
+              }
+            }
+            _ = dbg("tree=#{s}")
+            ()
+          }
+          """,
+              "bench_pointcloud": r"""
+          import Std.Array.{Array}
+
+          fn gen_coord(n: Int, seed0: Int) -> List[Float] {
+            loop go(i: 0, s: seed0, acc: []) {
+              if i < n {
+                ns = s * 1664525 + 1013904223
+                v = Float.from_int((ns % 2000) - 1000) * 0.05
+                go(i + 1, ns, [v, ..acc])
+              } else {
+                acc
+              }
+            }
+          }
+
+          fn pc_transform_crop(xs: Array[Float], ys: Array[Float], zs: Array[Float], n: Int) -> Float {
+            loop go(i: 0, sx: 0.0, sy: 0.0, sz: 0.0, cnt: 0) {
+              if i < n {
+                x = Array.get(xs, i).or(0.0)
+                y = Array.get(ys, i).or(0.0)
+                z = Array.get(zs, i).or(0.0)
+                tx = 0.8660254 * x - 0.5 * y + 1.25
+                ty = 0.5 * x + 0.8660254 * y - 0.75
+                tz = z + 0.4
+                d2 = tx * tx + ty * ty + tz * tz
+                if d2 < 1225.0 {
+                  go(i + 1, sx + tx, sy + ty, sz + tz, cnt + 1)
+                } else {
+                  go(i + 1, sx, sy, sz, cnt)
+                }
+              } else {
+                sx + sy + sz + Float.from_int(cnt)
+              }
+            }
+          }
+
+          fn pc_voxel_hash(xs: Array[Float], ys: Array[Float], zs: Array[Float], n: Int) -> Int {
+            loop go(i: 0, h: 0) {
+              if i < n {
+                x = Array.get(xs, i).or(0.0)
+                y = Array.get(ys, i).or(0.0)
+                z = Array.get(zs, i).or(0.0)
+                vx = Float.floor(x * 4.0)
+                vy = Float.floor(y * 4.0)
+                vz = Float.floor(z * 4.0)
+                key = vx * 73856093 + vy * 19349663 + vz * 83492791
+                go(i + 1, Int.bit_xor(h * 31 + key, key))
+              } else {
+                h
+              }
+            }
+          }
+
+          fn main() {
+            n = 100000
+            xs = Array.from_list(gen_coord(n, 11))
+            ys = Array.from_list(gen_coord(n, 29))
+            zs = Array.from_list(gen_coord(n, 47))
+            c = loop rep(k: 0, acc: 0.0) {
+              if k < 40 {
+                rep(k + 1, acc + pc_transform_crop(xs, ys, zs, n))
+              } else {
+                acc
+              }
+            }
+            vh = loop rep(k: 0, acc: 0) {
+              if k < 20 {
+                rep(k + 1, acc + pc_voxel_hash(xs, ys, zs, n))
+              } else {
+                acc
+              }
+            }
+            _ = dbg("pc=#{Float.round(c)}:#{vh}")
+            ()
+          }
+          """,
+              "bench_transaction": r"""
+          import Std.Array.{Array}
+
+          enum TxOutcome {
+            Committed(Int, Int)
+            Rejected(Int)
+          }
+
+          fn gen_ints(n: Int, seed0: Int, modulus: Int) -> List[Int] {
+            loop go(i: 0, s: seed0, acc: []) {
+              if i < n {
+                ns = s * 1664525 + 1013904223
+                raw = ns % modulus
+                v = if raw < 0 { 0 - raw } else { raw }
+                go(i + 1, ns, [v, ..acc])
+              } else {
+                acc
+              }
+            }
+          }
+
+          fn eval_tx(balance: Int, amount: Int, risk_tier: Int) -> TxOutcome {
+            if amount <= 0 {
+              Rejected(1)
+            } else {
+              fee = if risk_tier == 0 {
+                amount / 100
+              } else if risk_tier == 1 {
+                (amount * 2) / 100 + 5
+              } else {
+                (amount * 3) / 100 + 15
+              }
+              total = amount + fee
+              if total > balance {
+                Rejected(2)
+              } else if total > 50000 {
+                Rejected(3)
+              } else {
+                Committed(balance - total, fee)
+              }
+            }
+          }
+
+          fn process_batch(
+            balances: Array[Int],
+            from_ids: Array[Int],
+            amounts: Array[Int],
+            tiers: Array[Int],
+            n_tx: Int,
+          ) -> Int {
+            loop go(i: 0, ok_cnt: 0, rej_cnt: 0, fee_sum: 0, audit: 0) {
+              if i < n_tx {
+                acct = Array.get(from_ids, i).or(0)
+                bal = Array.get(balances, acct).or(0)
+                amt = Array.get(amounts, i).or(0)
+                tier = Array.get(tiers, i).or(0)
+                eval_tx(bal, amt, tier) match {
+                  Committed(rem, fee) -> go(
+                    i + 1,
+                    ok_cnt + 1,
+                    rej_cnt,
+                    fee_sum + fee,
+                    Int.bit_xor(audit * 33 + rem, fee),
+                  )
+                  Rejected(code) -> go(
+                    i + 1,
+                    ok_cnt,
+                    rej_cnt + 1,
+                    fee_sum,
+                    Int.bit_xor(audit * 31 + code, i),
+                  )
+                }
+              } else {
+                ok_cnt * 1000003 + rej_cnt * 9176 + fee_sum + audit
+              }
+            }
+          }
+
+          fn main() {
+            balances = Array.from_list(gen_ints(1024, 7, 100000))
+            n_tx = 200000
+            from_ids = Array.from_list(gen_ints(n_tx, 13, 1024))
+            amounts = Array.from_list(gen_ints(n_tx, 37, 60000))
+            tiers = Array.from_list(gen_ints(n_tx, 71, 3))
+            r = loop rep(k: 0, acc: 0) {
+              if k < 10 {
+                rep(k + 1, acc + process_batch(balances, from_ids, amounts, tiers, n_tx))
+              } else {
+                acc
+              }
+            }
+            _ = dbg("tx=#{r}")
+            ()
+          }
+          """,
+              "bench_web_log": r"""
+          fn build_rows(n: Int) -> List[String] {
+            loop go(i: 0, acc: []) {
+              if i < n {
+                status = if i % 17 == 0 { 422 } else { 200 }
+                ms = (i * 37) % 250
+                row = "{\"id\":#{i},\"status\":#{status},\"ms\":#{ms}}"
+                go(i + 1, [row, ..acc])
+              } else {
+                acc
+              }
+            }
+          }
+
+          fn main() {
+            rows = build_rows(20000)
+            body = String.join(rows, "\n")
+            _ = dbg("web_bytes=#{String.byte_size(body)}")
+            ()
+          }
+          """,
           }
 
           header = f"### Benchmark ({runner} / {platform.machine()})"

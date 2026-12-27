@@ -233,6 +233,23 @@ impl AArch64Buf {
         self.emit(sf | 0x1AC0_2800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
     }
 
+    /// `SMULL Xd, Wn, Wm` (`SMADDL Xd, Wn, Wm, XZR`: signed 32x32->64 multiply).
+    pub fn smull_reg(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.emit(0x9B20_7C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
+    }
+
+    /// `ASR Xd, Xn, #shift` (`SBFM Xd, Xn, #shift, #63`, `0..=63`).
+    pub fn asr_imm64(&mut self, rd: u32, rn: u32, shift: u32) {
+        debug_assert!(shift < 64);
+        self.emit(0x9340_FC00 | ((shift & 63) << 16) | ((rn & 31) << 5) | (rd & 31));
+    }
+
+    /// `LSR Xd, Xn, #shift` (`UBFM Xd, Xn, #shift, #63`, `0..=63`).
+    pub fn lsr_imm64(&mut self, rd: u32, rn: u32, shift: u32) {
+        debug_assert!(shift < 64);
+        self.emit(0xD340_FC00 | ((shift & 63) << 16) | ((rn & 31) << 5) | (rd & 31));
+    }
+
     /// `LSL Xd, Xn, #shift` (`UBFM Xd, Xn, #(64-shift), #(63-shift)`, `1..=63`).
     pub fn lsl_imm64(&mut self, rd: u32, rn: u32, shift: u32) {
         debug_assert!((1..=63).contains(&shift));

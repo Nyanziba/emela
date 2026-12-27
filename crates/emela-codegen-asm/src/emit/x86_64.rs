@@ -138,7 +138,7 @@ pub(crate) fn emit_x86_64(
             e.buf.jmp(e.exit_helper);
             continue;
         }
-        e.emit_function(f);
+        e.emit_function(id, f);
     }
 
     if !e.errors.is_empty() {
@@ -1044,7 +1044,253 @@ impl<'a> X86Emitter<'a> {
         self.buf.ret();
     }
 
-    fn emit_function(&mut self, f: &Function) {
+    fn emit_inline_alloc(&mut self, bytes: u32) {
+        // Fast path (4 executed insns, zero `call`/`ret`): bump `r14` against `r15`, result in `rax`!
+        let aligned = (bytes + 7) & !7;
+        let slow_lbl = self.buf.new_label();
+        let done_lbl = self.buf.new_label();
+        self.buf.lea_rm_disp32(Reg::Rcx, Reg::R14, aligned as i32);
+        self.buf.cmp_rr(Reg::Rcx, Reg::R15);
+        self.buf.jcc(Cond::A, slow_lbl);
+        self.buf.mov_rr(Reg::Rax, Reg::R14);
+        self.buf.mov_rr(Reg::R14, Reg::Rcx);
+        self.buf.jmp(done_lbl);
+        self.buf.bind(slow_lbl);
+        self.buf.mov_imm32(Reg::Rdi, aligned);
+        self.buf.call(self.alloc_helper);
+        self.buf.bind(done_lbl);
+    }
+
+    fn emit_base_expr_into_rax(
+        &mut self,
+        f: &Function,
+        ctx: Option<&FnCtx>,
+        base: &super::BaseExpr,
+    ) {
+        match base {
+            super::BaseExpr::Param(idx) => {
+                if let Some(c) = ctx {
+                    self.load_var(c, f.params[*idx], Reg::Rax);
+                } else {
+                    self.buf.mov_rr(Reg::Rax, Reg::from_arg_idx(*idx));
+                }
+            }
+            super::BaseExpr::Const(c) => match c {
+                Const::Int(i) => self.buf.mov_imm64(Reg::Rax, (*i as i64) as u64),
+                Const::Int64(i) => self.buf.mov_imm64(Reg::Rax, *i as u64),
+                Const::Bool(b) => self.buf.mov_imm32(Reg::Rax, u32::from(*b)),
+                Const::Float(fv) => self.buf.mov_imm64(Reg::Rax, fv.to_bits()),
+                Const::String(s) => {
+                    let lbl = self.intern_string(s);
+                    self.buf.lea_rip_label(Reg::Rax, lbl);
+                }
+                Const::Unit => self.buf.mov_imm32(Reg::Rax, 0),
+            },
+            super::BaseExpr::ParamField {
+                param_idx,
+                field_idx,
+            } => {
+                let base_r = if let Some(c) = ctx {
+                    self.gpr_operand(c, &Operand::Var(f.params[*param_idx]), Reg::Rcx)
+                } else {
+                    Reg::from_arg_idx(*param_idx)
+                };
+                self.buf
+                    .mov_rm_disp32(Reg::Rax, base_r, ((*field_idx + 1) * 8) as i32);
+            }
+        }
+    }
+
+    fn emit_tco_guard_branch_if_rec(
+        &mut self,
+        f: &Function,
+        ctx: Option<&FnCtx>,
+        guard: &super::TailRecGuard,
+        rec_lbl: Label,
+    ) {
+        match guard {
+            super::TailRecGuard::IfCmp {
+                op,
+                ty,
+                args,
+                base_on_true,
+            } => {
+                let is64 = matches!(ty, PrimTy::I64 | PrimTy::U64);
+                let is_unsigned = matches!(ty, PrimTy::U8 | PrimTy::U32 | PrimTy::U64);
+                let load_arg = |this: &mut Self, opnd: &Operand, scratch: Reg| -> Reg {
+                    if let Some(c) = ctx {
+                        this.gpr_operand(c, opnd, scratch)
+                    } else if let Operand::Var(v) = opnd
+                        && let Some(idx) = f.params.iter().position(|&p| p == *v)
+                    {
+                        Reg::from_arg_idx(idx)
+                    } else {
+                        match opnd {
+                            Operand::Const(Const::Int(i)) => {
+                                this.buf.mov_imm64(scratch, (*i as i64) as u64)
+                            }
+                            Operand::Const(Const::Int64(i)) => {
+                                this.buf.mov_imm64(scratch, *i as u64)
+                            }
+                            Operand::Const(Const::Bool(b)) => {
+                                this.buf.mov_imm32(scratch, u32::from(*b))
+                            }
+                            Operand::Var(_)
+                            | Operand::Const(Const::Float(_) | Const::String(_) | Const::Unit) => {
+                                unreachable!()
+                            }
+                        }
+                        scratch
+                    }
+                };
+                let lhs = load_arg(self, &args[0], Reg::Rax);
+                if let Some(k) = imm32_const(&args[1]) {
+                    self.buf.cmp_r_imm32(is64, lhs, k);
+                } else {
+                    let rhs = load_arg(self, &args[1], Reg::Rcx);
+                    self.buf.cmp_rr_sized(is64, lhs, rhs);
+                }
+                let base_cond = match (op, is_unsigned) {
+                    (PrimOp::Eq, _) => Cond::E,
+                    (PrimOp::Ne, _) => Cond::Ne,
+                    (PrimOp::Lt, false) => Cond::L,
+                    (PrimOp::Le, false) => Cond::Le,
+                    (PrimOp::Gt, false) => Cond::G,
+                    (PrimOp::Ge, false) => Cond::Ge,
+                    (PrimOp::Lt, true) => Cond::B,
+                    (PrimOp::Le, true) => Cond::Be,
+                    (PrimOp::Gt, true) => Cond::A,
+                    (PrimOp::Ge, true) => Cond::Ae,
+                    (
+                        PrimOp::Add
+                        | PrimOp::Sub
+                        | PrimOp::Mul
+                        | PrimOp::Div
+                        | PrimOp::Rem
+                        | PrimOp::Neg
+                        | PrimOp::Not,
+                        _,
+                    ) => unreachable!(),
+                };
+                let rec_cond = if *base_on_true {
+                    base_cond.invert()
+                } else {
+                    base_cond
+                };
+                self.buf.jcc(rec_cond, rec_lbl);
+            }
+            super::TailRecGuard::SwitchTag {
+                param_idx,
+                rec_variant,
+            } => {
+                let base_r = if let Some(c) = ctx {
+                    self.gpr_operand(c, &Operand::Var(f.params[*param_idx]), Reg::Rcx)
+                } else {
+                    Reg::from_arg_idx(*param_idx)
+                };
+                self.buf.mov_rm_disp32(Reg::Rax, base_r, 0);
+                self.buf.cmp_r_imm32(false, Reg::Rax, *rec_variant as i32);
+                self.buf.jcc(Cond::E, rec_lbl);
+            }
+        }
+    }
+
+    fn emit_additive_tail_rec(
+        &mut self,
+        f: &Function,
+        tco: &super::AdditiveTailRec,
+        use_counts: FxHashMap<VarId, u32>,
+    ) {
+        // 1. Shrink-wrapped ZERO-FRAME fast base case BEFORE prologue!
+        let rec_entry = self.buf.new_label();
+        self.emit_tco_guard_branch_if_rec(f, None, &tco.guard, rec_entry);
+        self.emit_base_expr_into_rax(f, None, &tco.base_expr);
+        self.buf.ret();
+
+        // 2. Recursive path: minimal callee-saved footprint + accumulator in `rbx`!
+        self.buf.bind(rec_entry);
+        let acc_reg = Reg::Rbx;
+        let mut needed: Vec<VarId> = Vec::new();
+        for &p in &f.params {
+            needed.push(p);
+        }
+        for &sid in &tco.rec_prefix_stmts {
+            if let Stmt::Let { dst: Some(d), .. } = &f.stmts[sid]
+                && !needed.contains(d)
+            {
+                needed.push(*d);
+            }
+        }
+        let mut gprs = FxHashMap::default();
+        let mut saved_gprs = vec![acc_reg];
+        let extra_callee = [Reg::R12, Reg::R13];
+        for (i, &vid) in needed.iter().take(extra_callee.len()).enumerate() {
+            gprs.insert(vid, extra_callee[i]);
+            saved_gprs.push(extra_callee[i]);
+        }
+        let mut slots = FxHashMap::default();
+        let mut next_off: i32 = 8;
+        for &vid in &needed {
+            if !gprs.contains_key(&vid) {
+                slots.insert(vid, next_off);
+                next_off += 8;
+            }
+        }
+        let spill_bytes = (next_off - 8) as usize;
+        let saved_bytes = saved_gprs.len() * 8;
+        let total_below_rbp = (spill_bytes + saved_bytes + 15) & !15;
+        let frame_size = (total_below_rbp - saved_bytes) as u32;
+        let epilogue = self.buf.new_label();
+        let mut ctx = FnCtx {
+            slots,
+            gprs,
+            fprs: FxHashMap::default(),
+            saved_gprs,
+            frame_size,
+            blocks: FxHashMap::default(),
+            loops: Vec::new(),
+            epilogue,
+            use_counts,
+            uses_caller_saved_pins: false,
+            in_bounds_iv: None,
+            in_bounds_arrays: Vec::new(),
+        };
+
+        self.buf.push(Reg::Rbp);
+        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+        if ctx.frame_size > 0 {
+            self.buf.sub_rsp_imm32(ctx.frame_size);
+        }
+        for &reg in &ctx.saved_gprs {
+            self.buf.push(reg);
+        }
+        for (idx, &param_id) in f.params.iter().enumerate() {
+            self.store_var(&ctx, param_id, Reg::from_arg_idx(idx));
+        }
+        self.buf.mov_imm32(acc_reg, 0);
+
+        let is64 = matches!(tco.acc_ty, PrimTy::I64 | PrimTy::U64);
+        let loop_lbl = self.buf.new_label();
+        self.buf.bind(loop_lbl);
+        self.emit_stmt_slice(f, &mut ctx, &tco.rec_prefix_stmts);
+        let add_r = self.gpr_operand(&ctx, &tco.add_other, Reg::Rax);
+        self.buf.add_rr_sized(is64, acc_reg, add_r);
+        self.emit_recur_assigns(&ctx, &f.params, &tco.tail_args);
+        self.emit_tco_guard_branch_if_rec(f, Some(&ctx), &tco.guard, loop_lbl);
+
+        self.emit_base_expr_into_rax(f, Some(&ctx), &tco.base_expr);
+        self.buf.add_rr_sized(is64, Reg::Rax, acc_reg);
+
+        self.buf.bind(ctx.epilogue);
+        for &reg in ctx.saved_gprs.iter().rev() {
+            self.buf.pop(reg);
+        }
+        self.buf.mov_rr(Reg::Rsp, Reg::Rbp);
+        self.buf.pop(Reg::Rbp);
+        self.buf.ret();
+    }
+
+    fn emit_function(&mut self, fn_id: FnId, f: &Function) {
         let Some(body) = f.body else {
             return;
         };
@@ -1054,17 +1300,6 @@ impl<'a> X86Emitter<'a> {
                 format!(
                     "function `{}` suspends, which target `asm` does not support yet",
                     f.name
-                ),
-            ));
-            return;
-        }
-        if f.params.len() > 8 {
-            self.errors.push(AsmError::new(
-                AsmErrorKind::Unsupported,
-                format!(
-                    "function `{}` takes {} parameters (> 8), which target `asm` does not support yet",
-                    f.name,
-                    f.params.len()
                 ),
             ));
             return;
@@ -1079,6 +1314,11 @@ impl<'a> X86Emitter<'a> {
             *scores.entry(p).or_insert(0) += 4;
         }
         super::analyze_seq(f, body, 0, &mut def_depth, &mut scores, &mut use_counts);
+
+        if let Some(tco) = super::match_additive_tail_rec(f, fn_id, &use_counts) {
+            self.emit_additive_tail_rec(f, &tco, use_counts);
+            return;
+        }
 
         let mut coalesced = FxHashMap::default();
         super::collect_loop_coalescing(f, body, &use_counts, &mut coalesced);
@@ -1188,30 +1428,37 @@ impl<'a> X86Emitter<'a> {
             self.buf.push(reg);
         }
 
-        // Safely move incoming arguments into their target registers/slots (avoiding clobbering
-        // unread arg registers when leaf functions pin caller-saved `r8, r9, r10, rsi, rdi`!).
+        // Safely move incoming register arguments (0..8) into their target registers/slots
+        // (avoiding clobbering unread arg registers when leaf functions pin caller-saved regs!),
+        // then load any stack-passed arguments (8..) from `[rbp + 16 + (idx - 8)*8]`.
+        let reg_count = f.params.len().min(8);
         let has_param_alias = ctx.uses_caller_saved_pins
-            && f.params.iter().enumerate().any(|(i, &pid)| {
+            && f.params[..reg_count].iter().enumerate().any(|(i, &pid)| {
                 ctx.gprs.get(&pid).is_some_and(|&dst_r| {
-                    ((i + 1)..f.params.len()).any(|j| Reg::from_arg_idx(j) == dst_r)
+                    ((i + 1)..reg_count).any(|j| Reg::from_arg_idx(j) == dst_r)
                 })
             });
         if has_param_alias {
-            let tmp_bytes = (((f.params.len() * 8) + 15) & !15) as u32;
+            let tmp_bytes = (((reg_count * 8) + 15) & !15) as u32;
             self.buf.sub_rsp_imm32(tmp_bytes);
-            for i in 0..f.params.len() {
+            for i in 0..reg_count {
                 self.buf
                     .mov_mr_disp32(Reg::Rsp, (i * 8) as i32, Reg::from_arg_idx(i));
             }
-            for (i, &param_id) in f.params.iter().enumerate() {
+            for (i, &param_id) in f.params[..reg_count].iter().enumerate() {
                 self.buf.mov_rm_disp32(Reg::Rax, Reg::Rsp, (i * 8) as i32);
                 self.store_var(&ctx, param_id, Reg::Rax);
             }
             self.buf.add_rsp_imm32(tmp_bytes);
         } else {
-            for (idx, &param_id) in f.params.iter().enumerate() {
+            for (idx, &param_id) in f.params[..reg_count].iter().enumerate() {
                 self.store_var(&ctx, param_id, Reg::from_arg_idx(idx));
             }
+        }
+        for (k, &param_id) in f.params[reg_count..].iter().enumerate() {
+            self.buf
+                .mov_rm_disp32(Reg::Rax, Reg::Rbp, (16 + k * 8) as i32);
+            self.store_var(&ctx, param_id, Reg::Rax);
         }
 
         self.emit_seq(f, &mut ctx, body, None);
@@ -1837,6 +2084,70 @@ impl<'a> X86Emitter<'a> {
                     self.buf.bind(exit_lbl);
                     self.emit_seq(f, ctx, cl.exit_seq, cl.if_dst);
                     self.emit_term(f, ctx, *body, *dst);
+                } else if let Some(bl) =
+                    super::match_branching_array_loop(f, vars, *body, &ctx.use_counts)
+                {
+                    let exit_lbl = self.buf.new_label();
+                    let slow_lbl = self.buf.new_label();
+                    let fast_hdr = self.buf.new_label();
+                    let done_lbl = self.buf.new_label();
+
+                    let entry_cond = self.emit_cmp_flags(ctx, bl.cmp_op, bl.cmp_ty, &bl.cmp_args);
+                    let continue_cond = if bl.continue_on_true {
+                        entry_cond
+                    } else {
+                        entry_cond.invert()
+                    };
+                    self.buf.jcc(continue_cond.invert(), exit_lbl);
+
+                    let iv_r = self.gpr_operand(ctx, &Operand::Var(bl.iv), Reg::Rax);
+                    self.buf.cmp_r_imm32(false, iv_r, 0);
+                    self.buf.jcc(Cond::L, slow_lbl);
+                    self.load_operand(ctx, &bl.limit, Reg::Rcx);
+                    self.buf.movsxd(Reg::Rcx, Reg::Rcx);
+                    for &arr in &bl.hoisted_arrays {
+                        let arr_r = self.gpr_operand(ctx, &Operand::Var(arr), Reg::Rax);
+                        self.buf.mov_rm_disp32(Reg::Rdx, arr_r, 0);
+                        self.buf.cmp_rr(Reg::Rcx, Reg::Rdx);
+                        self.buf.jcc(Cond::G, slow_lbl);
+                    }
+
+                    if let Some(&piv) = ctx.gprs.get(&bl.iv) {
+                        self.buf.movsxd(piv, piv);
+                    }
+                    let prev_iv = ctx.in_bounds_iv.replace(bl.iv);
+                    let prev_arrays =
+                        std::mem::replace(&mut ctx.in_bounds_arrays, bl.hoisted_arrays);
+
+                    self.buf.bind(fast_hdr);
+                    let loop_check = self.buf.new_label();
+                    ctx.loops.push((loop_check, vars.clone()));
+                    self.emit_seq(f, ctx, bl.cont_seq, bl.if_dst);
+                    ctx.loops.pop();
+                    self.buf.jmp(done_lbl);
+                    self.buf.bind(loop_check);
+                    let bot_cond = self.emit_cmp_flags(ctx, bl.cmp_op, bl.cmp_ty, &bl.cmp_args);
+                    let bot_cont = if bl.continue_on_true {
+                        bot_cond
+                    } else {
+                        bot_cond.invert()
+                    };
+                    self.buf.jcc(bot_cont, fast_hdr);
+                    self.buf.jmp(exit_lbl);
+
+                    ctx.in_bounds_iv = prev_iv;
+                    ctx.in_bounds_arrays = prev_arrays;
+
+                    self.buf.bind(slow_lbl);
+                    ctx.loops.push((slow_lbl, vars.clone()));
+                    self.emit_seq(f, ctx, *body, *dst);
+                    ctx.loops.pop();
+                    self.buf.jmp(done_lbl);
+
+                    self.buf.bind(exit_lbl);
+                    self.emit_seq(f, ctx, bl.exit_seq, bl.if_dst);
+                    self.emit_term(f, ctx, *body, *dst);
+                    self.buf.bind(done_lbl);
                 } else {
                     let hdr_lbl = self.buf.new_label();
                     self.buf.bind(hdr_lbl);
@@ -1892,41 +2203,47 @@ impl<'a> X86Emitter<'a> {
                 }
                 match callee {
                     Callee::Direct(target_id) => {
-                        if args.len() > 8 {
-                            self.errors.push(AsmError::new(
-                                AsmErrorKind::Unsupported,
-                                format!("call with {} args (> 8) in `{}`", args.len(), f.name),
-                            ));
-                            return;
+                        let extra = args.len().saturating_sub(8);
+                        let stack_bytes = (((extra * 8) + 15) & !15) as u32;
+                        if stack_bytes > 0 {
+                            self.buf.sub_rsp_imm32(stack_bytes);
+                            for (k, arg) in args[8..].iter().enumerate() {
+                                self.load_operand(ctx, arg, Reg::Rax);
+                                self.buf.mov_mr_disp32(Reg::Rsp, (k * 8) as i32, Reg::Rax);
+                            }
                         }
-                        for (i, arg) in args.iter().enumerate() {
+                        for (i, arg) in args.iter().take(8).enumerate() {
                             self.load_operand(ctx, arg, Reg::from_arg_idx(i));
                         }
                         let lbl = self.fn_labels[target_id];
                         self.buf.call(lbl);
+                        if stack_bytes > 0 {
+                            self.buf.add_rsp_imm32(stack_bytes);
+                        }
                         if let Some(d) = dst {
                             self.store_var(ctx, d, Reg::Rax);
                         }
                     }
                     Callee::Indirect(cls_var) => {
-                        if args.len() > 7 {
-                            self.errors.push(AsmError::new(
-                                AsmErrorKind::Unsupported,
-                                format!(
-                                    "closure call with {} args (> 7) in `{}`",
-                                    args.len(),
-                                    f.name
-                                ),
-                            ));
-                            return;
+                        let extra = args.len().saturating_sub(7);
+                        let stack_bytes = (((extra * 8) + 15) & !15) as u32;
+                        if stack_bytes > 0 {
+                            self.buf.sub_rsp_imm32(stack_bytes);
+                            for (k, arg) in args[7..].iter().enumerate() {
+                                self.load_operand(ctx, arg, Reg::Rax);
+                                self.buf.mov_mr_disp32(Reg::Rsp, (k * 8) as i32, Reg::Rax);
+                            }
                         }
                         self.load_var(ctx, *cls_var, Reg::from_arg_idx(0));
-                        for (i, arg) in args.iter().enumerate() {
+                        for (i, arg) in args.iter().take(7).enumerate() {
                             self.load_operand(ctx, arg, Reg::from_arg_idx(i + 1));
                         }
                         // Closure object layout: [fn_ptr, capture_0, capture_1, ...]
                         self.buf.mov_rm_disp32(Reg::Rax, Reg::Rdi, 0);
                         self.buf.call_r(Reg::Rax);
+                        if stack_bytes > 0 {
+                            self.buf.add_rsp_imm32(stack_bytes);
+                        }
                         if let Some(d) = dst {
                             self.store_var(ctx, d, Reg::Rax);
                         }
@@ -2009,16 +2326,15 @@ impl<'a> X86Emitter<'a> {
                     } else {
                         // Heap enum/record object: [u64 tag, field_0, field_1, ...]
                         let bytes = ((1 + args.len()) * 8) as u32;
-                        self.buf.mov_imm32(Reg::Rdi, bytes);
-                        self.buf.call(self.alloc_helper);
+                        self.emit_inline_alloc(bytes);
                         self.store_var(ctx, d, Reg::Rax);
                         self.buf.mov_imm64(Reg::Rcx, ctor.variant as u64);
                         self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::Rcx);
                         for (i, arg) in args.iter().enumerate() {
                             self.load_operand(ctx, arg, Reg::Rax);
-                            self.load_var(ctx, d, Reg::Rcx);
+                            let obj_r = self.gpr_operand(ctx, &Operand::Var(d), Reg::Rcx);
                             self.buf
-                                .mov_mr_disp32(Reg::Rcx, ((i + 1) * 8) as i32, Reg::Rax);
+                                .mov_mr_disp32(obj_r, ((i + 1) * 8) as i32, Reg::Rax);
                         }
                     }
                 }
@@ -2053,13 +2369,12 @@ impl<'a> X86Emitter<'a> {
                         self.store_var(ctx, d, Reg::Rax);
                     } else {
                         let bytes = (elems.len() * 8) as u32;
-                        self.buf.mov_imm32(Reg::Rdi, bytes);
-                        self.buf.call(self.alloc_helper);
+                        self.emit_inline_alloc(bytes);
                         self.store_var(ctx, d, Reg::Rax);
                         for (i, elem) in elems.iter().enumerate() {
                             self.load_operand(ctx, elem, Reg::Rax);
-                            self.load_var(ctx, d, Reg::Rcx);
-                            self.buf.mov_mr_disp32(Reg::Rcx, (i * 8) as i32, Reg::Rax);
+                            let obj_r = self.gpr_operand(ctx, &Operand::Var(d), Reg::Rcx);
+                            self.buf.mov_mr_disp32(obj_r, (i * 8) as i32, Reg::Rax);
                         }
                     }
                 }
@@ -2082,8 +2397,7 @@ impl<'a> X86Emitter<'a> {
                     }
                     self.store_var(ctx, d, Reg::Rax);
                     for elem in elems.iter().rev() {
-                        self.buf.mov_imm32(Reg::Rdi, 16);
-                        self.buf.call(self.alloc_helper);
+                        self.emit_inline_alloc(16);
                         self.buf.mov_rr(Reg::R11, Reg::Rax);
                         self.load_operand(ctx, elem, Reg::Rax);
                         self.load_var(ctx, d, Reg::Rcx);
@@ -2302,6 +2616,30 @@ impl<'a> X86Emitter<'a> {
                 }
             }
             PrimOp::Div | PrimOp::Rem => {
+                if ty == PrimTy::I32
+                    && let Operand::Const(Const::Int(d)) = args[1]
+                    && d >= 2
+                {
+                    let (m_u32, shift) = super::magic_u32_for_signed_div32(d);
+                    let lhs = self.gpr_operand(ctx, &args[0], Reg::Rax);
+                    self.buf.movsxd(Reg::Rax, lhs);
+                    self.buf.mov_imm32(Reg::Rcx, m_u32);
+                    self.buf.imul_rr(Reg::Rax, Reg::Rcx);
+                    self.buf.sar_imm(true, Reg::Rax, (32 + shift) as u8);
+                    self.buf.mov_rr(Reg::Rdx, Reg::Rax);
+                    self.buf.shr_imm(true, Reg::Rdx, 63);
+                    self.buf.add_rr_sized(false, Reg::Rax, Reg::Rdx);
+                    if op == PrimOp::Rem {
+                        self.buf.mov_imm32(Reg::Rcx, d as u32);
+                        self.buf.imul_rr_sized(false, Reg::Rcx, Reg::Rax);
+                        self.load_operand(ctx, &args[0], Reg::Rax);
+                        self.buf.sub_rr_sized(false, Reg::Rax, Reg::Rcx);
+                    }
+                    if let Some(dv) = dst {
+                        self.store_var(ctx, dv, Reg::Rax);
+                    }
+                    return;
+                }
                 self.load_operand(ctx, &args[0], Reg::Rax);
                 self.load_operand(ctx, &args[1], Reg::Rcx);
                 // Guard division by zero -> defect (exit 101)
