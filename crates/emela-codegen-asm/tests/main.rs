@@ -609,6 +609,7 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
     a64.lslv_reg(true, 0, 1, 2);
     a64.lsrv_reg(false, 0, 1, 2);
     a64.asrv_reg(true, 0, 1, 2);
+    a64.lsl_imm64(3, 4, 3);
     a64.sxtw(0, 1);
     a64.uxtw(2, 3);
     a64.and_u8_mask(0, 1);
@@ -628,6 +629,8 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
     a64.strb_uoff(0, 1, 3);
     a64.strb_reg(2, 3, 4);
     a64.ldrb_reg(5, 6, 7);
+    a64.ldr_reg_lsl3(0, 1, 2);
+    a64.str_reg_lsl3(3, 4, 5);
     a64.fmov_d_from_x(0, 1);
     a64.fmov_x_from_d(2, 3);
     a64.fadd_d(0, 1, 2);
@@ -678,6 +681,7 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
   lsl x0, x1, x2
   lsr w0, w1, w2
   asr x0, x1, x2
+  lsl x3, x4, #3
   sxtw x0, w1
   mov w2, w3
   and w0, w1, #0xff
@@ -697,6 +701,8 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
   strb w0, [x1, #3]
   strb w2, [x3, x4]
   ldrb w5, [x6, x7]
+  ldr x0, [x1, x2, lsl #3]
+  str x3, [x4, x5, lsl #3]
   fmov d0, x1
   fmov x2, d3
   fadd d0, d1, d2
@@ -785,6 +791,8 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
     x64.mov_mr8_disp0(Reg::R9, Reg::R10);
     x64.mov_mr8_indexed(Reg::Rdi, Reg::Rcx, Reg::R11);
     x64.movzx_rm8_indexed(Reg::Rdx, Reg::R9, Reg::Rcx);
+    x64.mov_rm_indexed8(Reg::Rax, Reg::R9, Reg::R10);
+    x64.mov_mr_indexed8(Reg::Rdi, Reg::Rcx, Reg::R8);
     x64.add_rr(Reg::Rax, Reg::Rcx);
     x64.add_rr_sized(false, Reg::R8, Reg::R9);
     x64.sub_rr(Reg::Rdx, Reg::Rsi);
@@ -808,6 +816,7 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
     x64.shr_cl(false, Reg::Rdx);
     x64.sar_cl(true, Reg::R8);
     x64.sar_imm(true, Reg::Rax, 63);
+    x64.shl_imm(true, Reg::Rcx, 3);
     x64.cmp_rr(Reg::Rax, Reg::Rcx);
     x64.cmp_rr_sized(false, Reg::R8, Reg::R9);
     x64.cmp_r_imm32(true, Reg::Rcx, 0x1234);
@@ -855,6 +864,8 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
   mov byte ptr [r9], r10b
   mov byte ptr [rdi + rcx], r11b
   movzx rdx, byte ptr [r9 + rcx]
+  mov rax, qword ptr [r9 + r10*8]
+  mov qword ptr [rdi + rcx*8], r8
   add rax, rcx
   add r8d, r9d
   sub rdx, rsi
@@ -878,6 +889,7 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
   shr edx, cl
   sar r8, cl
   sar rax, 63
+  shl rcx, 3
   cmp rax, rcx
   cmp r8d, r9d
   cmp rcx, 0x1234

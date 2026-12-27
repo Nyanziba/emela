@@ -38,6 +38,7 @@ struct AArch64Emitter<'a> {
     defect_div0: Label,
     defect_shift: Label,
     defect_float_range: Label,
+    defect_array_bounds: Label,
     defect_str_helper: Label,
     write_stderr_helper: Label,
     write_stdout_helper: Label,
@@ -46,6 +47,14 @@ struct AArch64Emitter<'a> {
     int_to_str_helper: Label,
     uint_to_str_helper: Label,
     concat2_helper: Label,
+    string_join_helper: Label,
+    array_from_list_helper: Label,
+    array_to_list_helper: Label,
+    array_get_helper: Label,
+    array_set_helper: Label,
+    array_slice_helper: Label,
+    array_concat_helper: Label,
+    array_map_range_helper: Label,
     errors: Vec<AsmError>,
 }
 
@@ -154,6 +163,7 @@ impl<'a> AArch64Emitter<'a> {
         let defect_div0 = buf.new_label();
         let defect_shift = buf.new_label();
         let defect_float_range = buf.new_label();
+        let defect_array_bounds = buf.new_label();
         let defect_str_helper = buf.new_label();
         let write_stderr_helper = buf.new_label();
         let write_stdout_helper = buf.new_label();
@@ -162,6 +172,14 @@ impl<'a> AArch64Emitter<'a> {
         let int_to_str_helper = buf.new_label();
         let uint_to_str_helper = buf.new_label();
         let concat2_helper = buf.new_label();
+        let string_join_helper = buf.new_label();
+        let array_from_list_helper = buf.new_label();
+        let array_to_list_helper = buf.new_label();
+        let array_get_helper = buf.new_label();
+        let array_set_helper = buf.new_label();
+        let array_slice_helper = buf.new_label();
+        let array_concat_helper = buf.new_label();
+        let array_map_range_helper = buf.new_label();
         Self {
             m,
             platform,
@@ -171,6 +189,7 @@ impl<'a> AArch64Emitter<'a> {
             defect_div0,
             defect_shift,
             defect_float_range,
+            defect_array_bounds,
             defect_str_helper,
             write_stderr_helper,
             write_stdout_helper,
@@ -179,6 +198,14 @@ impl<'a> AArch64Emitter<'a> {
             int_to_str_helper,
             uint_to_str_helper,
             concat2_helper,
+            string_join_helper,
+            array_from_list_helper,
+            array_to_list_helper,
+            array_get_helper,
+            array_set_helper,
+            array_slice_helper,
+            array_concat_helper,
+            array_map_range_helper,
             errors: Vec::new(),
         }
     }
@@ -332,6 +359,11 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.adr(0, float_msg);
         self.buf.b(self.defect_str_helper);
 
+        let arr_msg = self.intern_string("array index out of range");
+        self.buf.bind(self.defect_array_bounds);
+        self.buf.adr(0, arr_msg);
+        self.buf.b(self.defect_str_helper);
+
         // _em_alloc(x0 = byte_size) -> x0 = anonymous RW mmap region
         self.buf.bind(self.alloc_helper);
         // mmap(addr=0, len=x0, prot=3 (R|W), flags=MAP_PRIVATE|MAP_ANON, fd=-1, offset=0)
@@ -469,6 +501,362 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.add_imm64(12, 12, 1);
         self.buf.b(c2);
         self.buf.bind(c2_end);
+        self.buf.ldp_post(21, 22, 31, 16);
+        self.buf.ldp_post(19, 20, 31, 16);
+        self.buf.ldp_post(29, 30, 31, 16);
+        self.buf.ret();
+
+        // Static rodata Option::None object ([tag = 1u64])
+        let option_none = self.buf.add_rodata(1u64.to_le_bytes().to_vec());
+
+        // _em_string_join(x0 = List[String], x1 = sep_str) -> x0 = String
+        self.buf.bind(self.string_join_helper);
+        self.buf.stp_pre(29, 30, 31, -16);
+        self.buf.stp_pre(19, 20, 31, -16);
+        self.buf.stp_pre(21, 22, 31, -16);
+        self.buf.mov_reg(19, 0); // parts
+        self.buf.mov_reg(20, 1); // sep
+        self.buf.movz(21, 0, 0); // total_bytes
+        self.buf.movz(22, 0, 0); // count
+        self.buf.mov_reg(9, 19);
+        let sj_p1 = self.buf.new_label();
+        let sj_p1_done = self.buf.new_label();
+        self.buf.bind(sj_p1);
+        self.buf.cbz(true, 9, sj_p1_done);
+        self.buf.ldr_uoff64(10, 9, 0); // part str
+        self.buf.ldr_uoff64(11, 10, 0); // part len
+        self.buf.add_reg(true, 21, 21, 11);
+        self.buf.add_imm64(22, 22, 1);
+        self.buf.ldr_uoff64(9, 9, 8);
+        self.buf.b(sj_p1);
+        self.buf.bind(sj_p1_done);
+        let sj_no_sep = self.buf.new_label();
+        self.buf.cmp_imm(true, 22, 1);
+        self.buf.b_cond(Cond::Le, sj_no_sep);
+        self.buf.sub_imm64(9, 22, 1);
+        self.buf.ldr_uoff64(10, 20, 0); // sep.len
+        self.buf.mul_reg(true, 9, 9, 10);
+        self.buf.add_reg(true, 21, 21, 9);
+        self.buf.bind(sj_no_sep);
+        self.buf.add_imm64(0, 21, 16);
+        self.buf.bl(self.alloc_helper);
+        self.buf.str_uoff64(21, 0, 0);
+        // Copy pass: x9 = cursor in parts, x10 = dst byte ptr, x11 = index
+        self.buf.mov_reg(9, 19);
+        self.buf.add_imm64(10, 0, 8);
+        self.buf.movz(11, 0, 0);
+        let sj_p2 = self.buf.new_label();
+        let sj_p2_done = self.buf.new_label();
+        self.buf.bind(sj_p2);
+        self.buf.cbz(true, 9, sj_p2_done);
+        // If x11 != 0, copy sep bytes
+        let sj_skip_sep = self.buf.new_label();
+        self.buf.cbz(true, 11, sj_skip_sep);
+        self.buf.ldr_uoff64(12, 20, 0); // sep.len
+        self.buf.add_imm64(13, 20, 8); // sep.bytes
+        self.buf.movz(14, 0, 0);
+        let sj_sep_cp = self.buf.new_label();
+        let sj_sep_done = self.buf.new_label();
+        self.buf.bind(sj_sep_cp);
+        self.buf.cmp_reg(true, 14, 12);
+        self.buf.b_cond(Cond::Ge, sj_sep_done);
+        self.buf.ldrb_reg(15, 13, 14);
+        self.buf.strb_reg(15, 10, 14);
+        self.buf.add_imm64(14, 14, 1);
+        self.buf.b(sj_sep_cp);
+        self.buf.bind(sj_sep_done);
+        self.buf.add_reg(true, 10, 10, 12);
+        self.buf.bind(sj_skip_sep);
+        // Copy part bytes
+        self.buf.ldr_uoff64(13, 9, 0); // part str
+        self.buf.ldr_uoff64(12, 13, 0); // part.len
+        self.buf.add_imm64(13, 13, 8); // part.bytes
+        self.buf.movz(14, 0, 0);
+        let sj_part_cp = self.buf.new_label();
+        let sj_part_done = self.buf.new_label();
+        self.buf.bind(sj_part_cp);
+        self.buf.cmp_reg(true, 14, 12);
+        self.buf.b_cond(Cond::Ge, sj_part_done);
+        self.buf.ldrb_reg(15, 13, 14);
+        self.buf.strb_reg(15, 10, 14);
+        self.buf.add_imm64(14, 14, 1);
+        self.buf.b(sj_part_cp);
+        self.buf.bind(sj_part_done);
+        self.buf.add_reg(true, 10, 10, 12);
+        self.buf.add_imm64(11, 11, 1);
+        self.buf.ldr_uoff64(9, 9, 8);
+        self.buf.b(sj_p2);
+        self.buf.bind(sj_p2_done);
+        self.buf.movz(15, 0, 0);
+        self.buf.strb_uoff(15, 10, 0);
+        self.buf.ldp_post(21, 22, 31, 16);
+        self.buf.ldp_post(19, 20, 31, 16);
+        self.buf.ldp_post(29, 30, 31, 16);
+        self.buf.ret();
+
+        // _em_array_from_list(x0 = List[A]) -> x0 = Array[A] ([u64 len, elem_0..])
+        self.buf.bind(self.array_from_list_helper);
+        self.buf.stp_pre(29, 30, 31, -16);
+        self.buf.stp_pre(19, 20, 31, -16);
+        self.buf.mov_reg(19, 0);
+        self.buf.movz(20, 0, 0); // len
+        self.buf.mov_reg(9, 19);
+        let afl_cnt = self.buf.new_label();
+        let afl_cnt_done = self.buf.new_label();
+        self.buf.bind(afl_cnt);
+        self.buf.cbz(true, 9, afl_cnt_done);
+        self.buf.add_imm64(20, 20, 1);
+        self.buf.ldr_uoff64(9, 9, 8);
+        self.buf.b(afl_cnt);
+        self.buf.bind(afl_cnt_done);
+        self.buf.add_imm64(0, 20, 1);
+        self.buf.lsl_imm64(0, 0, 3);
+        self.buf.bl(self.alloc_helper);
+        self.buf.str_uoff64(20, 0, 0);
+        self.buf.mov_reg(9, 19);
+        self.buf.movz(10, 1, 0);
+        let afl_cp = self.buf.new_label();
+        let afl_cp_done = self.buf.new_label();
+        self.buf.bind(afl_cp);
+        self.buf.cbz(true, 9, afl_cp_done);
+        self.buf.ldr_uoff64(11, 9, 0);
+        self.buf.str_reg_lsl3(11, 0, 10);
+        self.buf.add_imm64(10, 10, 1);
+        self.buf.ldr_uoff64(9, 9, 8);
+        self.buf.b(afl_cp);
+        self.buf.bind(afl_cp_done);
+        self.buf.ldp_post(19, 20, 31, 16);
+        self.buf.ldp_post(29, 30, 31, 16);
+        self.buf.ret();
+
+        // _em_array_to_list(x0 = Array[A]) -> x0 = List[A]
+        self.buf.bind(self.array_to_list_helper);
+        self.buf.stp_pre(29, 30, 31, -16);
+        self.buf.stp_pre(19, 20, 31, -16);
+        self.buf.stp_pre(21, 22, 31, -16);
+        self.buf.mov_reg(19, 0); // arr
+        self.buf.ldr_uoff64(20, 19, 0); // idx = len
+        self.buf.movz(21, 0, 0); // list = NULL
+        let atl_lp = self.buf.new_label();
+        let atl_done = self.buf.new_label();
+        self.buf.bind(atl_lp);
+        self.buf.cbz(true, 20, atl_done);
+        self.buf.movz(0, 16, 0);
+        self.buf.bl(self.alloc_helper);
+        self.buf.ldr_reg_lsl3(9, 19, 20);
+        self.buf.str_uoff64(9, 0, 0);
+        self.buf.str_uoff64(21, 0, 8);
+        self.buf.mov_reg(21, 0);
+        self.buf.sub_imm64(20, 20, 1);
+        self.buf.b(atl_lp);
+        self.buf.bind(atl_done);
+        self.buf.mov_reg(0, 21);
+        self.buf.ldp_post(21, 22, 31, 16);
+        self.buf.ldp_post(19, 20, 31, 16);
+        self.buf.ldp_post(29, 30, 31, 16);
+        self.buf.ret();
+
+        // _em_array_get(x0 = Array[A], x1 = i32 index) -> x0 = Option[A]
+        self.buf.bind(self.array_get_helper);
+        self.buf.sxtw(1, 1);
+        self.buf.ldr_uoff64(9, 0, 0); // len
+        let ag_oob = self.buf.new_label();
+        self.buf.cmp_reg(true, 1, 9);
+        self.buf.b_cond(Cond::Cs, ag_oob); // unsigned >= covers < 0 and >= len
+        self.buf.stp_pre(29, 30, 31, -16);
+        self.buf.stp_pre(19, 20, 31, -16);
+        self.buf.add_imm64(10, 1, 1);
+        self.buf.ldr_reg_lsl3(19, 0, 10);
+        self.buf.movz(0, 16, 0);
+        self.buf.bl(self.alloc_helper);
+        self.buf.movz(9, 0, 0); // Some tag = 0
+        self.buf.str_uoff64(9, 0, 0);
+        self.buf.str_uoff64(19, 0, 8);
+        self.buf.ldp_post(19, 20, 31, 16);
+        self.buf.ldp_post(29, 30, 31, 16);
+        self.buf.ret();
+        self.buf.bind(ag_oob);
+        self.buf.adr(0, option_none);
+        self.buf.ret();
+
+        // _em_array_set(x0 = Array[A], x1 = i32 index, x2 = value) -> x0 = Array[A]
+        self.buf.bind(self.array_set_helper);
+        self.buf.sxtw(1, 1);
+        self.buf.ldr_uoff64(9, 0, 0);
+        self.buf.cmp_reg(true, 1, 9);
+        self.buf.b_cond(Cond::Cs, self.defect_array_bounds);
+        self.buf.stp_pre(29, 30, 31, -16);
+        self.buf.stp_pre(19, 20, 31, -16);
+        self.buf.stp_pre(21, 22, 31, -16);
+        self.buf.mov_reg(19, 0); // old arr
+        self.buf.mov_reg(20, 1); // index
+        self.buf.mov_reg(21, 2); // value
+        self.buf.ldr_uoff64(22, 19, 0); // len
+        self.buf.add_imm64(0, 22, 1);
+        self.buf.lsl_imm64(0, 0, 3);
+        self.buf.bl(self.alloc_helper);
+        self.buf.movz(10, 0, 0);
+        let aset_cp = self.buf.new_label();
+        let aset_cp_done = self.buf.new_label();
+        self.buf.bind(aset_cp);
+        self.buf.cmp_reg(true, 10, 22);
+        self.buf.b_cond(Cond::Gt, aset_cp_done);
+        self.buf.ldr_reg_lsl3(11, 19, 10);
+        self.buf.str_reg_lsl3(11, 0, 10);
+        self.buf.add_imm64(10, 10, 1);
+        self.buf.b(aset_cp);
+        self.buf.bind(aset_cp_done);
+        self.buf.add_imm64(10, 20, 1);
+        self.buf.str_reg_lsl3(21, 0, 10);
+        self.buf.ldp_post(21, 22, 31, 16);
+        self.buf.ldp_post(19, 20, 31, 16);
+        self.buf.ldp_post(29, 30, 31, 16);
+        self.buf.ret();
+
+        // _em_array_slice(x0 = Array[A], x1 = i32 from, x2 = i32 to) -> x0 = Array[A]
+        self.buf.bind(self.array_slice_helper);
+        self.buf.stp_pre(29, 30, 31, -16);
+        self.buf.stp_pre(19, 20, 31, -16);
+        self.buf.stp_pre(21, 22, 31, -16);
+        self.buf.mov_reg(19, 0); // arr
+        self.buf.ldr_uoff64(9, 19, 0); // n
+        self.buf.sxtw(20, 1); // from
+        self.buf.sxtw(21, 2); // to
+        let f_ge0 = self.buf.new_label();
+        self.buf.cmp_imm(true, 20, 0);
+        self.buf.b_cond(Cond::Ge, f_ge0);
+        self.buf.movz(20, 0, 0);
+        self.buf.bind(f_ge0);
+        let f_len = self.buf.new_label();
+        self.buf.cmp_reg(true, 20, 9);
+        self.buf.b_cond(Cond::Le, f_len);
+        self.buf.mov_reg(20, 9);
+        self.buf.bind(f_len);
+        let t_ge0 = self.buf.new_label();
+        self.buf.cmp_imm(true, 21, 0);
+        self.buf.b_cond(Cond::Ge, t_ge0);
+        self.buf.movz(21, 0, 0);
+        self.buf.bind(t_ge0);
+        let t_len = self.buf.new_label();
+        self.buf.cmp_reg(true, 21, 9);
+        self.buf.b_cond(Cond::Le, t_len);
+        self.buf.mov_reg(21, 9);
+        self.buf.bind(t_len);
+        self.buf.sub_reg(true, 22, 21, 20);
+        let cnt_ok = self.buf.new_label();
+        self.buf.cmp_imm(true, 22, 0);
+        self.buf.b_cond(Cond::Ge, cnt_ok);
+        self.buf.movz(22, 0, 0);
+        self.buf.bind(cnt_ok);
+        self.buf.add_imm64(0, 22, 1);
+        self.buf.lsl_imm64(0, 0, 3);
+        self.buf.bl(self.alloc_helper);
+        self.buf.str_uoff64(22, 0, 0);
+        self.buf.movz(10, 0, 0);
+        let sl_cp = self.buf.new_label();
+        let sl_done = self.buf.new_label();
+        self.buf.bind(sl_cp);
+        self.buf.cmp_reg(true, 10, 22);
+        self.buf.b_cond(Cond::Ge, sl_done);
+        self.buf.add_reg(true, 11, 20, 10);
+        self.buf.add_imm64(11, 11, 1);
+        self.buf.ldr_reg_lsl3(12, 19, 11);
+        self.buf.add_imm64(13, 10, 1);
+        self.buf.str_reg_lsl3(12, 0, 13);
+        self.buf.add_imm64(10, 10, 1);
+        self.buf.b(sl_cp);
+        self.buf.bind(sl_done);
+        self.buf.ldp_post(21, 22, 31, 16);
+        self.buf.ldp_post(19, 20, 31, 16);
+        self.buf.ldp_post(29, 30, 31, 16);
+        self.buf.ret();
+
+        // _em_array_concat(x0 = List[Array[A]]) -> x0 = Array[A]
+        self.buf.bind(self.array_concat_helper);
+        self.buf.stp_pre(29, 30, 31, -16);
+        self.buf.stp_pre(19, 20, 31, -16);
+        self.buf.mov_reg(19, 0); // parts
+        self.buf.movz(20, 0, 0); // total
+        self.buf.mov_reg(9, 19);
+        let ac_p1 = self.buf.new_label();
+        let ac_p1_done = self.buf.new_label();
+        self.buf.bind(ac_p1);
+        self.buf.cbz(true, 9, ac_p1_done);
+        self.buf.ldr_uoff64(10, 9, 0); // part arr
+        self.buf.ldr_uoff64(11, 10, 0); // part len
+        self.buf.add_reg(true, 20, 20, 11);
+        self.buf.ldr_uoff64(9, 9, 8);
+        self.buf.b(ac_p1);
+        self.buf.bind(ac_p1_done);
+        self.buf.add_imm64(0, 20, 1);
+        self.buf.lsl_imm64(0, 0, 3);
+        self.buf.bl(self.alloc_helper);
+        self.buf.str_uoff64(20, 0, 0);
+        self.buf.mov_reg(9, 19);
+        self.buf.movz(10, 1, 0); // dst word idx
+        let ac_outer = self.buf.new_label();
+        let ac_done = self.buf.new_label();
+        self.buf.bind(ac_outer);
+        self.buf.cbz(true, 9, ac_done);
+        self.buf.ldr_uoff64(11, 9, 0); // part arr
+        self.buf.ldr_uoff64(12, 11, 0); // part len
+        self.buf.movz(13, 1, 0);
+        let ac_inner = self.buf.new_label();
+        let ac_inner_done = self.buf.new_label();
+        self.buf.bind(ac_inner);
+        self.buf.cmp_reg(true, 13, 12);
+        self.buf.b_cond(Cond::Gt, ac_inner_done);
+        self.buf.ldr_reg_lsl3(14, 11, 13);
+        self.buf.str_reg_lsl3(14, 0, 10);
+        self.buf.add_imm64(10, 10, 1);
+        self.buf.add_imm64(13, 13, 1);
+        self.buf.b(ac_inner);
+        self.buf.bind(ac_inner_done);
+        self.buf.ldr_uoff64(9, 9, 8);
+        self.buf.b(ac_outer);
+        self.buf.bind(ac_done);
+        self.buf.ldp_post(19, 20, 31, 16);
+        self.buf.ldp_post(29, 30, 31, 16);
+        self.buf.ret();
+
+        // _em_array_map_range(x0 = i32 lo, x1 = i32 hi, x2 = closure_f) -> x0 = Array[A]
+        self.buf.bind(self.array_map_range_helper);
+        self.buf.stp_pre(29, 30, 31, -16);
+        self.buf.stp_pre(19, 20, 31, -16);
+        self.buf.stp_pre(21, 22, 31, -16);
+        self.buf.stp_pre(23, 24, 31, -16);
+        self.buf.sxtw(19, 0); // lo
+        self.buf.sxtw(9, 1); // hi
+        self.buf.mov_reg(20, 2); // closure_f
+        self.buf.sub_reg(true, 21, 9, 19); // count = hi - lo
+        let mr_ok = self.buf.new_label();
+        self.buf.cmp_imm(true, 21, 0);
+        self.buf.b_cond(Cond::Ge, mr_ok);
+        self.buf.movz(21, 0, 0);
+        self.buf.bind(mr_ok);
+        self.buf.add_imm64(0, 21, 1);
+        self.buf.lsl_imm64(0, 0, 3);
+        self.buf.bl(self.alloc_helper);
+        self.buf.mov_reg(22, 0); // out arr
+        self.buf.str_uoff64(21, 22, 0);
+        self.buf.movz(23, 0, 0); // i = 0
+        let mr_lp = self.buf.new_label();
+        let mr_done = self.buf.new_label();
+        self.buf.bind(mr_lp);
+        self.buf.cmp_reg(true, 23, 21);
+        self.buf.b_cond(Cond::Ge, mr_done);
+        self.buf.mov_reg(0, 20); // env = closure_f
+        self.buf.add_reg(false, 1, 19, 23); // wrapping i32: lo + i
+        self.buf.movz(2, 0, 0); // null ev if closure expects one
+        self.buf.ldr_uoff64(16, 20, 0);
+        self.buf.blr(16);
+        self.buf.add_imm64(10, 23, 1);
+        self.buf.str_reg_lsl3(0, 22, 10);
+        self.buf.add_imm64(23, 23, 1);
+        self.buf.b(mr_lp);
+        self.buf.bind(mr_done);
+        self.buf.mov_reg(0, 22);
+        self.buf.ldp_post(23, 24, 31, 16);
         self.buf.ldp_post(21, 22, 31, 16);
         self.buf.ldp_post(19, 20, 31, 16);
         self.buf.ldp_post(29, 30, 31, 16);
@@ -1527,6 +1915,106 @@ impl<'a> AArch64Emitter<'a> {
                     self.store_var(ctx, d, 0);
                 }
             }
+            Builtin::StringJoin => {
+                self.load_operand(ctx, &args[0], 0);
+                self.load_operand(ctx, &args[1], 1);
+                self.buf.bl(self.string_join_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, 0);
+                }
+            }
+            Builtin::ArrayFromList => {
+                self.load_operand(ctx, &args[0], 0);
+                self.buf.bl(self.array_from_list_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, 0);
+                }
+            }
+            Builtin::ArrayToList => {
+                self.load_operand(ctx, &args[0], 0);
+                self.buf.bl(self.array_to_list_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, 0);
+                }
+            }
+            Builtin::ArraySize => {
+                self.load_operand(ctx, &args[0], 9);
+                self.buf.ldr_uoff64(9, 9, 0);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, 9);
+                }
+            }
+            Builtin::ArrayGet => {
+                self.load_operand(ctx, &args[0], 0);
+                self.load_operand(ctx, &args[1], 1);
+                self.buf.bl(self.array_get_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, 0);
+                }
+            }
+            Builtin::ArrayGetOr => {
+                self.load_operand(ctx, &args[0], 9); // arr
+                self.load_operand(ctx, &args[1], 10); // idx
+                self.buf.sxtw(10, 10);
+                self.buf.ldr_uoff64(11, 9, 0); // len
+                let oob = self.buf.new_label();
+                let done = self.buf.new_label();
+                self.buf.cmp_reg(true, 10, 11);
+                self.buf.b_cond(Cond::Cs, oob);
+                self.buf.add_imm64(10, 10, 1);
+                self.buf.ldr_reg_lsl3(9, 9, 10);
+                self.buf.b(done);
+                self.buf.bind(oob);
+                self.load_operand(ctx, &args[2], 9);
+                self.buf.bind(done);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, 9);
+                }
+            }
+            Builtin::ArrayLoadUnchecked => {
+                self.load_operand(ctx, &args[0], 9);
+                self.load_operand(ctx, &args[1], 10);
+                self.buf.sxtw(10, 10);
+                self.buf.add_imm64(10, 10, 1);
+                self.buf.ldr_reg_lsl3(9, 9, 10);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, 9);
+                }
+            }
+            Builtin::ArraySet => {
+                self.load_operand(ctx, &args[0], 0);
+                self.load_operand(ctx, &args[1], 1);
+                self.load_operand(ctx, &args[2], 2);
+                self.buf.bl(self.array_set_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, 0);
+                }
+            }
+            Builtin::ArraySlice => {
+                self.load_operand(ctx, &args[0], 0);
+                self.load_operand(ctx, &args[1], 1);
+                self.load_operand(ctx, &args[2], 2);
+                self.buf.bl(self.array_slice_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, 0);
+                }
+            }
+            Builtin::ArrayConcat => {
+                self.load_operand(ctx, &args[0], 0);
+                self.buf.bl(self.array_concat_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, 0);
+                }
+            }
+            Builtin::ArrayMapRange => {
+                self.load_operand(ctx, &args[0], 0);
+                self.load_operand(ctx, &args[1], 1);
+                self.load_operand(ctx, &args[2], 2);
+                self.buf.bl(self.array_map_range_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, 0);
+                }
+            }
             Builtin::IntToString => {
                 self.load_operand(ctx, &args[0], 0);
                 self.buf.sxtw(0, 0);
@@ -1572,7 +2060,6 @@ impl<'a> AArch64Emitter<'a> {
             | Builtin::StringEndsWith
             | Builtin::StringSplit
             | Builtin::StringChars
-            | Builtin::StringJoin
             | Builtin::StringTrim
             | Builtin::StringCodePoints
             | Builtin::StringFromCodePoint
@@ -1608,13 +2095,6 @@ impl<'a> AArch64Emitter<'a> {
             | Builtin::BytesConcat
             | Builtin::BytesEncodeUtf8
             | Builtin::BytesDecodeValidUtf8
-            | Builtin::ArrayFromList
-            | Builtin::ArrayToList
-            | Builtin::ArraySize
-            | Builtin::ArrayGet
-            | Builtin::ArraySet
-            | Builtin::ArraySlice
-            | Builtin::ArrayConcat
             | Builtin::Panic
             | Builtin::Todo
             | Builtin::Dbg
@@ -1624,10 +2104,7 @@ impl<'a> AArch64Emitter<'a> {
             | Builtin::CellSet
             | Builtin::ShowString
             | Builtin::DebugPrint
-            | Builtin::AssertFail
-            | Builtin::ArrayGetOr
-            | Builtin::ArrayLoadUnchecked
-            | Builtin::ArrayMapRange => {
+            | Builtin::AssertFail => {
                 self.errors.push(AsmError::new(
                     AsmErrorKind::Unsupported,
                     format!(

@@ -268,6 +268,28 @@ impl X86_64Buf {
             .push((((idx as u8) & 7) << 3) | ((base as u8) & 7));
     }
 
+    /// `mov dst, qword ptr [base + idx*8]` (`idx != Rsp`, `base != Rbp/R13`).
+    pub fn mov_rm_indexed8(&mut self, dst: Reg, base: Reg, idx: Reg) {
+        debug_assert!(idx != Reg::Rsp && ((base as u8) & 7) != 5);
+        self.bytes
+            .push(Self::rex(true, dst as u8, idx as u8, base as u8));
+        self.bytes.push(0x8B);
+        self.bytes.push((((dst as u8) & 7) << 3) | 0x04);
+        self.bytes
+            .push(0xC0 | (((idx as u8) & 7) << 3) | ((base as u8) & 7));
+    }
+
+    /// `mov qword ptr [base + idx*8], src` (`idx != Rsp`, `base != Rbp/R13`).
+    pub fn mov_mr_indexed8(&mut self, base: Reg, idx: Reg, src: Reg) {
+        debug_assert!(idx != Reg::Rsp && ((base as u8) & 7) != 5);
+        self.bytes
+            .push(Self::rex(true, src as u8, idx as u8, base as u8));
+        self.bytes.push(0x89);
+        self.bytes.push((((src as u8) & 7) << 3) | 0x04);
+        self.bytes
+            .push(0xC0 | (((idx as u8) & 7) << 3) | ((base as u8) & 7));
+    }
+
     // ---- Integer ALU ----
 
     pub fn add_rr_sized(&mut self, is64: bool, dst: Reg, src: Reg) {
@@ -408,6 +430,13 @@ impl X86_64Buf {
         self.emit_rex_if_needed(is64, 0, 0, dst as u8);
         self.bytes.push(0xC1);
         self.bytes.push(0xF8 | ((dst as u8) & 7));
+        self.bytes.push(imm8);
+    }
+
+    pub fn shl_imm(&mut self, is64: bool, dst: Reg, imm8: u8) {
+        self.emit_rex_if_needed(is64, 0, 0, dst as u8);
+        self.bytes.push(0xC1);
+        self.bytes.push(0xE0 | ((dst as u8) & 7));
         self.bytes.push(imm8);
     }
 

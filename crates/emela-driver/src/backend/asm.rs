@@ -165,7 +165,8 @@ mod tests {
     use crate::source::MemoryFiles;
     use crate::target::Target;
 
-    const E2E_SRC: &str = r#"
+    const E2E_SRC: &str = r##"
+import Std.Array
 import Std.Process.{ExitCode, exit_code}
 
 fn fib(n: Int) -> Int {
@@ -199,7 +200,9 @@ fn check_semantics() -> Int {
   }
   k = 10
   ls = List.fold(List.map([1, 2, 3], |x| apply_fn(|y| y + k, x)), 0, |a, b| a + b)
-  ok6 = if pv == 5 && ls == 36 { 1 } else { 0 }
+  arr = Array.set(Array.from_list([10, 20, 30]), 1, 99)
+  asum = Array.fold(Array.slice(arr, 0, 2), 0, |a, b| a + b)
+  ok6 = if pv == 5 && ls == 36 && asum == 109 { 1 } else { 0 }
   ok1 + ok2 + ok3 + ok4 + ok5 + ok6
 }
 
@@ -208,10 +211,11 @@ fn main() -> ExitCode {
   b = sum_to(5)
   c = check_semantics()
   u: UInt64 = 18446744073709551615
-  _ = dbg("asm-cross: fib=#{a} sum=#{b} sem=#{c} u64=#{u}")
+  tag = ["asm", "cross"].join("-")
+  _ = dbg("#{tag}: fib=#{a} sum=#{b} sem=#{c} u64=#{u}")
   exit_code(a + b + c)
 }
-"#;
+"##;
 
     #[test]
     fn cross_compiles_real_emela_program_to_all_four_platforms() {

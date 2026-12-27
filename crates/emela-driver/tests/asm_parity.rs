@@ -632,6 +632,92 @@ fn main() {
     );
 }
 
+#[test]
+fn parity_arrays_and_string_join() {
+    assert_parity(
+        "arrays_and_string_join",
+        r#"
+import Std.Array
+
+fn id(x: Int) -> Int { x }
+
+fn main() {
+  # String.concat / String.join (and Show for List[Int] which calls StringJoin!)
+  _ = dbg(String.concat(["hello ", "asm", "!"]))
+  _ = dbg(["a", "b", "c"].join(", "))
+  _ = dbg([].join(", "))
+  _ = dbg(["solo"].join("-"))
+  _ = dbg([1, 2, 3])
+
+  # Array.from_list, size, get, get_or, set (immutable!), slice, concat, map, fold, to_list
+  xs = Array.from_list([id(10), id(20), id(30), id(40)])
+  _ = dbg(Array.size(xs))
+  _ = dbg(Array.get(xs, id(1)).or(-1))
+  _ = dbg(Array.get(xs, id(-1)).or(-1))
+  _ = dbg(Array.get(xs, id(4)).or(-1))
+  v2 = Array.get(xs, id(2)) match {
+    Some(x) -> x
+    None -> 0
+  }
+  _ = dbg(v2)
+
+  # Immutable Array.set: original xs must remain unchanged!
+  ys = Array.set(xs, id(1), id(99))
+  _ = dbg(Array.get(xs, id(1)).or(-1))
+  _ = dbg(Array.get(ys, id(1)).or(-1))
+
+  # Array.slice clamping edge cases
+  s1 = Array.slice(ys, id(1), id(3))
+  s2 = Array.slice(ys, id(-5), id(100))
+  s3 = Array.slice(ys, id(3), id(1))
+  _ = dbg(Array.to_list(s1))
+  _ = dbg(Array.size(s2))
+  _ = dbg(Array.size(s3))
+
+  # Array.concat / append / map / fold / reverse
+  cat = Array.concat([s1, Array.from_list([id(7), id(8)])])
+  _ = dbg(Array.to_list(cat))
+  mapped = Array.map(cat, |x| x * 2)
+  _ = dbg(Array.fold(mapped, 0, |acc, x| acc + x))
+  _ = dbg(Array.to_list(Array.reverse(s1)))
+}
+"#,
+        &[],
+    );
+
+    // Array.set out-of-bounds must raise a defect (exit 101) matching JS!
+    assert_parity(
+        "defect_array_set_oob",
+        r#"
+import Std.Array
+
+fn id(x: Int) -> Int { x }
+
+fn main() {
+  xs = Array.from_list([id(1), id(2)])
+  _ = dbg(Array.size(xs))
+  _ = Array.set(xs, id(2), id(9))
+}
+"#,
+        &[],
+    );
+
+    assert_parity(
+        "defect_array_set_negative",
+        r#"
+import Std.Array
+
+fn id(x: Int) -> Int { x }
+
+fn main() {
+  xs = Array.from_list([id(1), id(2)])
+  _ = Array.set(xs, id(-1), id(9))
+}
+"#,
+        &[],
+    );
+}
+
 // ============================================================================
 // Pillar 2B: Strict Bidirectional XFAIL Burndown Ledger
 // ============================================================================
@@ -646,14 +732,6 @@ fn main() {
 ///    must remove it from `XFAIL_CASES` and promote it to the parity suite!
 const XFAIL_CASES: &[(&str, &str)] = &[
     (
-        "string_concat_list",
-        r#"
-fn main() {
-  _ = dbg(String.concat(["hello ", "asm"]))
-}
-"#,
-    ),
-    (
         "float_to_string",
         r#"
 fn f(x: Float) -> Float { x }
@@ -663,19 +741,11 @@ fn main() {
 "#,
     ),
     (
-        "array_from_list_and_get",
+        "string_length_grapheme",
         r#"
-import Std.Array
-
-fn id(x: Int) -> Int { x }
-
+fn id(s: String) -> String { s }
 fn main() {
-  xs = Array.from_list([id(10), id(20), id(30)])
-  v = Array.get(xs, id(1)) match {
-    Some(x) -> x
-    None -> 0
-  }
-  _ = dbg(v)
+  _ = dbg(String.length(id("hello")))
 }
 "#,
     ),

@@ -48,6 +48,7 @@ struct X86Emitter<'a> {
     defect_div0: Label,
     defect_shift: Label,
     defect_float_range: Label,
+    defect_array_bounds: Label,
     defect_str_helper: Label,
     write_stderr_helper: Label,
     write_stdout_helper: Label,
@@ -56,6 +57,14 @@ struct X86Emitter<'a> {
     int_to_str_helper: Label,
     uint_to_str_helper: Label,
     concat2_helper: Label,
+    string_join_helper: Label,
+    array_from_list_helper: Label,
+    array_to_list_helper: Label,
+    array_get_helper: Label,
+    array_set_helper: Label,
+    array_slice_helper: Label,
+    array_concat_helper: Label,
+    array_map_range_helper: Label,
     errors: Vec<AsmError>,
 }
 
@@ -159,6 +168,7 @@ impl<'a> X86Emitter<'a> {
         let defect_div0 = buf.new_label();
         let defect_shift = buf.new_label();
         let defect_float_range = buf.new_label();
+        let defect_array_bounds = buf.new_label();
         let defect_str_helper = buf.new_label();
         let write_stderr_helper = buf.new_label();
         let write_stdout_helper = buf.new_label();
@@ -167,6 +177,14 @@ impl<'a> X86Emitter<'a> {
         let int_to_str_helper = buf.new_label();
         let uint_to_str_helper = buf.new_label();
         let concat2_helper = buf.new_label();
+        let string_join_helper = buf.new_label();
+        let array_from_list_helper = buf.new_label();
+        let array_to_list_helper = buf.new_label();
+        let array_get_helper = buf.new_label();
+        let array_set_helper = buf.new_label();
+        let array_slice_helper = buf.new_label();
+        let array_concat_helper = buf.new_label();
+        let array_map_range_helper = buf.new_label();
         Self {
             m,
             platform,
@@ -177,6 +195,7 @@ impl<'a> X86Emitter<'a> {
             defect_div0,
             defect_shift,
             defect_float_range,
+            defect_array_bounds,
             defect_str_helper,
             write_stderr_helper,
             write_stdout_helper,
@@ -185,6 +204,14 @@ impl<'a> X86Emitter<'a> {
             int_to_str_helper,
             uint_to_str_helper,
             concat2_helper,
+            string_join_helper,
+            array_from_list_helper,
+            array_to_list_helper,
+            array_get_helper,
+            array_set_helper,
+            array_slice_helper,
+            array_concat_helper,
+            array_map_range_helper,
             errors: Vec::new(),
         }
     }
@@ -375,6 +402,11 @@ impl<'a> X86Emitter<'a> {
         self.buf.lea_rip_label(Reg::Rdi, float_msg);
         self.buf.jmp(self.defect_str_helper);
 
+        let arr_msg = self.intern_string("array index out of range");
+        self.buf.bind(self.defect_array_bounds);
+        self.buf.lea_rip_label(Reg::Rdi, arr_msg);
+        self.buf.jmp(self.defect_str_helper);
+
         // _em_alloc(rdi = byte_size) -> rax = RW memory
         self.buf.bind(self.alloc_helper);
         self.buf.push(Reg::Rbp);
@@ -530,6 +562,419 @@ impl<'a> X86Emitter<'a> {
         self.buf.add_r_imm32(Reg::Rcx, 1);
         self.buf.jmp(c2);
         self.buf.bind(c2_end);
+        self.buf.pop(Reg::R14);
+        self.buf.pop(Reg::R13);
+        self.buf.pop(Reg::R12);
+        self.buf.pop(Reg::Rbx);
+        self.buf.pop(Reg::Rbp);
+        self.buf.ret();
+
+        // Static rodata Option::None object ([tag = 1u64])
+        let option_none = self.buf.add_rodata(1u64.to_le_bytes().to_vec());
+
+        // _em_string_join(rdi = List[String], rsi = sep_str) -> rax = String
+        self.buf.bind(self.string_join_helper);
+        self.buf.push(Reg::Rbp);
+        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+        self.buf.push(Reg::Rbx);
+        self.buf.push(Reg::R12);
+        self.buf.push(Reg::R13);
+        self.buf.push(Reg::R14); // 4 callee-saved -> rsp%16==0
+        self.buf.mov_rr(Reg::Rbx, Reg::Rdi); // parts
+        self.buf.mov_rr(Reg::R12, Reg::Rsi); // sep
+        self.buf.mov_imm32(Reg::R13, 0); // total_bytes
+        self.buf.mov_imm32(Reg::R14, 0); // count
+        self.buf.mov_rr(Reg::Rcx, Reg::Rbx);
+        let sj_p1 = self.buf.new_label();
+        let sj_p1_done = self.buf.new_label();
+        self.buf.bind(sj_p1);
+        self.buf.test_rr(true, Reg::Rcx, Reg::Rcx);
+        self.buf.jcc(Cond::E, sj_p1_done);
+        self.buf.mov_rm_disp32(Reg::Rdx, Reg::Rcx, 0); // part str
+        self.buf.mov_rm_disp32(Reg::Rdx, Reg::Rdx, 0); // part len
+        self.buf.add_rr(Reg::R13, Reg::Rdx);
+        self.buf.add_r_imm32(Reg::R14, 1);
+        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rcx, 8);
+        self.buf.jmp(sj_p1);
+        self.buf.bind(sj_p1_done);
+        let sj_no_sep = self.buf.new_label();
+        self.buf.cmp_r_imm32(true, Reg::R14, 1);
+        self.buf.jcc(Cond::Le, sj_no_sep);
+        self.buf.mov_rr(Reg::Rax, Reg::R14);
+        self.buf.sub_r_imm32(Reg::Rax, 1);
+        self.buf.mov_rm_disp32(Reg::Rdx, Reg::R12, 0); // sep.len
+        self.buf.imul_rr(Reg::Rax, Reg::Rdx);
+        self.buf.add_rr(Reg::R13, Reg::Rax);
+        self.buf.bind(sj_no_sep);
+        self.buf.mov_rr(Reg::Rdi, Reg::R13);
+        self.buf.add_r_imm32(Reg::Rdi, 16);
+        self.buf.call(self.alloc_helper); // rax = out
+        self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::R13);
+        // Copy pass: r8 = parts cursor, rdi = dst byte ptr, r9 = index
+        self.buf.mov_rr(Reg::R8, Reg::Rbx);
+        self.buf.lea_rm_disp32(Reg::Rdi, Reg::Rax, 8);
+        self.buf.mov_imm32(Reg::R9, 0);
+        let sj_p2 = self.buf.new_label();
+        let sj_p2_done = self.buf.new_label();
+        self.buf.bind(sj_p2);
+        self.buf.test_rr(true, Reg::R8, Reg::R8);
+        self.buf.jcc(Cond::E, sj_p2_done);
+        let sj_skip_sep = self.buf.new_label();
+        self.buf.test_rr(true, Reg::R9, Reg::R9);
+        self.buf.jcc(Cond::E, sj_skip_sep);
+        self.buf.mov_rm_disp32(Reg::R10, Reg::R12, 0); // sep.len
+        self.buf.lea_rm_disp32(Reg::Rsi, Reg::R12, 8); // sep.bytes
+        self.buf.mov_imm32(Reg::Rcx, 0);
+        let sj_sep_cp = self.buf.new_label();
+        let sj_sep_done = self.buf.new_label();
+        self.buf.bind(sj_sep_cp);
+        self.buf.cmp_rr(Reg::Rcx, Reg::R10);
+        self.buf.jcc(Cond::Ge, sj_sep_done);
+        self.buf.movzx_rm8_indexed(Reg::Rdx, Reg::Rsi, Reg::Rcx);
+        self.buf.mov_mr8_indexed(Reg::Rdi, Reg::Rcx, Reg::Rdx);
+        self.buf.add_r_imm32(Reg::Rcx, 1);
+        self.buf.jmp(sj_sep_cp);
+        self.buf.bind(sj_sep_done);
+        self.buf.add_rr(Reg::Rdi, Reg::R10);
+        self.buf.bind(sj_skip_sep);
+        // Copy part bytes
+        self.buf.mov_rm_disp32(Reg::R11, Reg::R8, 0); // part str
+        self.buf.mov_rm_disp32(Reg::R10, Reg::R11, 0); // part.len
+        self.buf.lea_rm_disp32(Reg::Rsi, Reg::R11, 8); // part.bytes
+        self.buf.mov_imm32(Reg::Rcx, 0);
+        let sj_part_cp = self.buf.new_label();
+        let sj_part_done = self.buf.new_label();
+        self.buf.bind(sj_part_cp);
+        self.buf.cmp_rr(Reg::Rcx, Reg::R10);
+        self.buf.jcc(Cond::Ge, sj_part_done);
+        self.buf.movzx_rm8_indexed(Reg::Rdx, Reg::Rsi, Reg::Rcx);
+        self.buf.mov_mr8_indexed(Reg::Rdi, Reg::Rcx, Reg::Rdx);
+        self.buf.add_r_imm32(Reg::Rcx, 1);
+        self.buf.jmp(sj_part_cp);
+        self.buf.bind(sj_part_done);
+        self.buf.add_rr(Reg::Rdi, Reg::R10);
+        self.buf.add_r_imm32(Reg::R9, 1);
+        self.buf.mov_rm_disp32(Reg::R8, Reg::R8, 8);
+        self.buf.jmp(sj_p2);
+        self.buf.bind(sj_p2_done);
+        self.buf.mov_imm32(Reg::Rdx, 0);
+        self.buf.mov_mr8_disp0(Reg::Rdi, Reg::Rdx);
+        self.buf.pop(Reg::R14);
+        self.buf.pop(Reg::R13);
+        self.buf.pop(Reg::R12);
+        self.buf.pop(Reg::Rbx);
+        self.buf.pop(Reg::Rbp);
+        self.buf.ret();
+
+        // _em_array_from_list(rdi = List[A]) -> rax = Array[A] ([u64 len, elem_0..])
+        self.buf.bind(self.array_from_list_helper);
+        self.buf.push(Reg::Rbp);
+        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+        self.buf.push(Reg::Rbx);
+        self.buf.push(Reg::R12); // 2 regs -> rsp%16==0
+        self.buf.mov_rr(Reg::Rbx, Reg::Rdi); // list
+        self.buf.mov_imm32(Reg::R12, 0); // len
+        self.buf.mov_rr(Reg::Rcx, Reg::Rbx);
+        let afl_cnt = self.buf.new_label();
+        let afl_cnt_done = self.buf.new_label();
+        self.buf.bind(afl_cnt);
+        self.buf.test_rr(true, Reg::Rcx, Reg::Rcx);
+        self.buf.jcc(Cond::E, afl_cnt_done);
+        self.buf.add_r_imm32(Reg::R12, 1);
+        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rcx, 8);
+        self.buf.jmp(afl_cnt);
+        self.buf.bind(afl_cnt_done);
+        self.buf.mov_rr(Reg::Rdi, Reg::R12);
+        self.buf.add_r_imm32(Reg::Rdi, 1);
+        self.buf.shl_imm(true, Reg::Rdi, 3);
+        self.buf.call(self.alloc_helper); // rax = arr
+        self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::R12);
+        self.buf.mov_rr(Reg::Rcx, Reg::Rbx);
+        self.buf.mov_imm32(Reg::Rdx, 1);
+        let afl_cp = self.buf.new_label();
+        let afl_cp_done = self.buf.new_label();
+        self.buf.bind(afl_cp);
+        self.buf.test_rr(true, Reg::Rcx, Reg::Rcx);
+        self.buf.jcc(Cond::E, afl_cp_done);
+        self.buf.mov_rm_disp32(Reg::R8, Reg::Rcx, 0);
+        self.buf.mov_mr_indexed8(Reg::Rax, Reg::Rdx, Reg::R8);
+        self.buf.add_r_imm32(Reg::Rdx, 1);
+        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rcx, 8);
+        self.buf.jmp(afl_cp);
+        self.buf.bind(afl_cp_done);
+        self.buf.pop(Reg::R12);
+        self.buf.pop(Reg::Rbx);
+        self.buf.pop(Reg::Rbp);
+        self.buf.ret();
+
+        // _em_array_to_list(rdi = Array[A]) -> rax = List[A]
+        self.buf.bind(self.array_to_list_helper);
+        self.buf.push(Reg::Rbp);
+        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+        self.buf.push(Reg::Rbx);
+        self.buf.push(Reg::R12);
+        self.buf.push(Reg::R13);
+        self.buf.push(Reg::R14); // 4 regs -> rsp%16==0
+        self.buf.mov_rr(Reg::Rbx, Reg::Rdi); // arr (not r13!)
+        self.buf.mov_rm_disp32(Reg::R12, Reg::Rbx, 0); // idx = len
+        self.buf.mov_imm32(Reg::R14, 0); // list = NULL
+        let atl_lp = self.buf.new_label();
+        let atl_done = self.buf.new_label();
+        self.buf.bind(atl_lp);
+        self.buf.test_rr(true, Reg::R12, Reg::R12);
+        self.buf.jcc(Cond::E, atl_done);
+        self.buf.mov_imm32(Reg::Rdi, 16);
+        self.buf.call(self.alloc_helper);
+        self.buf.mov_rm_indexed8(Reg::Rdx, Reg::Rbx, Reg::R12);
+        self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::Rdx);
+        self.buf.mov_mr_disp32(Reg::Rax, 8, Reg::R14);
+        self.buf.mov_rr(Reg::R14, Reg::Rax);
+        self.buf.sub_r_imm32(Reg::R12, 1);
+        self.buf.jmp(atl_lp);
+        self.buf.bind(atl_done);
+        self.buf.mov_rr(Reg::Rax, Reg::R14);
+        self.buf.pop(Reg::R14);
+        self.buf.pop(Reg::R13);
+        self.buf.pop(Reg::R12);
+        self.buf.pop(Reg::Rbx);
+        self.buf.pop(Reg::Rbp);
+        self.buf.ret();
+
+        // _em_array_get(rdi = Array[A], rsi = i32 index) -> rax = Option[A]
+        self.buf.bind(self.array_get_helper);
+        self.buf.movsxd(Reg::Rsi, Reg::Rsi);
+        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rdi, 0); // len
+        let ag_oob = self.buf.new_label();
+        self.buf.cmp_rr(Reg::Rsi, Reg::Rcx);
+        self.buf.jcc(Cond::Ae, ag_oob); // unsigned >= catches < 0 and >= len
+        self.buf.push(Reg::Rbp);
+        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+        self.buf.push(Reg::Rbx);
+        self.buf.push(Reg::R12); // 2 regs -> rsp%16==0
+        self.buf.add_r_imm32(Reg::Rsi, 1);
+        self.buf.mov_rm_indexed8(Reg::Rbx, Reg::Rdi, Reg::Rsi); // elem
+        self.buf.mov_imm32(Reg::Rdi, 16);
+        self.buf.call(self.alloc_helper);
+        self.buf.mov_imm32(Reg::Rcx, 0); // Some tag = 0
+        self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::Rcx);
+        self.buf.mov_mr_disp32(Reg::Rax, 8, Reg::Rbx);
+        self.buf.pop(Reg::R12);
+        self.buf.pop(Reg::Rbx);
+        self.buf.pop(Reg::Rbp);
+        self.buf.ret();
+        self.buf.bind(ag_oob);
+        self.buf.lea_rip_label(Reg::Rax, option_none);
+        self.buf.ret();
+
+        // _em_array_set(rdi = Array[A], rsi = i32 index, rdx = value) -> rax = Array[A]
+        self.buf.bind(self.array_set_helper);
+        self.buf.movsxd(Reg::Rsi, Reg::Rsi);
+        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rdi, 0);
+        self.buf.cmp_rr(Reg::Rsi, Reg::Rcx);
+        self.buf.jcc(Cond::Ae, self.defect_array_bounds);
+        self.buf.push(Reg::Rbp);
+        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+        self.buf.push(Reg::Rbx);
+        self.buf.push(Reg::R12);
+        self.buf.push(Reg::R13);
+        self.buf.push(Reg::R14); // 4 regs -> rsp%16==0
+        self.buf.mov_rr(Reg::Rbx, Reg::Rdi); // old arr (not r13!)
+        self.buf.mov_rr(Reg::R12, Reg::Rsi); // index
+        self.buf.mov_rr(Reg::R13, Reg::Rdx); // value
+        self.buf.mov_rm_disp32(Reg::R14, Reg::Rbx, 0); // len
+        self.buf.mov_rr(Reg::Rdi, Reg::R14);
+        self.buf.add_r_imm32(Reg::Rdi, 1);
+        self.buf.shl_imm(true, Reg::Rdi, 3);
+        self.buf.call(self.alloc_helper); // rax = new arr
+        self.buf.mov_imm32(Reg::Rcx, 0);
+        let aset_cp = self.buf.new_label();
+        let aset_cp_done = self.buf.new_label();
+        self.buf.bind(aset_cp);
+        self.buf.cmp_rr(Reg::Rcx, Reg::R14);
+        self.buf.jcc(Cond::G, aset_cp_done);
+        self.buf.mov_rm_indexed8(Reg::Rdx, Reg::Rbx, Reg::Rcx);
+        self.buf.mov_mr_indexed8(Reg::Rax, Reg::Rcx, Reg::Rdx);
+        self.buf.add_r_imm32(Reg::Rcx, 1);
+        self.buf.jmp(aset_cp);
+        self.buf.bind(aset_cp_done);
+        self.buf.mov_rr(Reg::Rcx, Reg::R12);
+        self.buf.add_r_imm32(Reg::Rcx, 1);
+        self.buf.mov_mr_indexed8(Reg::Rax, Reg::Rcx, Reg::R13);
+        self.buf.pop(Reg::R14);
+        self.buf.pop(Reg::R13);
+        self.buf.pop(Reg::R12);
+        self.buf.pop(Reg::Rbx);
+        self.buf.pop(Reg::Rbp);
+        self.buf.ret();
+
+        // _em_array_slice(rdi = Array[A], rsi = i32 from, rdx = i32 to) -> rax = Array[A]
+        self.buf.bind(self.array_slice_helper);
+        self.buf.push(Reg::Rbp);
+        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+        self.buf.push(Reg::Rbx);
+        self.buf.push(Reg::R12);
+        self.buf.push(Reg::R13);
+        self.buf.push(Reg::R14); // 4 regs -> rsp%16==0
+        self.buf.mov_rr(Reg::Rbx, Reg::Rdi); // arr
+        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbx, 0); // n
+        self.buf.movsxd(Reg::R12, Reg::Rsi); // from
+        self.buf.movsxd(Reg::R13, Reg::Rdx); // to
+        let f_ge0 = self.buf.new_label();
+        self.buf.cmp_r_imm32(true, Reg::R12, 0);
+        self.buf.jcc(Cond::Ge, f_ge0);
+        self.buf.mov_imm32(Reg::R12, 0);
+        self.buf.bind(f_ge0);
+        let f_len = self.buf.new_label();
+        self.buf.cmp_rr(Reg::R12, Reg::Rcx);
+        self.buf.jcc(Cond::Le, f_len);
+        self.buf.mov_rr(Reg::R12, Reg::Rcx);
+        self.buf.bind(f_len);
+        let t_ge0 = self.buf.new_label();
+        self.buf.cmp_r_imm32(true, Reg::R13, 0);
+        self.buf.jcc(Cond::Ge, t_ge0);
+        self.buf.mov_imm32(Reg::R13, 0);
+        self.buf.bind(t_ge0);
+        let t_len = self.buf.new_label();
+        self.buf.cmp_rr(Reg::R13, Reg::Rcx);
+        self.buf.jcc(Cond::Le, t_len);
+        self.buf.mov_rr(Reg::R13, Reg::Rcx);
+        self.buf.bind(t_len);
+        self.buf.mov_rr(Reg::R14, Reg::R13);
+        self.buf.sub_rr(Reg::R14, Reg::R12); // count
+        let cnt_ok = self.buf.new_label();
+        self.buf.cmp_r_imm32(true, Reg::R14, 0);
+        self.buf.jcc(Cond::Ge, cnt_ok);
+        self.buf.mov_imm32(Reg::R14, 0);
+        self.buf.bind(cnt_ok);
+        self.buf.mov_rr(Reg::Rdi, Reg::R14);
+        self.buf.add_r_imm32(Reg::Rdi, 1);
+        self.buf.shl_imm(true, Reg::Rdi, 3);
+        self.buf.call(self.alloc_helper); // rax = out
+        self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::R14);
+        self.buf.mov_imm32(Reg::Rcx, 0);
+        let sl_cp = self.buf.new_label();
+        let sl_done = self.buf.new_label();
+        self.buf.bind(sl_cp);
+        self.buf.cmp_rr(Reg::Rcx, Reg::R14);
+        self.buf.jcc(Cond::Ge, sl_done);
+        self.buf.mov_rr(Reg::R8, Reg::R12);
+        self.buf.add_rr(Reg::R8, Reg::Rcx);
+        self.buf.add_r_imm32(Reg::R8, 1);
+        self.buf.mov_rm_indexed8(Reg::Rdx, Reg::Rbx, Reg::R8);
+        self.buf.mov_rr(Reg::R9, Reg::Rcx);
+        self.buf.add_r_imm32(Reg::R9, 1);
+        self.buf.mov_mr_indexed8(Reg::Rax, Reg::R9, Reg::Rdx);
+        self.buf.add_r_imm32(Reg::Rcx, 1);
+        self.buf.jmp(sl_cp);
+        self.buf.bind(sl_done);
+        self.buf.pop(Reg::R14);
+        self.buf.pop(Reg::R13);
+        self.buf.pop(Reg::R12);
+        self.buf.pop(Reg::Rbx);
+        self.buf.pop(Reg::Rbp);
+        self.buf.ret();
+
+        // _em_array_concat(rdi = List[Array[A]]) -> rax = Array[A]
+        self.buf.bind(self.array_concat_helper);
+        self.buf.push(Reg::Rbp);
+        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+        self.buf.push(Reg::Rbx);
+        self.buf.push(Reg::R12); // 2 regs -> rsp%16==0
+        self.buf.mov_rr(Reg::Rbx, Reg::Rdi); // parts
+        self.buf.mov_imm32(Reg::R12, 0); // total
+        self.buf.mov_rr(Reg::Rcx, Reg::Rbx);
+        let ac_p1 = self.buf.new_label();
+        let ac_p1_done = self.buf.new_label();
+        self.buf.bind(ac_p1);
+        self.buf.test_rr(true, Reg::Rcx, Reg::Rcx);
+        self.buf.jcc(Cond::E, ac_p1_done);
+        self.buf.mov_rm_disp32(Reg::Rdx, Reg::Rcx, 0);
+        self.buf.mov_rm_disp32(Reg::Rdx, Reg::Rdx, 0);
+        self.buf.add_rr(Reg::R12, Reg::Rdx);
+        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rcx, 8);
+        self.buf.jmp(ac_p1);
+        self.buf.bind(ac_p1_done);
+        self.buf.mov_rr(Reg::Rdi, Reg::R12);
+        self.buf.add_r_imm32(Reg::Rdi, 1);
+        self.buf.shl_imm(true, Reg::Rdi, 3);
+        self.buf.call(self.alloc_helper); // rax = out
+        self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::R12);
+        self.buf.mov_rr(Reg::R8, Reg::Rbx); // parts cursor
+        self.buf.mov_imm32(Reg::R9, 1); // dst word idx
+        let ac_outer = self.buf.new_label();
+        let ac_done = self.buf.new_label();
+        self.buf.bind(ac_outer);
+        self.buf.test_rr(true, Reg::R8, Reg::R8);
+        self.buf.jcc(Cond::E, ac_done);
+        self.buf.mov_rm_disp32(Reg::R10, Reg::R8, 0); // part arr (not r13!)
+        self.buf.mov_rm_disp32(Reg::R11, Reg::R10, 0); // part len
+        self.buf.mov_imm32(Reg::Rcx, 1);
+        let ac_inner = self.buf.new_label();
+        let ac_inner_done = self.buf.new_label();
+        self.buf.bind(ac_inner);
+        self.buf.cmp_rr(Reg::Rcx, Reg::R11);
+        self.buf.jcc(Cond::G, ac_inner_done);
+        self.buf.mov_rm_indexed8(Reg::Rdx, Reg::R10, Reg::Rcx);
+        self.buf.mov_mr_indexed8(Reg::Rax, Reg::R9, Reg::Rdx);
+        self.buf.add_r_imm32(Reg::R9, 1);
+        self.buf.add_r_imm32(Reg::Rcx, 1);
+        self.buf.jmp(ac_inner);
+        self.buf.bind(ac_inner_done);
+        self.buf.mov_rm_disp32(Reg::R8, Reg::R8, 8);
+        self.buf.jmp(ac_outer);
+        self.buf.bind(ac_done);
+        self.buf.pop(Reg::R12);
+        self.buf.pop(Reg::Rbx);
+        self.buf.pop(Reg::Rbp);
+        self.buf.ret();
+
+        // _em_array_map_range(rdi = i32 lo, rsi = i32 hi, rdx = closure_f) -> rax = Array[A]
+        self.buf.bind(self.array_map_range_helper);
+        self.buf.push(Reg::Rbp);
+        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+        self.buf.push(Reg::Rbx);
+        self.buf.push(Reg::R12);
+        self.buf.push(Reg::R13);
+        self.buf.push(Reg::R14);
+        self.buf.push(Reg::R15);
+        self.buf.sub_rsp_imm32(8); // 5 callee-saved + 8B pad -> rsp%16==0
+        self.buf.movsxd(Reg::Rbx, Reg::Rdi); // lo
+        self.buf.movsxd(Reg::Rcx, Reg::Rsi); // hi
+        self.buf.mov_rr(Reg::R12, Reg::Rdx); // closure_f
+        self.buf.mov_rr(Reg::R13, Reg::Rcx);
+        self.buf.sub_rr(Reg::R13, Reg::Rbx); // count
+        let mr_ok = self.buf.new_label();
+        self.buf.cmp_r_imm32(true, Reg::R13, 0);
+        self.buf.jcc(Cond::Ge, mr_ok);
+        self.buf.mov_imm32(Reg::R13, 0);
+        self.buf.bind(mr_ok);
+        self.buf.mov_rr(Reg::Rdi, Reg::R13);
+        self.buf.add_r_imm32(Reg::Rdi, 1);
+        self.buf.shl_imm(true, Reg::Rdi, 3);
+        self.buf.call(self.alloc_helper);
+        self.buf.mov_rr(Reg::R14, Reg::Rax); // out arr (not r13!)
+        self.buf.mov_mr_disp32(Reg::R14, 0, Reg::R13);
+        self.buf.mov_imm32(Reg::R15, 0); // i = 0
+        let mr_lp = self.buf.new_label();
+        let mr_done = self.buf.new_label();
+        self.buf.bind(mr_lp);
+        self.buf.cmp_rr(Reg::R15, Reg::R13);
+        self.buf.jcc(Cond::Ge, mr_done);
+        self.buf.mov_rr(Reg::Rdi, Reg::R12); // arg0 = closure env
+        self.buf.mov_rr(Reg::Rsi, Reg::Rbx);
+        self.buf.add_rr_sized(false, Reg::Rsi, Reg::R15); // wrapping i32: lo + i
+        self.buf.mov_imm32(Reg::Rdx, 0); // null ev if closure expects one
+        self.buf.mov_rm_disp32(Reg::Rax, Reg::R12, 0);
+        self.buf.call_r(Reg::Rax);
+        self.buf.mov_rr(Reg::Rcx, Reg::R15);
+        self.buf.add_r_imm32(Reg::Rcx, 1);
+        self.buf.mov_mr_indexed8(Reg::R14, Reg::Rcx, Reg::Rax);
+        self.buf.add_r_imm32(Reg::R15, 1);
+        self.buf.jmp(mr_lp);
+        self.buf.bind(mr_done);
+        self.buf.mov_rr(Reg::Rax, Reg::R14);
+        self.buf.add_rsp_imm32(8);
+        self.buf.pop(Reg::R15);
         self.buf.pop(Reg::R14);
         self.buf.pop(Reg::R13);
         self.buf.pop(Reg::R12);
@@ -1639,6 +2084,106 @@ impl<'a> X86Emitter<'a> {
                     self.store_var(ctx, d, Reg::Rax);
                 }
             }
+            Builtin::StringJoin => {
+                self.load_operand(ctx, &args[0], Reg::Rdi);
+                self.load_operand(ctx, &args[1], Reg::Rsi);
+                self.buf.call(self.string_join_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, Reg::Rax);
+                }
+            }
+            Builtin::ArrayFromList => {
+                self.load_operand(ctx, &args[0], Reg::Rdi);
+                self.buf.call(self.array_from_list_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, Reg::Rax);
+                }
+            }
+            Builtin::ArrayToList => {
+                self.load_operand(ctx, &args[0], Reg::Rdi);
+                self.buf.call(self.array_to_list_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, Reg::Rax);
+                }
+            }
+            Builtin::ArraySize => {
+                self.load_operand(ctx, &args[0], Reg::Rax);
+                self.buf.mov_rm_disp32(Reg::Rax, Reg::Rax, 0);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, Reg::Rax);
+                }
+            }
+            Builtin::ArrayGet => {
+                self.load_operand(ctx, &args[0], Reg::Rdi);
+                self.load_operand(ctx, &args[1], Reg::Rsi);
+                self.buf.call(self.array_get_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, Reg::Rax);
+                }
+            }
+            Builtin::ArrayGetOr => {
+                self.load_operand(ctx, &args[0], Reg::R8); // arr (not r13!)
+                self.load_operand(ctx, &args[1], Reg::Rcx); // idx
+                self.buf.movsxd(Reg::Rcx, Reg::Rcx);
+                self.buf.mov_rm_disp32(Reg::Rdx, Reg::R8, 0); // len
+                let oob = self.buf.new_label();
+                let done = self.buf.new_label();
+                self.buf.cmp_rr(Reg::Rcx, Reg::Rdx);
+                self.buf.jcc(Cond::Ae, oob);
+                self.buf.add_r_imm32(Reg::Rcx, 1);
+                self.buf.mov_rm_indexed8(Reg::Rax, Reg::R8, Reg::Rcx);
+                self.buf.jmp(done);
+                self.buf.bind(oob);
+                self.load_operand(ctx, &args[2], Reg::Rax);
+                self.buf.bind(done);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, Reg::Rax);
+                }
+            }
+            Builtin::ArrayLoadUnchecked => {
+                self.load_operand(ctx, &args[0], Reg::R8);
+                self.load_operand(ctx, &args[1], Reg::Rcx);
+                self.buf.movsxd(Reg::Rcx, Reg::Rcx);
+                self.buf.add_r_imm32(Reg::Rcx, 1);
+                self.buf.mov_rm_indexed8(Reg::Rax, Reg::R8, Reg::Rcx);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, Reg::Rax);
+                }
+            }
+            Builtin::ArraySet => {
+                self.load_operand(ctx, &args[0], Reg::Rdi);
+                self.load_operand(ctx, &args[1], Reg::Rsi);
+                self.load_operand(ctx, &args[2], Reg::Rdx);
+                self.buf.call(self.array_set_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, Reg::Rax);
+                }
+            }
+            Builtin::ArraySlice => {
+                self.load_operand(ctx, &args[0], Reg::Rdi);
+                self.load_operand(ctx, &args[1], Reg::Rsi);
+                self.load_operand(ctx, &args[2], Reg::Rdx);
+                self.buf.call(self.array_slice_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, Reg::Rax);
+                }
+            }
+            Builtin::ArrayConcat => {
+                self.load_operand(ctx, &args[0], Reg::Rdi);
+                self.buf.call(self.array_concat_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, Reg::Rax);
+                }
+            }
+            Builtin::ArrayMapRange => {
+                self.load_operand(ctx, &args[0], Reg::Rdi);
+                self.load_operand(ctx, &args[1], Reg::Rsi);
+                self.load_operand(ctx, &args[2], Reg::Rdx);
+                self.buf.call(self.array_map_range_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, Reg::Rax);
+                }
+            }
             Builtin::IntToString => {
                 self.load_operand(ctx, &args[0], Reg::Rdi);
                 self.buf.movsxd(Reg::Rdi, Reg::Rdi);
@@ -1684,7 +2229,6 @@ impl<'a> X86Emitter<'a> {
             | Builtin::StringEndsWith
             | Builtin::StringSplit
             | Builtin::StringChars
-            | Builtin::StringJoin
             | Builtin::StringTrim
             | Builtin::StringCodePoints
             | Builtin::StringFromCodePoint
@@ -1720,13 +2264,6 @@ impl<'a> X86Emitter<'a> {
             | Builtin::BytesConcat
             | Builtin::BytesEncodeUtf8
             | Builtin::BytesDecodeValidUtf8
-            | Builtin::ArrayFromList
-            | Builtin::ArrayToList
-            | Builtin::ArraySize
-            | Builtin::ArrayGet
-            | Builtin::ArraySet
-            | Builtin::ArraySlice
-            | Builtin::ArrayConcat
             | Builtin::Panic
             | Builtin::Todo
             | Builtin::Dbg
@@ -1736,10 +2273,7 @@ impl<'a> X86Emitter<'a> {
             | Builtin::CellSet
             | Builtin::ShowString
             | Builtin::DebugPrint
-            | Builtin::AssertFail
-            | Builtin::ArrayGetOr
-            | Builtin::ArrayLoadUnchecked
-            | Builtin::ArrayMapRange => {
+            | Builtin::AssertFail => {
                 self.errors.push(AsmError::new(
                     AsmErrorKind::Unsupported,
                     format!(
