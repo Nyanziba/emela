@@ -550,6 +550,13 @@ impl X86_64Buf {
         });
     }
 
+    /// `call r64` (`[REX.B] FF /2`).
+    pub fn call_r(&mut self, target: Reg) {
+        self.emit_rex_if_needed(false, 0, 0, target as u8);
+        self.bytes.push(0xFF);
+        self.bytes.push(0xD0 | ((target as u8) & 7));
+    }
+
     /// `call [rip + disp32]` (Win32 IAT indirect call, zero base relocations needed!).
     pub fn call_rip_rel32(&mut self, disp32: i32) {
         self.bytes.extend_from_slice(&[0xFF, 0x15]);

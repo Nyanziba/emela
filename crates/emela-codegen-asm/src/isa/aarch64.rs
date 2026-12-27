@@ -446,6 +446,11 @@ impl AArch64Buf {
         });
     }
 
+    /// `BLR Xn` (indirect call through register `Xn`).
+    pub fn blr(&mut self, rn: u32) {
+        self.emit(0xD63F_0000 | ((rn & 31) << 5));
+    }
+
     pub fn b_cond(&mut self, cond: Cond, target: Label) {
         let word_idx = self.words.len();
         self.emit(0x5400_0000 | (cond as u32));

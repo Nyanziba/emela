@@ -762,6 +762,10 @@ impl<'a> X86Emitter<'a> {
                 let default_lbl = self.buf.new_label();
 
                 self.load_var(ctx, scrut_var, Reg::Rax);
+                if matches!(*on, SwitchOn::Tag(_)) && f.vars[scrut_var].repr == Repr::Ref {
+                    // Heap enum object: word 0 stores the variant tag.
+                    self.buf.mov_rm_disp32(Reg::Rax, Reg::Rax, 0);
+                }
                 for (case, &lbl) in cases.iter().zip(&case_labels) {
                     for key in &case.keys {
                         let key_val: u64 = match key {
@@ -874,11 +878,34 @@ impl<'a> X86Emitter<'a> {
                             self.store_var(ctx, d, Reg::Rax);
                         }
                     }
-                    Callee::Indirect(_) | Callee::Op { .. } => {
+                    Callee::Indirect(cls_var) => {
+                        if args.len() > 7 {
+                            self.errors.push(AsmError::new(
+                                AsmErrorKind::Unsupported,
+                                format!(
+                                    "closure call with {} args (> 7) in `{}`",
+                                    args.len(),
+                                    f.name
+                                ),
+                            ));
+                            return;
+                        }
+                        self.load_var(ctx, *cls_var, Reg::from_arg_idx(0));
+                        for (i, arg) in args.iter().enumerate() {
+                            self.load_operand(ctx, arg, Reg::from_arg_idx(i + 1));
+                        }
+                        // Closure object layout: [fn_ptr, capture_0, capture_1, ...]
+                        self.buf.mov_rm_disp32(Reg::Rax, Reg::Rdi, 0);
+                        self.buf.call_r(Reg::Rax);
+                        if let Some(d) = dst {
+                            self.store_var(ctx, d, Reg::Rax);
+                        }
+                    }
+                    Callee::Op { .. } => {
                         self.errors.push(AsmError::new(
                             AsmErrorKind::Unsupported,
                             format!(
-                                "indirect/effect call in `{}` is not supported on target `asm` yet",
+                                "effect call in `{}` is not supported on target `asm` yet",
                                 f.name
                             ),
                         ));
@@ -945,42 +972,45 @@ impl<'a> X86Emitter<'a> {
             Value::Builtin { op, args } => self.emit_builtin(f, ctx, dst, *op, args),
             Value::Make { ctor, args } => {
                 if let Some(d) = dst {
-                    if args.is_empty() {
+                    if f.vars[d].repr != Repr::Ref {
+                        // Unit-only enum: immediate integer tag.
                         self.buf.mov_imm64(Reg::Rax, ctor.variant as u64);
                         self.store_var(ctx, d, Reg::Rax);
-                    } else if args.len() == 1
-                        && self.m.core.enums[ctor.enum_id].name.ends_with("ExitCode")
-                    {
-                        self.load_operand(ctx, &args[0], Reg::Rax);
-                        self.store_var(ctx, d, Reg::Rax);
                     } else {
-                        self.errors.push(AsmError::new(
-                            AsmErrorKind::Unsupported,
-                            format!(
-                                "heap constructor `{}` in `{}` is not supported on target `asm` yet",
-                                self.m.core.enums[ctor.enum_id].name, f.name
-                            ),
-                        ));
+                        // Heap enum/record object: [u64 tag, field_0, field_1, ...]
+                        let bytes = ((1 + args.len()) * 8) as u32;
+                        self.buf.mov_imm32(Reg::Rdi, bytes);
+                        self.buf.call(self.alloc_helper);
+                        self.store_var(ctx, d, Reg::Rax);
+                        self.buf.mov_imm64(Reg::Rcx, ctor.variant as u64);
+                        self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::Rcx);
+                        for (i, arg) in args.iter().enumerate() {
+                            self.load_operand(ctx, arg, Reg::Rax);
+                            self.load_var(ctx, d, Reg::Rcx);
+                            self.buf
+                                .mov_mr_disp32(Reg::Rcx, ((i + 1) * 8) as i32, Reg::Rax);
+                        }
                     }
                 }
             }
-            Value::Field { base, ctor, index } => {
+            Value::Field { base, index, .. } => {
                 if let Some(d) = dst {
-                    if *index == 0 && self.m.core.enums[ctor.enum_id].name.ends_with("ExitCode") {
-                        self.load_var(ctx, *base, Reg::Rax);
-                        self.store_var(ctx, d, Reg::Rax);
-                    } else {
-                        self.errors.push(AsmError::new(
-                            AsmErrorKind::Unsupported,
-                            format!(
-                                "heap field access `{}` in `{}` is not supported on target `asm` yet",
-                                self.m.core.enums[ctor.enum_id].name, f.name
-                            ),
-                        ));
-                    }
+                    self.load_var(ctx, *base, Reg::Rcx);
+                    self.buf
+                        .mov_rm_disp32(Reg::Rax, Reg::Rcx, ((*index + 1) * 8) as i32);
+                    self.store_var(ctx, d, Reg::Rax);
                 }
             }
-            Value::Tag(v) | Value::Coerce(v) => {
+            Value::Tag(v) => {
+                if let Some(d) = dst {
+                    self.load_var(ctx, *v, Reg::Rax);
+                    if f.vars[*v].repr == Repr::Ref {
+                        self.buf.mov_rm_disp32(Reg::Rax, Reg::Rax, 0);
+                    }
+                    self.store_var(ctx, d, Reg::Rax);
+                }
+            }
+            Value::Coerce(v) => {
                 if let Some(d) = dst {
                     self.load_var(ctx, *v, Reg::Rax);
                     self.store_var(ctx, d, Reg::Rax);
@@ -1012,14 +1042,84 @@ impl<'a> X86Emitter<'a> {
                     self.store_var(ctx, d, Reg::Rax);
                 }
             }
-            Value::List { .. }
-            | Value::ListIsEmpty(_)
-            | Value::ListHead(_)
-            | Value::ListTail(_)
-            | Value::FnRef(_)
+            Value::List { elems, tail } => {
+                if let Some(d) = dst {
+                    // Cons cell layout: [head: u64, tail_ptr: u64]; empty list = 0 (NULL).
+                    if let Some(t) = tail {
+                        self.load_operand(ctx, t, Reg::Rax);
+                    } else {
+                        self.buf.mov_imm32(Reg::Rax, 0);
+                    }
+                    self.store_var(ctx, d, Reg::Rax);
+                    for elem in elems.iter().rev() {
+                        self.buf.mov_imm32(Reg::Rdi, 16);
+                        self.buf.call(self.alloc_helper);
+                        self.buf.mov_rr(Reg::R11, Reg::Rax);
+                        self.load_operand(ctx, elem, Reg::Rax);
+                        self.load_var(ctx, d, Reg::Rcx);
+                        self.buf.mov_mr_disp32(Reg::R11, 0, Reg::Rax);
+                        self.buf.mov_mr_disp32(Reg::R11, 8, Reg::Rcx);
+                        self.store_var(ctx, d, Reg::R11);
+                    }
+                }
+            }
+            Value::ListIsEmpty(v) => {
+                if let Some(d) = dst {
+                    self.load_var(ctx, *v, Reg::Rax);
+                    self.buf.test_rr(true, Reg::Rax, Reg::Rax);
+                    self.buf.setcc_bool(Cond::E, Reg::Rax);
+                    self.store_var(ctx, d, Reg::Rax);
+                }
+            }
+            Value::ListHead(v) => {
+                if let Some(d) = dst {
+                    self.load_var(ctx, *v, Reg::Rcx);
+                    self.buf.mov_rm_disp32(Reg::Rax, Reg::Rcx, 0);
+                    self.store_var(ctx, d, Reg::Rax);
+                }
+            }
+            Value::ListTail(v) => {
+                if let Some(d) = dst {
+                    self.load_var(ctx, *v, Reg::Rcx);
+                    self.buf.mov_rm_disp32(Reg::Rax, Reg::Rcx, 8);
+                    self.store_var(ctx, d, Reg::Rax);
+                }
+            }
+            Value::MakeClosure { function, captures } => {
+                if let Some(d) = dst {
+                    // Closure layout: [fn_ptr: u64, capture_0, capture_1, ...]
+                    let bytes = ((1 + captures.len()) * 8) as u32;
+                    self.buf.mov_imm32(Reg::Rdi, bytes);
+                    self.buf.call(self.alloc_helper);
+                    self.store_var(ctx, d, Reg::Rax);
+                    let fn_lbl = self.fn_labels[function];
+                    self.buf.lea_rip_label(Reg::Rcx, fn_lbl);
+                    self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::Rcx);
+                    for (i, &cap) in captures.iter().enumerate() {
+                        self.load_var(ctx, cap, Reg::Rax);
+                        self.load_var(ctx, d, Reg::Rcx);
+                        self.buf
+                            .mov_mr_disp32(Reg::Rcx, ((i + 1) * 8) as i32, Reg::Rax);
+                    }
+                }
+            }
+            Value::EnvGet { env, index } => {
+                if let Some(d) = dst {
+                    self.load_var(ctx, *env, Reg::Rcx);
+                    self.buf
+                        .mov_rm_disp32(Reg::Rax, Reg::Rcx, ((*index + 1) * 8) as i32);
+                    self.store_var(ctx, d, Reg::Rax);
+                }
+            }
+            Value::EvExtend { base, bindings } if base.is_none() && bindings.is_empty() => {
+                // Empty evidence table is NULL (0), passed to pure function values.
+                if let Some(d) = dst {
+                    self.buf.mov_imm32(Reg::Rax, 0);
+                    self.store_var(ctx, d, Reg::Rax);
+                }
+            }
+            Value::FnRef(_)
             | Value::Closure(_)
-            | Value::MakeClosure { .. }
-            | Value::EnvGet { .. }
             | Value::EvLookup { .. }
             | Value::EvExtend { .. }
             | Value::Handler { .. }
@@ -1029,7 +1129,7 @@ impl<'a> X86Emitter<'a> {
                 self.errors.push(AsmError::new(
                     AsmErrorKind::Unsupported,
                     format!(
-                        "heap/closure construct in `{}` is not supported on target `asm` yet",
+                        "effect/error construct in `{}` is not supported on target `asm` yet",
                         f.name
                     ),
                 ));

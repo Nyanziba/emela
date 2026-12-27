@@ -730,6 +730,10 @@ impl<'a> AArch64Emitter<'a> {
                 let default_lbl = self.buf.new_label();
 
                 self.load_var(ctx, scrut_var, 9);
+                if matches!(*on, SwitchOn::Tag(_)) && f.vars[scrut_var].repr == Repr::Ref {
+                    // Heap enum object: word 0 stores the variant tag.
+                    self.buf.ldr_uoff64(9, 9, 0);
+                }
                 for (case, &lbl) in cases.iter().zip(&case_labels) {
                     for key in &case.keys {
                         let key_val: u64 = match key {
@@ -844,11 +848,34 @@ impl<'a> AArch64Emitter<'a> {
                             self.store_var(ctx, d, 0);
                         }
                     }
-                    Callee::Indirect(_) | Callee::Op { .. } => {
+                    Callee::Indirect(cls_var) => {
+                        if args.len() > 7 {
+                            self.errors.push(AsmError::new(
+                                AsmErrorKind::Unsupported,
+                                format!(
+                                    "closure call with {} args (> 7) in `{}`",
+                                    args.len(),
+                                    f.name
+                                ),
+                            ));
+                            return;
+                        }
+                        self.load_var(ctx, *cls_var, 0);
+                        for (i, arg) in args.iter().enumerate() {
+                            self.load_operand(ctx, arg, (i + 1) as u32);
+                        }
+                        // Closure object layout: [fn_ptr, capture_0, capture_1, ...]
+                        self.buf.ldr_uoff64(16, 0, 0);
+                        self.buf.blr(16);
+                        if let Some(d) = dst {
+                            self.store_var(ctx, d, 0);
+                        }
+                    }
+                    Callee::Op { .. } => {
                         self.errors.push(AsmError::new(
                             AsmErrorKind::Unsupported,
                             format!(
-                                "indirect/effect call in `{}` is not supported on target `asm` yet",
+                                "effect call in `{}` is not supported on target `asm` yet",
                                 f.name
                             ),
                         ));
@@ -913,47 +940,40 @@ impl<'a> AArch64Emitter<'a> {
             },
             Value::Builtin { op, args } => self.emit_builtin(f, ctx, dst, *op, args),
             Value::Make { ctor, args } => {
-                // Unit enum constructors (no fields) are represented as their integer tag.
-                // Single-Int newtype like `ExitCode(n)` carries its Int payload directly.
                 if let Some(d) = dst {
-                    if args.is_empty() {
+                    if f.vars[d].repr != Repr::Ref {
+                        // Unit-only enum (all variants have 0 fields): immediate integer tag.
                         self.buf.load_imm64(9, ctor.variant as u64);
                         self.store_var(ctx, d, 9);
-                    } else if args.len() == 1
-                        && self.m.core.enums[ctor.enum_id].name.ends_with("ExitCode")
-                    {
-                        self.load_operand(ctx, &args[0], 9);
-                        self.store_var(ctx, d, 9);
                     } else {
-                        self.errors.push(AsmError::new(
-                            AsmErrorKind::Unsupported,
-                            format!(
-                                "heap constructor `{}` in `{}` is not supported on target `asm` yet",
-                                self.m.core.enums[ctor.enum_id].name, f.name
-                            ),
-                        ));
+                        // Heap enum/record object: [u64 tag, field_0, field_1, ...]
+                        let bytes = ((1 + args.len()) * 8) as u64;
+                        self.buf.load_imm64(0, bytes);
+                        self.buf.bl(self.alloc_helper);
+                        self.store_var(ctx, d, 0);
+                        self.buf.load_imm64(9, ctor.variant as u64);
+                        self.buf.str_uoff64(9, 0, 0);
+                        for (i, arg) in args.iter().enumerate() {
+                            self.load_operand(ctx, arg, 9);
+                            self.load_var(ctx, d, 10);
+                            self.buf.str_uoff64(9, 10, ((i + 1) * 8) as u32);
+                        }
                     }
                 }
             }
-            Value::Field { base, ctor, index } => {
+            Value::Field { base, index, .. } => {
                 if let Some(d) = dst {
-                    if *index == 0 && self.m.core.enums[ctor.enum_id].name.ends_with("ExitCode") {
-                        self.load_var(ctx, *base, 9);
-                        self.store_var(ctx, d, 9);
-                    } else {
-                        self.errors.push(AsmError::new(
-                            AsmErrorKind::Unsupported,
-                            format!(
-                                "heap field access `{}` in `{}` is not supported on target `asm` yet",
-                                self.m.core.enums[ctor.enum_id].name, f.name
-                            ),
-                        ));
-                    }
+                    self.load_var(ctx, *base, 10);
+                    self.buf.ldr_uoff64(9, 10, ((*index + 1) * 8) as u32);
+                    self.store_var(ctx, d, 9);
                 }
             }
             Value::Tag(v) => {
                 if let Some(d) = dst {
                     self.load_var(ctx, *v, 9);
+                    if f.vars[*v].repr == Repr::Ref {
+                        self.buf.ldr_uoff64(9, 9, 0);
+                    }
                     self.store_var(ctx, d, 9);
                 }
             }
@@ -988,14 +1008,82 @@ impl<'a> AArch64Emitter<'a> {
                     self.store_var(ctx, d, 9);
                 }
             }
-            Value::List { .. }
-            | Value::ListIsEmpty(_)
-            | Value::ListHead(_)
-            | Value::ListTail(_)
-            | Value::FnRef(_)
+            Value::List { elems, tail } => {
+                if let Some(d) = dst {
+                    // Cons cell layout: [head: u64, tail_ptr: u64]; empty list = 0 (NULL).
+                    if let Some(t) = tail {
+                        self.load_operand(ctx, t, 9);
+                    } else {
+                        self.buf.movz(9, 0, 0);
+                    }
+                    self.store_var(ctx, d, 9);
+                    for elem in elems.iter().rev() {
+                        self.buf.movz(0, 16, 0);
+                        self.buf.bl(self.alloc_helper);
+                        self.buf.mov_reg(11, 0);
+                        self.load_operand(ctx, elem, 9);
+                        self.load_var(ctx, d, 10);
+                        self.buf.str_uoff64(9, 11, 0);
+                        self.buf.str_uoff64(10, 11, 8);
+                        self.store_var(ctx, d, 11);
+                    }
+                }
+            }
+            Value::ListIsEmpty(v) => {
+                if let Some(d) = dst {
+                    self.load_var(ctx, *v, 9);
+                    self.buf.cmp_imm(true, 9, 0);
+                    self.buf.cset(9, Cond::Eq);
+                    self.store_var(ctx, d, 9);
+                }
+            }
+            Value::ListHead(v) => {
+                if let Some(d) = dst {
+                    self.load_var(ctx, *v, 10);
+                    self.buf.ldr_uoff64(9, 10, 0);
+                    self.store_var(ctx, d, 9);
+                }
+            }
+            Value::ListTail(v) => {
+                if let Some(d) = dst {
+                    self.load_var(ctx, *v, 10);
+                    self.buf.ldr_uoff64(9, 10, 8);
+                    self.store_var(ctx, d, 9);
+                }
+            }
+            Value::MakeClosure { function, captures } => {
+                if let Some(d) = dst {
+                    // Closure layout: [fn_ptr: u64, capture_0, capture_1, ...]
+                    let bytes = ((1 + captures.len()) * 8) as u64;
+                    self.buf.load_imm64(0, bytes);
+                    self.buf.bl(self.alloc_helper);
+                    self.store_var(ctx, d, 0);
+                    let fn_lbl = self.fn_labels[function];
+                    self.buf.adr(9, fn_lbl);
+                    self.buf.str_uoff64(9, 0, 0);
+                    for (i, &cap) in captures.iter().enumerate() {
+                        self.load_var(ctx, cap, 9);
+                        self.load_var(ctx, d, 10);
+                        self.buf.str_uoff64(9, 10, ((i + 1) * 8) as u32);
+                    }
+                }
+            }
+            Value::EnvGet { env, index } => {
+                if let Some(d) = dst {
+                    self.load_var(ctx, *env, 10);
+                    self.buf.ldr_uoff64(9, 10, ((*index + 1) * 8) as u32);
+                    self.store_var(ctx, d, 9);
+                }
+            }
+            Value::EvExtend { base, bindings } if base.is_none() && bindings.is_empty() => {
+                // Empty evidence table is NULL (0), passed to pure function values.
+                if let Some(d) = dst {
+                    self.buf.movz(9, 0, 0);
+                    self.store_var(ctx, d, 9);
+                }
+            }
+            Value::FnRef(_)
             | Value::Closure(_)
-            | Value::MakeClosure { .. }
-            | Value::EnvGet { .. }
             | Value::EvLookup { .. }
             | Value::EvExtend { .. }
             | Value::Handler { .. }
@@ -1005,7 +1093,7 @@ impl<'a> AArch64Emitter<'a> {
                 self.errors.push(AsmError::new(
                     AsmErrorKind::Unsupported,
                     format!(
-                        "heap/closure construct in `{}` is not supported on target `asm` yet",
+                        "effect/error construct in `{}` is not supported on target `asm` yet",
                         f.name
                     ),
                 ));

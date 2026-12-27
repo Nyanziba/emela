@@ -550,6 +550,88 @@ fn main() {
     );
 }
 
+#[test]
+fn parity_enums_records_recursive_trees_lists_and_closures() {
+    assert_parity(
+        "enums_records_and_trees",
+        r#"
+enum Color {
+  Red
+  Rgb(Int, Int, Int)
+}
+
+type Point(x: Int, y: Int)
+
+enum Tree {
+  Leaf
+  Node(Tree, Int, Tree)
+}
+
+fn insert(t: Tree, v: Int) -> Tree {
+  t match {
+    Leaf -> Node(Leaf, v, Leaf)
+    Node(l, x, r) where v < x -> Node(insert(l, v), x, r)
+    Node(l, x, r) -> Node(l, x, insert(r, v))
+  }
+}
+
+fn sum_tree(t: Tree) -> Int {
+  t match {
+    Leaf -> 0
+    Node(l, x, r) -> sum_tree(l) + x + sum_tree(r)
+  }
+}
+
+fn color_val(c: Color) -> Int {
+  c match {
+    Red -> 0
+    Rgb(r, g, b) -> r * 100 + g * 10 + b
+  }
+}
+
+fn main() {
+  _ = dbg(color_val(Red))
+  _ = dbg(color_val(Rgb(1, 2, 3)))
+  p = Point(10, 32)
+  _ = dbg(p.x + p.y)
+  t = Leaf |> insert(5) |> insert(2) |> insert(8) |> insert(1) |> insert(3)
+  _ = dbg(sum_tree(t))
+}
+"#,
+        &[],
+    );
+
+    assert_parity(
+        "lists_and_closures",
+        r#"
+fn apply(f: fn(Int) -> Int, x: Int) -> Int { f(x) }
+
+fn make_mul(n: Int) -> fn(Int) -> Int {
+  |x| x * n
+}
+
+fn adder(a: Int) -> fn(Int) -> fn(Int) -> Int {
+  |b| |c| a + b + c
+}
+
+fn main() {
+  k = 10
+  _ = dbg(apply(|x| x + k, 5))
+  _ = dbg(make_mul(6)(7))
+  _ = dbg(adder(10)(20)(12))
+
+  xs = [1, 2, 3, 4, 5]
+  ys = List.map(xs, |x| x * 10 + 1)
+  total = List.fold(ys, 0, |acc, x| acc + x)
+  _ = dbg(total)
+  _ = dbg(List.length(xs))
+  _ = dbg(List.fold(List.reverse(xs), 0, |acc, x| acc * 10 + x))
+}
+"#,
+        &[],
+    );
+}
+
 // ============================================================================
 // Pillar 2B: Strict Bidirectional XFAIL Burndown Ledger
 // ============================================================================
@@ -594,36 +676,6 @@ fn main() {
     None -> 0
   }
   _ = dbg(v)
-}
-"#,
-    ),
-    (
-        "user_enum_and_match",
-        r#"
-enum Color {
-  Red
-  Rgb(Int, Int, Int)
-}
-
-fn make(a: Int, b: Int, c: Int) -> Color { Rgb(a, b, c) }
-
-fn main() {
-  c = make(1, 2, 3)
-  v = c match {
-    Red -> 0
-    Rgb(r, g, b) -> r + g + b
-  }
-  _ = dbg(v)
-}
-"#,
-    ),
-    (
-        "closure_capture",
-        r#"
-fn apply(f: fn(Int) -> Int, x: Int) -> Int { f(x) }
-fn main() {
-  k = 10
-  _ = dbg(apply(|x| x + k, 5))
 }
 "#,
     ),

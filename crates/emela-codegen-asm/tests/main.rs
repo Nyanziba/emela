@@ -651,6 +651,7 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
     a64.cbz(true, 0, a64_end);
     a64.cbnz(false, 1, a64_end);
     a64.bind(a64_end);
+    a64.blr(16);
     a64.ret();
     a64.svc(0);
     a64.svc(0x80);
@@ -719,6 +720,7 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
   cbz x0, 1f
   cbnz w1, 1f
 1:
+  blr x16
   ret
   svc #0
   svc #0x80
@@ -824,6 +826,8 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
     x64.cvttsd2si(false, Reg::Rax, 0);
     x64.cvttsd2si(true, Reg::R9, 1);
     x64.bind(x64_target);
+    x64.call_r(Reg::Rax);
+    x64.call_r(Reg::R12);
     x64.pop(Reg::R12);
     x64.pop(Reg::Rbp);
     x64.syscall();
@@ -894,6 +898,8 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
   cvttsd2si eax, xmm0
   cvttsd2si r9, xmm1
 1:
+  call rax
+  call r12
   pop r12
   pop rbp
   syscall

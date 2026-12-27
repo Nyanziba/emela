@@ -178,6 +178,13 @@ fn sum_to(n: Int) -> Int {
   }
 }
 
+enum Boxed {
+  Empty
+  Pair(Int, Int)
+}
+
+fn apply_fn(f: fn(Int) -> Int, x: Int) -> Int { f(x) }
+
 fn check_semantics() -> Int {
   int_min = -2147483647 - 1
   ok1 = if (int_min / -1) == int_min { 1 } else { 0 }
@@ -185,7 +192,15 @@ fn check_semantics() -> Int {
   ok3 = if Float.round(2.5) == 3 && Float.round(-2.5) == -3 { 1 } else { 0 }
   ok4 = if Float.floor(2147483647.5) == 2147483647 && Float.ceil(-2147483648.5) == int_min { 1 } else { 0 }
   ok5 = if Int.shift_left(1, 32) == 0 && Ord.compare(int_min, 1) == Less { 1 } else { 0 }
-  ok1 + ok2 + ok3 + ok4 + ok5
+  p = Pair(2, 3)
+  pv = p match {
+    Empty -> 0
+    Pair(x, y) -> x + y
+  }
+  k = 10
+  ls = List.fold(List.map([1, 2, 3], |x| apply_fn(|y| y + k, x)), 0, |a, b| a + b)
+  ok6 = if pv == 5 && ls == 36 { 1 } else { 0 }
+  ok1 + ok2 + ok3 + ok4 + ok5 + ok6
 }
 
 fn main() -> ExitCode {
@@ -242,9 +257,9 @@ fn main() -> ExitCode {
                     .output()
                     .expect("run host exe");
                 let stderr = String::from_utf8_lossy(&out.stderr);
-                assert_eq!(out.status.code(), Some(75), "host stderr: {stderr}");
+                assert_eq!(out.status.code(), Some(76), "host stderr: {stderr}");
                 assert!(
-                    stderr.contains("asm-cross: fib=55 sum=15 sem=5 u64=18446744073709551615"),
+                    stderr.contains("asm-cross: fib=55 sum=15 sem=6 u64=18446744073709551615"),
                     "host stderr: {stderr}"
                 );
             }
@@ -275,11 +290,11 @@ fn main() -> ExitCode {
                 let stderr = String::from_utf8_lossy(&out.stderr);
                 assert_eq!(
                     out.status.code(),
-                    Some(75),
+                    Some(76),
                     "docker {docker_plat} failed: stderr={stderr}"
                 );
                 assert!(
-                    stderr.contains("asm-cross: fib=55 sum=15 sem=5 u64=18446744073709551615"),
+                    stderr.contains("asm-cross: fib=55 sum=15 sem=6 u64=18446744073709551615"),
                     "docker {docker_plat} stderr={stderr}"
                 );
             }
