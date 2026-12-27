@@ -299,6 +299,18 @@ impl X86_64Buf {
             .push(0xC0 | (((idx as u8) & 7) << 3) | ((base as u8) & 7));
     }
 
+    /// `mov dst, qword ptr [base + idx*8 + disp8]` (`idx != Rsp`; works for ALL 16 base regs including `Rbp`/`R13`).
+    pub fn mov_rm_indexed8_disp8(&mut self, dst: Reg, base: Reg, idx: Reg, disp8: i8) {
+        debug_assert!(idx != Reg::Rsp);
+        self.bytes
+            .push(Self::rex(true, dst as u8, idx as u8, base as u8));
+        self.bytes.push(0x8B);
+        self.bytes.push(0x40 | (((dst as u8) & 7) << 3) | 0x04);
+        self.bytes
+            .push(0xC0 | (((idx as u8) & 7) << 3) | ((base as u8) & 7));
+        self.bytes.push(disp8 as u8);
+    }
+
     /// `mov qword ptr [base + idx*8], src` (`idx != Rsp`, `base != Rbp/R13`).
     pub fn mov_mr_indexed8(&mut self, base: Reg, idx: Reg, src: Reg) {
         debug_assert!(idx != Reg::Rsp && ((base as u8) & 7) != 5);
@@ -332,6 +344,32 @@ impl X86_64Buf {
 
     pub fn sub_rr(&mut self, dst: Reg, src: Reg) {
         self.sub_rr_sized(true, dst, src);
+    }
+
+    pub fn add_r_imm32_sized(&mut self, is64: bool, dst: Reg, imm: i32) {
+        self.emit_rex_if_needed(is64, 0, 0, dst as u8);
+        if let Ok(imm8) = i8::try_from(imm) {
+            self.bytes.push(0x83);
+            self.bytes.push(0xC0 | ((dst as u8) & 7));
+            self.bytes.push(imm8 as u8);
+        } else {
+            self.bytes.push(0x81);
+            self.bytes.push(0xC0 | ((dst as u8) & 7));
+            self.bytes.extend_from_slice(&imm.to_le_bytes());
+        }
+    }
+
+    pub fn sub_r_imm32_sized(&mut self, is64: bool, dst: Reg, imm: i32) {
+        self.emit_rex_if_needed(is64, 0, 0, dst as u8);
+        if let Ok(imm8) = i8::try_from(imm) {
+            self.bytes.push(0x83);
+            self.bytes.push(0xE8 | ((dst as u8) & 7));
+            self.bytes.push(imm8 as u8);
+        } else {
+            self.bytes.push(0x81);
+            self.bytes.push(0xE8 | ((dst as u8) & 7));
+            self.bytes.extend_from_slice(&imm.to_le_bytes());
+        }
     }
 
     pub fn add_r_imm32(&mut self, dst: Reg, imm: i32) {
@@ -522,6 +560,40 @@ impl X86_64Buf {
         self.bytes.push(Self::rex(true, xmm, 0, dst as u8));
         self.bytes.extend_from_slice(&[0x0F, 0x7E]);
         self.bytes.push(0xC0 | ((xmm & 7) << 3) | ((dst as u8) & 7));
+    }
+
+    /// `movsd dst_xmm, src_xmm` (`F2 0F 10 /r`, `xmm0..xmm7`).
+    pub fn movsd_rr(&mut self, dst: u8, src: u8) {
+        self.bytes
+            .extend_from_slice(&[0xF2, 0x0F, 0x10, 0xC0 | ((dst & 7) << 3) | (src & 7)]);
+    }
+
+    /// `movsd dst_xmm, qword ptr [base + disp32]` (`xmm0..xmm7`).
+    pub fn movsd_rm_disp32(&mut self, dst: u8, base: Reg, disp32: i32) {
+        self.bytes.push(0xF2);
+        self.emit_rex_if_needed(false, dst, 0, base as u8);
+        self.bytes.extend_from_slice(&[0x0F, 0x10]);
+        self.emit_modrm_disp32(dst, base, disp32);
+    }
+
+    /// `movsd qword ptr [base + disp32], src_xmm` (`xmm0..xmm7`).
+    pub fn movsd_mr_disp32(&mut self, base: Reg, disp32: i32, src: u8) {
+        self.bytes.push(0xF2);
+        self.emit_rex_if_needed(false, src, 0, base as u8);
+        self.bytes.extend_from_slice(&[0x0F, 0x11]);
+        self.emit_modrm_disp32(src, base, disp32);
+    }
+
+    /// `movsd dst_xmm, qword ptr [base + idx*8 + disp8]` (`idx != Rsp`, `xmm0..xmm7`, any base).
+    pub fn movsd_rm_indexed8_disp8(&mut self, dst: u8, base: Reg, idx: Reg, disp8: i8) {
+        debug_assert!(idx != Reg::Rsp);
+        self.bytes.push(0xF2);
+        self.emit_rex_if_needed(false, dst, idx as u8, base as u8);
+        self.bytes.extend_from_slice(&[0x0F, 0x10]);
+        self.bytes.push(0x40 | ((dst & 7) << 3) | 0x04);
+        self.bytes
+            .push(0xC0 | (((idx as u8) & 7) << 3) | ((base as u8) & 7));
+        self.bytes.push(disp8 as u8);
     }
 
     pub fn addsd(&mut self, dst: u8, src: u8) {

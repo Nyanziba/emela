@@ -177,3 +177,204 @@ jobs:
           echo "$DIV_OUT" | grep -q "defect: division by zero"
 
           "$EMELA" test --target asm --no-opt --reporter plain
+
+      - name: Benchmark --target asm vs --target native (C -O2)
+        shell: bash
+        run: |
+          set -euo pipefail
+          EMELA="$(pwd)/target/debug/emela"
+          [ -f "$(pwd)/target/debug/emela.exe" ] && EMELA="$(pwd)/target/debug/emela.exe"
+          PY=python3
+          command -v python3 >/dev/null 2>&1 || PY=python
+          "$PY" - "$EMELA" "${{ matrix.name }}" <<'PY'
+          import os, platform, statistics, subprocess, sys, tempfile, time
+
+          emela, runner = sys.argv[1], sys.argv[2]
+          exe = ".exe" if os.name == "nt" else ""
+
+          benches = {
+              "bench_lcg": """
+          fn run(n: Int, a: Int, c: Int) -> Int {
+            loop go(i: 0, x: 1, acc: 0) {
+              if i < n {
+                nx = x * a + c
+                go(i + 1, nx, acc + nx)
+              } else {
+                acc
+              }
+            }
+          }
+          fn main() {
+            r = run(50000000, 1664525, 1013904223)
+            _ = dbg("lcg=#{r}")
+            ()
+          }
+          """,
+              "bench_array": """
+          import Std.Array.{Array}
+
+          fn build_list(n: Int) -> List[Float] {
+            loop go(i: 0, acc: []) {
+              if i < n {
+                go(i + 1, [Float.from_int(i % 97) * 0.125, ..acc])
+              } else {
+                acc
+              }
+            }
+          }
+
+          fn dot(xs: Array[Float], ys: Array[Float], n: Int) -> Float {
+            loop go(i: 0, acc: 0.0) {
+              if i < n {
+                a = Array.get(xs, i).or(0.0)
+                b = Array.get(ys, i).or(0.0)
+                go(i + 1, acc + a * b)
+              } else {
+                acc
+              }
+            }
+          }
+
+          fn main() {
+            xs = Array.from_list(build_list(4096))
+            ys = Array.from_list(build_list(4096))
+            r = loop rep(k: 0, acc: 0.0) {
+              if k < 4883 {
+                rep(k + 1, acc + dot(xs, ys, 4096))
+              } else {
+                acc
+              }
+            }
+            _ = dbg("dot=#{Float.round(r)}")
+            ()
+          }
+          """,
+              "bench_array_match": """
+          import Std.Array.{Array}
+
+          fn build_list(n: Int) -> List[Float] {
+            loop go(i: 0, acc: []) {
+              if i < n {
+                go(i + 1, [Float.from_int(i % 97) * 0.125, ..acc])
+              } else {
+                acc
+              }
+            }
+          }
+
+          fn dot(xs: Array[Float], ys: Array[Float], n: Int) -> Float {
+            loop go(i: 0, acc: 0.0) {
+              if i < n {
+                Array.get(xs, i) match {
+                  None -> acc
+                  Some(a) -> Array.get(ys, i) match {
+                    None -> acc
+                    Some(b) -> go(i + 1, acc + a * b)
+                  }
+                }
+              } else {
+                acc
+              }
+            }
+          }
+
+          fn main() {
+            xs = Array.from_list(build_list(4096))
+            ys = Array.from_list(build_list(4096))
+            r = loop rep(k: 0, acc: 0.0) {
+              if k < 4883 {
+                rep(k + 1, acc + dot(xs, ys, 4096))
+              } else {
+                acc
+              }
+            }
+            _ = dbg("dot_match=#{Float.round(r)}")
+            ()
+          }
+          """,
+              "bench_alloc": """
+          import Std.Array.{Array}
+
+          fn make_list(n: Int) -> List[Int] {
+            loop go(i: 0, acc: []) {
+              if i < n {
+                go(i + 1, [i, ..acc])
+              } else {
+                acc
+              }
+            }
+          }
+
+          fn sum_arr(xs: Array[Int], n: Int) -> Int {
+            loop go(i: 0, acc: 0) {
+              if i < n {
+                go(i + 1, acc + Array.get(xs, i).or(0))
+              } else {
+                acc
+              }
+            }
+          }
+
+          fn main() {
+            xs = Array.from_list(make_list(200000))
+            s = sum_arr(xs, 200000)
+            _ = dbg("alloc=#{s}")
+            ()
+          }
+          """,
+          }
+
+          header = f"### Benchmark ({runner} / {platform.machine()})"
+          print(header)
+          print(f"{'Bench':<18} | {'asm med(min)':>16} | {'nat med(min)':>16} | {'ratio(nat/asm)':>14} | {'parity'}")
+          print("-" * 80)
+          summary_lines = [
+              header,
+              "",
+              "| Bench | `--target asm` med (min) | `--target native` med (min) | Speedup (`nat/asm`) | Parity |",
+              "|---|---:|---:|---:|:---:|",
+          ]
+
+          for name, src in benches.items():
+              with tempfile.TemporaryDirectory() as tmp:
+                  os.makedirs(os.path.join(tmp, "src"))
+                  with open(os.path.join(tmp, "Pome.toml"), "w") as f:
+                      f.write('[pome]\nname = "bench"\nversion = "0.1.0"\nemela = "0.29.2"\n')
+                  with open(os.path.join(tmp, "src", "main.emel"), "w") as f:
+                      f.write(src)
+
+                  subprocess.run([emela, "build", "--target", "asm"], cwd=tmp, check=True)
+                  asm_bin = os.path.join(tmp, "target", "emela", "asm", f"main{exe}")
+                  out_asm = subprocess.run([asm_bin], capture_output=True, text=True, check=True).stderr.strip()
+
+                  nat_ok = subprocess.run([emela, "build", "--target", "native"], cwd=tmp, capture_output=True, text=True).returncode == 0
+                  nat_bin = os.path.join(tmp, "target", "emela", "native", f"main{exe}")
+                  out_nat = subprocess.run([nat_bin], capture_output=True, text=True, check=True).stderr.strip() if nat_ok and os.path.exists(nat_bin) else None
+
+                  asm_t, nat_t = [], []
+                  for _ in range(5):
+                      t0 = time.perf_counter()
+                      subprocess.run([asm_bin], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+                      asm_t.append((time.perf_counter() - t0) * 1000)
+                      if out_nat is not None:
+                          t0 = time.perf_counter()
+                          subprocess.run([nat_bin], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+                          nat_t.append((time.perf_counter() - t0) * 1000)
+
+                  am, amin = statistics.median(asm_t), min(asm_t)
+                  if out_nat is not None:
+                      assert out_asm == out_nat, f"{name} mismatch: asm={out_asm!r} vs nat={out_nat!r}"
+                      nm, nmin = statistics.median(nat_t), min(nat_t)
+                      ratio = nm / am
+                      tag = "WIN" if am < nm else "behind"
+                      print(f"{name:<18} | {am:6.2f} ({amin:5.2f})ms | {nm:6.2f} ({nmin:5.2f})ms | {ratio:6.2f}x {tag:<6} | OK ({out_asm})")
+                      summary_lines.append(f"| `{name}` | {am:.2f} ms ({amin:.2f} ms) | {nm:.2f} ms ({nmin:.2f} ms) | **{ratio:.2f}x** ({tag}) | OK |")
+                  else:
+                      print(f"{name:<18} | {am:6.2f} ({amin:5.2f})ms | {'(native N/A)':>16} | {'-':>14} | {out_asm}")
+                      summary_lines.append(f"| `{name}` | {am:.2f} ms ({amin:.2f} ms) | N/A | - | {out_asm} |")
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a") as sf:
+                  sf.write("\n".join(summary_lines) + "\n\n")
+          PY

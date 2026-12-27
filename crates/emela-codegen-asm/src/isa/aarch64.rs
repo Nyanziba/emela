@@ -172,6 +172,14 @@ impl AArch64Buf {
         self.emit(sf | 0x1B00_7C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
     }
 
+    /// `MADD rd, rn, rm, ra` (`rd = ra + rn * rm`).
+    pub fn madd_reg(&mut self, is64: bool, rd: u32, rn: u32, rm: u32, ra: u32) {
+        let sf = if is64 { 0x8000_0000 } else { 0 };
+        self.emit(
+            sf | 0x1B00_0000 | ((rm & 31) << 16) | ((ra & 31) << 10) | ((rn & 31) << 5) | (rd & 31),
+        );
+    }
+
     pub fn msub_reg(&mut self, is64: bool, rd: u32, rn: u32, rm: u32, ra: u32) {
         let sf = if is64 { 0x8000_0000 } else { 0 };
         self.emit(

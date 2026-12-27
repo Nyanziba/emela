@@ -601,6 +601,8 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
     a64.sub_reg(false, 3, 4, 5);
     a64.neg_reg(true, 6, 7);
     a64.mul_reg(true, 6, 7, 8);
+    a64.madd_reg(true, 0, 1, 2, 3);
+    a64.madd_reg(false, 4, 5, 6, 7);
     a64.msub_reg(true, 15, 9, 11, 10);
     a64.sdiv_reg(true, 9, 10, 11);
     a64.udiv_reg(false, 12, 13, 14);
@@ -681,6 +683,8 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
   sub w3, w4, w5
   neg x6, x7
   mul x6, x7, x8
+  madd x0, x1, x2, x3
+  madd w4, w5, w6, w7
   msub x15, x9, x11, x10
   sdiv x9, x10, x11
   udiv w12, w13, w14
@@ -808,12 +812,15 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
     x64.mov_mr8_indexed(Reg::Rdi, Reg::Rcx, Reg::R11);
     x64.movzx_rm8_indexed(Reg::Rdx, Reg::R9, Reg::Rcx);
     x64.mov_rm_indexed8(Reg::Rax, Reg::R9, Reg::R10);
+    x64.mov_rm_indexed8_disp8(Reg::Rax, Reg::R13, Reg::Rbx, 8);
     x64.mov_mr_indexed8(Reg::Rdi, Reg::Rcx, Reg::R8);
     x64.add_rr(Reg::Rax, Reg::Rcx);
     x64.add_rr_sized(false, Reg::R8, Reg::R9);
     x64.sub_rr(Reg::Rdx, Reg::Rsi);
     x64.sub_rr_sized(false, Reg::Rax, Reg::Rcx);
     x64.add_r_imm32(Reg::Rcx, 0x1234);
+    x64.add_r_imm32_sized(false, Reg::Rbx, 1);
+    x64.sub_r_imm32_sized(false, Reg::R11, 3);
     x64.sub_r_imm32(Reg::Rsp, 0x100);
     x64.imul_rr(Reg::Rax, Reg::Rcx);
     x64.imul_rr_sized(false, Reg::R8, Reg::R9);
@@ -842,6 +849,10 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
     x64.setcc_bool(x86_64::Cond::Ae, Reg::R8);
     x64.movq_xmm_r64(0, Reg::Rax);
     x64.movq_r64_xmm(Reg::R8, 1);
+    x64.movsd_rr(3, 4);
+    x64.movsd_rm_disp32(5, Reg::Rbp, -0x120);
+    x64.movsd_mr_disp32(Reg::Rbp, -0x120, 6);
+    x64.movsd_rm_indexed8_disp8(3, Reg::R13, Reg::Rbx, 8);
     x64.addsd(0, 1);
     x64.subsd(0, 1);
     x64.mulsd(0, 1);
@@ -882,12 +893,15 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
   mov byte ptr [rdi + rcx], r11b
   movzx rdx, byte ptr [r9 + rcx]
   mov rax, qword ptr [r9 + r10*8]
+  mov rax, qword ptr [r13 + rbx*8 + 8]
   mov qword ptr [rdi + rcx*8], r8
   add rax, rcx
   add r8d, r9d
   sub rdx, rsi
   sub eax, ecx
   add rcx, 0x1234
+  add ebx, 1
+  sub r11d, 3
   sub rsp, 0x100
   imul rax, rcx
   imul r8d, r9d
@@ -918,6 +932,10 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
   movzx r8, r8b
   movq xmm0, rax
   movq r8, xmm1
+  movsd xmm3, xmm4
+  movsd xmm5, qword ptr [rbp - 0x120]
+  movsd qword ptr [rbp - 0x120], xmm6
+  movsd xmm3, qword ptr [r13 + rbx*8 + 8]
   addsd xmm0, xmm1
   subsd xmm0, xmm1
   mulsd xmm0, xmm1
