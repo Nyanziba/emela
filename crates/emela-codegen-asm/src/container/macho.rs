@@ -17,10 +17,26 @@ fn push_fixed_str<const N: usize>(out: &mut Vec<u8>, s: &str) {
 ///
 /// `entry_offset` is the byte offset of the entry point (`LC_MAIN`) inside `code`.
 pub fn emit_arm64_executable(code: &[u8], entry_offset: usize, ident: &str) -> Vec<u8> {
-    let code_size = code.len();
+    emit_arm64_executable_split(code, code.len(), entry_offset, ident)
+}
+
+/// Emits a self-signed Darwin arm64 `MH_EXECUTE` binary splitting `__TEXT,__text` (`code_len`
+/// pure instruction bytes) from `__TEXT,__const` (trailing rodata bytes) so `otool -tV` and
+/// debuggers disassemble only instructions.
+pub fn emit_arm64_executable_split(
+    image: &[u8],
+    code_len: usize,
+    entry_offset: usize,
+    ident: &str,
+) -> Vec<u8> {
+    let image_size = image.len();
+    let code_size = code_len.min(image_size);
+    let rodata_size = image_size - code_size;
+    let has_rodata = rodata_size > 0;
+    let nsects: u32 = if has_rodata { 2 } else { 1 };
     let code_off: usize = 0x1000;
     // Apple Silicon requires 16 KiB (0x4000) segment alignment for __TEXT and __LINKEDIT.
-    let text_seg_size = align_up(code_off + code_size, 0x4000);
+    let text_seg_size = align_up(code_off + image_size, 0x4000);
 
     // Ad-hoc CodeDirectory (4 KiB code-signing pages = 2^12).
     let cs_page_size: usize = 4096;
@@ -55,9 +71,10 @@ pub fn emit_arm64_executable(code: &[u8], entry_offset: usize, ident: &str) -> V
     cmds.extend_from_slice(&0u32.to_le_bytes());
     cmds.extend_from_slice(&0u32.to_le_bytes());
 
-    // 2. LC_SEGMENT_64 __TEXT + __text section (72 + 80 = 152 bytes)
+    // 2. LC_SEGMENT_64 __TEXT + __text (+ optional __const) section(s)
+    let text_cmd_size: u32 = 72 + 80 * nsects;
     cmds.extend_from_slice(&0x19u32.to_le_bytes());
-    cmds.extend_from_slice(&152u32.to_le_bytes());
+    cmds.extend_from_slice(&text_cmd_size.to_le_bytes());
     push_fixed_str::<16>(&mut cmds, "__TEXT");
     cmds.extend_from_slice(&vm_base.to_le_bytes());
     cmds.extend_from_slice(&(text_seg_size as u64).to_le_bytes());
@@ -65,9 +82,9 @@ pub fn emit_arm64_executable(code: &[u8], entry_offset: usize, ident: &str) -> V
     cmds.extend_from_slice(&(text_seg_size as u64).to_le_bytes());
     cmds.extend_from_slice(&5u32.to_le_bytes()); // maxprot = R|X
     cmds.extend_from_slice(&5u32.to_le_bytes()); // initprot = R|X
-    cmds.extend_from_slice(&1u32.to_le_bytes()); // nsects = 1
+    cmds.extend_from_slice(&nsects.to_le_bytes());
     cmds.extend_from_slice(&0u32.to_le_bytes());
-    // section_64 __text
+    // section_64 __text (pure instructions only)
     push_fixed_str::<16>(&mut cmds, "__text");
     push_fixed_str::<16>(&mut cmds, "__TEXT");
     cmds.extend_from_slice(&(vm_base + code_off as u64).to_le_bytes());
@@ -80,6 +97,21 @@ pub fn emit_arm64_executable(code: &[u8], entry_offset: usize, ident: &str) -> V
     cmds.extend_from_slice(&0u32.to_le_bytes());
     cmds.extend_from_slice(&0u32.to_le_bytes());
     cmds.extend_from_slice(&0u32.to_le_bytes());
+    if has_rodata {
+        let ro_off = code_off + code_size;
+        push_fixed_str::<16>(&mut cmds, "__const");
+        push_fixed_str::<16>(&mut cmds, "__TEXT");
+        cmds.extend_from_slice(&(vm_base + ro_off as u64).to_le_bytes());
+        cmds.extend_from_slice(&(rodata_size as u64).to_le_bytes());
+        cmds.extend_from_slice(&(ro_off as u32).to_le_bytes());
+        cmds.extend_from_slice(&2u32.to_le_bytes());
+        cmds.extend_from_slice(&0u32.to_le_bytes());
+        cmds.extend_from_slice(&0u32.to_le_bytes());
+        cmds.extend_from_slice(&0u32.to_le_bytes()); // S_REGULAR
+        cmds.extend_from_slice(&0u32.to_le_bytes());
+        cmds.extend_from_slice(&0u32.to_le_bytes());
+        cmds.extend_from_slice(&0u32.to_le_bytes());
+    }
 
     // 3. LC_SEGMENT_64 __LINKEDIT (72 bytes)
     cmds.extend_from_slice(&0x19u32.to_le_bytes());
@@ -156,7 +188,7 @@ pub fn emit_arm64_executable(code: &[u8], entry_offset: usize, ident: &str) -> V
 
     debug_assert!(text_segment.len() <= code_off);
     text_segment.resize(code_off, 0);
-    text_segment.extend_from_slice(code);
+    text_segment.extend_from_slice(image);
     text_segment.resize(text_seg_size, 0);
 
     // ---- SHA-256 Ad-Hoc CodeDirectory (big-endian) ----

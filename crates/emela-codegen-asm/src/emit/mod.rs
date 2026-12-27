@@ -119,13 +119,16 @@ pub(crate) fn emit_aarch64(
         return Err(e.errors);
     }
 
+    let code_len = e.buf.code_len();
     let code = e
         .buf
         .finish()
         .map_err(|msg| vec![AsmError::new(AsmErrorKind::Internal, msg)])?;
 
     let executable = match platform {
-        Platform::MacOsArm64 => macho::emit_arm64_executable(&code, entry_offset, "emela-asm"),
+        Platform::MacOsArm64 => {
+            macho::emit_arm64_executable_split(&code, code_len, entry_offset, "emela-asm")
+        }
         Platform::LinuxAarch64 => {
             elf64::emit_static_executable(elf64::EM_AARCH64, &code, entry_offset)
         }

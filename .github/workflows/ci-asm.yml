@@ -124,6 +124,26 @@ jobs:
 
           cd "$TMP"
           "$EMELA" build --target asm
+
+          # Inspect emitted machine code & binary container per platform (zero external assembler/linker)
+          if [ "${{ matrix.name }}" = "macos-arm64" ]; then
+            codesign --verify --verbose=4 target/emela/asm/main
+            otool -tV target/emela/asm/main | head -n 40
+            if otool -tV target/emela/asm/main | grep -qE $'\t(udf|\\.long)\t'; then
+              echo "::error::invalid instruction found in Mach-O __TEXT,__text"
+              exit 1
+            fi
+          elif [ "${{ matrix.name }}" = "linux-x86_64" ] || [ "${{ matrix.name }}" = "linux-aarch64" ]; then
+            readelf -h -l target/emela/asm/main
+            objdump -D -b binary -m $([ "${{ matrix.name }}" = "linux-x86_64" ] && echo "i386:x86-64" || echo "aarch64") --start-address=0x80 --stop-address=0x160 target/emela/asm/main | head -n 45
+          elif [ "${{ matrix.name }}" = "windows-x86_64" ]; then
+            ls -la target/emela/asm/main.exe
+            if command -v objdump >/dev/null 2>&1; then
+              objdump -f -p target/emela/asm/main.exe | head -n 45
+              objdump -d target/emela/asm/main.exe | head -n 45
+            fi
+          fi
+
           set +e
           OUT="$("$EMELA" run --target asm 2>&1)"
           RC=$?

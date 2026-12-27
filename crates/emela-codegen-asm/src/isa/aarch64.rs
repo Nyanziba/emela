@@ -473,6 +473,11 @@ impl AArch64Buf {
         self.emit(0xD400_0001 | ((imm16 as u32) << 5));
     }
 
+    /// Number of pure instruction bytes emitted so far (excluding appended `.rodata`).
+    pub fn code_len(&self) -> usize {
+        self.words.len() * 4
+    }
+
     /// Finalizes code + rodata, resolves all branch and ADR fixups, and returns the flat byte image.
     pub fn finish(mut self) -> Result<Vec<u8>, String> {
         // Place rodata right after code words (4-byte aligned).
