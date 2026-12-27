@@ -24,6 +24,7 @@ mod source;
 mod target;
 mod version;
 
+pub use backend::asm::CoreAsm;
 pub use backend::c::{
     C_ENTRY_FILE, C_EXECUTABLE, CC_ARGS_ENV, CC_ENV, CoreC, build_executable, cc_command,
     run_native,
@@ -48,9 +49,10 @@ pub use ide::hover::HoverInfo;
 pub use ide::links::{DocumentLink, document_links};
 
 pub use backend::testing::{
-    AGENT_ENV_VARS, JS_TEST_ENTRY_FILE, JS_TEST_OUT_DIR, LowerTests, NATIVE_TEST_OUT_DIR, Reporter,
-    TEST_FAILURE_EXIT_CODE, TestBackend, TestCase, TestModule, TestOptions, TestOutcome,
-    TestReport, TestResult, default_test_out_dir, default_test_out_dir_for, runs_in_agent, test,
+    AGENT_ENV_VARS, ASM_TEST_OUT_DIR, JS_TEST_ENTRY_FILE, JS_TEST_OUT_DIR, LowerTests,
+    NATIVE_TEST_OUT_DIR, Reporter, TEST_FAILURE_EXIT_CODE, TestBackend, TestCase, TestModule,
+    TestOptions, TestOutcome, TestReport, TestResult, default_test_out_dir,
+    default_test_out_dir_for, runs_in_agent, test,
 };
 pub use backend::wasm::{CoreWasm, WASM_ENTRY_FILE};
 pub use check::analysis::Analysis;
@@ -73,8 +75,9 @@ pub use pipeline::{
 };
 pub use project::pome::project_dependencies;
 pub use project::{
-    DOC_OUT_DIR, Dependencies, DependencyPome, DependencyRef, ENTRY_FILE, Input, JS_OUT_DIR,
-    NATIVE_OUT_DIR, SOURCE_DIR, TEST_DIR, WASM_OUT_DIR, enclosing_project_target, project_target,
+    ASM_OUT_DIR, DOC_OUT_DIR, Dependencies, DependencyPome, DependencyRef, ENTRY_FILE, Input,
+    JS_OUT_DIR, NATIVE_OUT_DIR, SOURCE_DIR, TEST_DIR, WASM_OUT_DIR, enclosing_project_target,
+    project_target,
 };
 pub use run::{
     DEFECT_EXIT_CODE, DEFECT_NAME, ERROR_EXIT_CODE, FAIL_KEY, INTERRUPTED_EXIT_CODE, Output,

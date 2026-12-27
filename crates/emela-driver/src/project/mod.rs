@@ -30,6 +30,8 @@ pub const JS_OUT_DIR: &str = "target/emela/js";
 pub const NATIVE_OUT_DIR: &str = "target/emela/native";
 /// The default WASM output directory (`--target wasm`), relative like [`JS_OUT_DIR`].
 pub const WASM_OUT_DIR: &str = "target/emela/wasm";
+/// The default direct machine-code output directory (`--target asm`), relative like [`JS_OUT_DIR`].
+pub const ASM_OUT_DIR: &str = "target/emela/asm";
 /// The default output directory of `emela doc`, relative like [`JS_OUT_DIR`].
 pub const DOC_OUT_DIR: &str = "target/emela/doc";
 
@@ -229,6 +231,7 @@ impl Input {
             Target::Js => self.base.join(JS_OUT_DIR),
             Target::Native => self.base.join(NATIVE_OUT_DIR),
             Target::Wasm => self.base.join(WASM_OUT_DIR),
+            Target::Asm => self.base.join(ASM_OUT_DIR),
         }
     }
 

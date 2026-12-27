@@ -12,12 +12,15 @@ pub enum Target {
     Native,
     /// WebAssembly (WASI) run with `wasmtime` (Tier 1).
     Wasm,
+    /// A standalone native executable emitted directly as machine code without C or an external
+    /// assembler (Tier 2, `[target.asm]`).
+    Asm,
 }
 
 impl Target {
     /// The names `--target` and `[build].target` accept. `c`, the name of the native target
     /// before 0.28, is an unknown target since 0.29 (`[target.native]`).
-    pub const NAMES: [&'static str; 3] = ["js", "native", "wasm"];
+    pub const NAMES: [&'static str; 4] = ["js", "native", "wasm", "asm"];
 
     /// The target that `name` names.
     pub fn parse(name: &str) -> Option<Target> {
@@ -25,6 +28,7 @@ impl Target {
             "js" => Some(Target::Js),
             "native" => Some(Target::Native),
             "wasm" => Some(Target::Wasm),
+            "asm" => Some(Target::Asm),
             _ => None,
         }
     }
@@ -35,6 +39,7 @@ impl Target {
             Target::Js => "js",
             Target::Native => "native",
             Target::Wasm => "wasm",
+            Target::Asm => "asm",
         }
     }
 
@@ -45,12 +50,13 @@ impl Target {
             Target::Js => "js",
             Target::Native => "c",
             Target::Wasm => "wasm",
+            Target::Asm => "asm",
         }
     }
 
     /// The target whose language is `language` ([`Target::language`]).
     pub fn of_language(language: &str) -> Option<Target> {
-        [Target::Js, Target::Native, Target::Wasm]
+        [Target::Js, Target::Native, Target::Wasm, Target::Asm]
             .into_iter()
             .find(|t| t.language() == language)
     }

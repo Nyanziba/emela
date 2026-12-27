@@ -76,6 +76,7 @@ fn run_on(name: &str, src: &str, target: Target) -> Result<Outcome, Vec<String>>
                 |_, _| {},
             )
         }
+        Target::Asm => unreachable!("suspend parity compares js, wasm, and native"),
     };
     let _ = std::fs::remove_dir_all(&options.out_dir);
     match output {

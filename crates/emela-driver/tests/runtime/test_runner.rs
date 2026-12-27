@@ -1228,6 +1228,15 @@ fn run_on(
                 &mut out,
             )
         }
+        Target::Asm => test(
+            fs,
+            input,
+            &mut frontend,
+            &mut emela_driver::CoreAsm::default(),
+            &options,
+            |_| {},
+            &mut out,
+        ),
     };
     let _ = std::fs::remove_dir_all(&options.out_dir);
     Some((analysis, report, String::from_utf8(out).unwrap()))

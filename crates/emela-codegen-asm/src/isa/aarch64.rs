@@ -1,0 +1,537 @@
+//! Direct ARMv8.0-A (AArch64) 32-bit machine-code encoder with label backpatching.
+//!
+//! Uses only ARMv8.0-A baseline instructions so binaries run identically on Apple Silicon,
+//! Raspberry Pi 4/5, and Orange Pi, and never touches Darwin-reserved register `x18`.
+
+use rustc_hash::FxHashMap;
+
+/// AArch64 condition codes (`B.cond`, `CSET`, `CSEL`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Cond {
+    Eq = 0x0,
+    Ne = 0x1,
+    Cs = 0x2, // HS (unsigned >=)
+    Cc = 0x3, // LO (unsigned <)
+    Mi = 0x4, // < 0 / FP <
+    Pl = 0x5,
+    Vs = 0x6, // unordered (NaN)
+    Vc = 0x7,
+    Hi = 0x8, // unsigned >
+    Ls = 0x9, // unsigned <=
+    Ge = 0xA, // signed >=
+    Lt = 0xB, // signed <
+    Gt = 0xC, // signed >
+    Le = 0xD, // signed <=
+}
+
+/// Symbolic label inside an [`AArch64Buf`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Label(pub u32);
+
+#[derive(Debug, Clone, Copy)]
+enum FixupKind {
+    /// `B` / `BL`: signed 26-bit instruction offset (`imm26` at bits 0..26).
+    Branch26,
+    /// `B.cond` / `CBZ` / `CBNZ`: signed 19-bit instruction offset (`imm19` at bits 5..24).
+    Branch19,
+    /// `ADR Xd, label`: signed 21-bit byte offset (`immlo` bits 29..31, `immhi` bits 5..24).
+    Adr21,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Fixup {
+    /// Word index inside `words`.
+    word_idx: usize,
+    target: Label,
+    kind: FixupKind,
+}
+
+/// Streaming AArch64 machine-code buffer with local/function label resolution and rodata pool.
+#[derive(Debug, Default)]
+pub struct AArch64Buf {
+    words: Vec<u32>,
+    next_label: u32,
+    labels: FxHashMap<Label, usize>,
+    fixups: Vec<Fixup>,
+    /// Read-only data appended immediately after `.text` (4-byte aligned), each tagged with a Label.
+    rodata: Vec<(Label, Vec<u8>)>,
+}
+
+impl AArch64Buf {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn new_label(&mut self) -> Label {
+        let id = Label(self.next_label);
+        self.next_label += 1;
+        id
+    }
+
+    pub fn bind(&mut self, label: Label) {
+        let byte_off = self.words.len() * 4;
+        let prev = self.labels.insert(label, byte_off);
+        debug_assert!(prev.is_none(), "label {label:?} bound twice");
+    }
+
+    /// Registers a read-only byte blob that will be placed directly after `.text` and addressable
+    /// via [`Self::adr`].
+    pub fn add_rodata(&mut self, bytes: Vec<u8>) -> Label {
+        let label = self.new_label();
+        self.rodata.push((label, bytes));
+        label
+    }
+
+    pub fn cur_offset(&self) -> usize {
+        self.words.len() * 4
+    }
+
+    #[inline]
+    pub fn emit(&mut self, word: u32) {
+        self.words.push(word);
+    }
+
+    // ---- Integer ALU (64-bit `X` and 32-bit `W`) ----
+
+    pub fn mov_reg(&mut self, rd: u32, rm: u32) {
+        // ORR Xd, XZR, Xm
+        self.emit(0xAA00_03E0 | ((rm & 31) << 16) | (rd & 31));
+    }
+
+    pub fn mov_sp_to_reg(&mut self, rd: u32) {
+        // ADD Xd, SP, #0
+        self.add_imm64(rd, 31, 0);
+    }
+
+    pub fn mov_reg_to_sp(&mut self, rn: u32) {
+        // ADD SP, Xn, #0
+        self.add_imm64(31, rn, 0);
+    }
+
+    pub fn add_imm64(&mut self, rd: u32, rn: u32, imm12: u32) {
+        debug_assert!(imm12 < 4096);
+        self.emit(0x9100_0000 | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31));
+    }
+
+    pub fn sub_imm64(&mut self, rd: u32, rn: u32, imm12: u32) {
+        debug_assert!(imm12 < 4096);
+        self.emit(0xD100_0000 | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31));
+    }
+
+    pub fn add_reg(&mut self, is64: bool, rd: u32, rn: u32, rm: u32) {
+        let sf = if is64 { 0x8000_0000 } else { 0 };
+        self.emit(sf | 0x0B00_0000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
+    }
+
+    pub fn sub_reg(&mut self, is64: bool, rd: u32, rn: u32, rm: u32) {
+        let sf = if is64 { 0x8000_0000 } else { 0 };
+        self.emit(sf | 0x4B00_0000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
+    }
+
+    pub fn neg_reg(&mut self, is64: bool, rd: u32, rm: u32) {
+        // SUB rd, ZR, rm
+        self.sub_reg(is64, rd, 31, rm);
+    }
+
+    pub fn mul_reg(&mut self, is64: bool, rd: u32, rn: u32, rm: u32) {
+        // MADD rd, rn, rm, ZR
+        let sf = if is64 { 0x8000_0000 } else { 0 };
+        self.emit(sf | 0x1B00_7C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
+    }
+
+    pub fn msub_reg(&mut self, is64: bool, rd: u32, rn: u32, rm: u32, ra: u32) {
+        let sf = if is64 { 0x8000_0000 } else { 0 };
+        self.emit(
+            sf | 0x1B00_8000 | ((rm & 31) << 16) | ((ra & 31) << 10) | ((rn & 31) << 5) | (rd & 31),
+        );
+    }
+
+    pub fn sdiv_reg(&mut self, is64: bool, rd: u32, rn: u32, rm: u32) {
+        let sf = if is64 { 0x8000_0000 } else { 0 };
+        self.emit(sf | 0x1AC0_0C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
+    }
+
+    pub fn udiv_reg(&mut self, is64: bool, rd: u32, rn: u32, rm: u32) {
+        let sf = if is64 { 0x8000_0000 } else { 0 };
+        self.emit(sf | 0x1AC0_0800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
+    }
+
+    pub fn and_reg(&mut self, is64: bool, rd: u32, rn: u32, rm: u32) {
+        let sf = if is64 { 0x8000_0000 } else { 0 };
+        self.emit(sf | 0x0A00_0000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
+    }
+
+    pub fn orr_reg(&mut self, is64: bool, rd: u32, rn: u32, rm: u32) {
+        let sf = if is64 { 0x8000_0000 } else { 0 };
+        self.emit(sf | 0x2A00_0000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
+    }
+
+    pub fn eor_reg(&mut self, is64: bool, rd: u32, rn: u32, rm: u32) {
+        let sf = if is64 { 0x8000_0000 } else { 0 };
+        self.emit(sf | 0x4A00_0000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
+    }
+
+    pub fn mvn_reg(&mut self, is64: bool, rd: u32, rm: u32) {
+        // ORN rd, ZR, rm
+        let sf = if is64 { 0x8000_0000 } else { 0 };
+        self.emit(sf | 0x2A20_03E0 | ((rm & 31) << 16) | (rd & 31));
+    }
+
+    pub fn lslv_reg(&mut self, is64: bool, rd: u32, rn: u32, rm: u32) {
+        let sf = if is64 { 0x8000_0000 } else { 0 };
+        self.emit(sf | 0x1AC0_2000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
+    }
+
+    pub fn lsrv_reg(&mut self, is64: bool, rd: u32, rn: u32, rm: u32) {
+        let sf = if is64 { 0x8000_0000 } else { 0 };
+        self.emit(sf | 0x1AC0_2400 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
+    }
+
+    pub fn asrv_reg(&mut self, is64: bool, rd: u32, rn: u32, rm: u32) {
+        let sf = if is64 { 0x8000_0000 } else { 0 };
+        self.emit(sf | 0x1AC0_2800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
+    }
+
+    pub fn sxtw(&mut self, rd: u32, rn: u32) {
+        // SBFM Xd, Xn, #0, #31
+        self.emit(0x9340_7C00 | ((rn & 31) << 5) | (rd & 31));
+    }
+
+    pub fn uxtw(&mut self, rd: u32, rn: u32) {
+        // ORR Wd, WZR, Wn (zero-extends 32-bit into 64-bit Xd)
+        self.emit(0x2A00_03E0 | ((rn & 31) << 16) | (rd & 31));
+    }
+
+    pub fn and_u8_mask(&mut self, rd: u32, rn: u32) {
+        // AND Wd, Wn, #0xFF (N=0, immr=0, imms=7)
+        self.emit(0x1200_1C00 | ((rn & 31) << 5) | (rd & 31));
+    }
+
+    pub fn cmp_reg(&mut self, is64: bool, rn: u32, rm: u32) {
+        // SUBS ZR, rn, rm
+        let sf = if is64 { 0x8000_0000 } else { 0 };
+        self.emit(sf | 0x6B00_001F | ((rm & 31) << 16) | ((rn & 31) << 5));
+    }
+
+    pub fn cmp_imm(&mut self, is64: bool, rn: u32, imm12: u32) {
+        debug_assert!(imm12 < 4096);
+        let sf = if is64 { 0x8000_0000 } else { 0 };
+        self.emit(sf | 0x7100_001F | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5));
+    }
+
+    pub fn cset(&mut self, rd: u32, cond: Cond) {
+        // CSINC Wd, WZR, WZR, invert(cond)
+        let inv = (cond as u32) ^ 1;
+        self.emit(0x1A9F_07E0 | (inv << 12) | (rd & 31));
+    }
+
+    pub fn csel(&mut self, is64: bool, rd: u32, rn: u32, rm: u32, cond: Cond) {
+        let sf = if is64 { 0x8000_0000 } else { 0 };
+        self.emit(
+            sf | 0x1A80_0000
+                | ((rm & 31) << 16)
+                | ((cond as u32) << 12)
+                | ((rn & 31) << 5)
+                | (rd & 31),
+        );
+    }
+
+    // ---- Immediates (MOVZ / MOVK / MOVN) ----
+
+    pub fn movz(&mut self, rd: u32, imm16: u16, hw: u32) {
+        debug_assert!(hw < 4);
+        self.emit(0xD280_0000 | (hw << 21) | ((imm16 as u32) << 5) | (rd & 31));
+    }
+
+    pub fn movk(&mut self, rd: u32, imm16: u16, hw: u32) {
+        debug_assert!(hw < 4);
+        self.emit(0xF280_0000 | (hw << 21) | ((imm16 as u32) << 5) | (rd & 31));
+    }
+
+    pub fn movn(&mut self, rd: u32, imm16: u16, hw: u32) {
+        debug_assert!(hw < 4);
+        self.emit(0x9280_0000 | (hw << 21) | ((imm16 as u32) << 5) | (rd & 31));
+    }
+
+    /// Loads any 64-bit constant into `Xd` using the fewest `MOVZ`/`MOVN`/`MOVK` instructions.
+    pub fn load_imm64(&mut self, rd: u32, val: u64) {
+        if val <= 0xFFFF {
+            self.movz(rd, val as u16, 0);
+            return;
+        }
+        let inv = !val;
+        if inv <= 0xFFFF {
+            self.movn(rd, inv as u16, 0);
+            return;
+        }
+        let mut first = true;
+        for hw in 0..4u32 {
+            let chunk = ((val >> (hw * 16)) & 0xFFFF) as u16;
+            if chunk != 0 || (hw == 0 && val == 0) {
+                if first {
+                    self.movz(rd, chunk, hw);
+                    first = false;
+                } else {
+                    self.movk(rd, chunk, hw);
+                }
+            }
+        }
+    }
+
+    // ---- Memory Load/Store ----
+
+    /// `STP Xt1, Xt2, [Xn, #imm7*8]!` (pre-index signed 7-bit scaled by 8, e.g. `-16`).
+    pub fn stp_pre(&mut self, rt1: u32, rt2: u32, rn: u32, byte_off: i32) {
+        debug_assert!(byte_off % 8 == 0);
+        let imm7 = ((byte_off / 8) as u32) & 0x7F;
+        self.emit(0xA980_0000 | (imm7 << 15) | ((rt2 & 31) << 10) | ((rn & 31) << 5) | (rt1 & 31));
+    }
+
+    /// `LDP Xt1, Xt2, [Xn], #imm7*8` (post-index signed 7-bit scaled by 8, e.g. `16`).
+    pub fn ldp_post(&mut self, rt1: u32, rt2: u32, rn: u32, byte_off: i32) {
+        debug_assert!(byte_off % 8 == 0);
+        let imm7 = ((byte_off / 8) as u32) & 0x7F;
+        self.emit(0xA8C0_0000 | (imm7 << 15) | ((rt2 & 31) << 10) | ((rn & 31) << 5) | (rt1 & 31));
+    }
+
+    /// `STR Xt, [Xn, #uimm12*8]` (unsigned offset, 0..32760).
+    pub fn str_uoff64(&mut self, rt: u32, rn: u32, byte_off: u32) {
+        debug_assert!(byte_off.is_multiple_of(8) && (byte_off / 8) < 4096);
+        let imm12 = byte_off / 8;
+        self.emit(0xF900_0000 | (imm12 << 10) | ((rn & 31) << 5) | (rt & 31));
+    }
+
+    /// `LDR Xt, [Xn, #uimm12*8]` (unsigned offset, 0..32760).
+    pub fn ldr_uoff64(&mut self, rt: u32, rn: u32, byte_off: u32) {
+        debug_assert!(byte_off.is_multiple_of(8) && (byte_off / 8) < 4096);
+        let imm12 = byte_off / 8;
+        self.emit(0xF940_0000 | (imm12 << 10) | ((rn & 31) << 5) | (rt & 31));
+    }
+
+    /// `STUR Xt, [Xn, #simm9]` (signed byte offset `-256..255`).
+    pub fn stur64(&mut self, rt: u32, rn: u32, byte_off: i32) {
+        debug_assert!((-256..=255).contains(&byte_off));
+        let imm9 = (byte_off as u32) & 0x1FF;
+        self.emit(0xF800_0000 | (imm9 << 12) | ((rn & 31) << 5) | (rt & 31));
+    }
+
+    /// `LDUR Xt, [Xn, #simm9]` (signed byte offset `-256..255`).
+    pub fn ldur64(&mut self, rt: u32, rn: u32, byte_off: i32) {
+        debug_assert!((-256..=255).contains(&byte_off));
+        let imm9 = (byte_off as u32) & 0x1FF;
+        self.emit(0xF840_0000 | (imm9 << 12) | ((rn & 31) << 5) | (rt & 31));
+    }
+
+    /// `STRB Wt, [Xn, #uimm12]`.
+    pub fn strb_uoff(&mut self, rt: u32, rn: u32, byte_off: u32) {
+        debug_assert!(byte_off < 4096);
+        self.emit(0x3900_0000 | (byte_off << 10) | ((rn & 31) << 5) | (rt & 31));
+    }
+
+    /// `STRB Wt, [Xn, Xm]`.
+    pub fn strb_reg(&mut self, rt: u32, rn: u32, rm: u32) {
+        self.emit(0x3820_6800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31));
+    }
+
+    /// `LDRB Wt, [Xn, Xm]`.
+    pub fn ldrb_reg(&mut self, rt: u32, rn: u32, rm: u32) {
+        self.emit(0x3860_6800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31));
+    }
+
+    // ---- Scalar Float64 (D registers) ----
+
+    /// `FMOV Dd, Xn` (bit-preserving GPR -> FPR).
+    pub fn fmov_d_from_x(&mut self, dd: u32, xn: u32) {
+        self.emit(0x9E67_0000 | ((xn & 31) << 5) | (dd & 31));
+    }
+
+    /// `FMOV Xd, Dn` (bit-preserving FPR -> GPR).
+    pub fn fmov_x_from_d(&mut self, xd: u32, dn: u32) {
+        self.emit(0x9E66_0000 | ((dn & 31) << 5) | (xd & 31));
+    }
+
+    pub fn fadd_d(&mut self, dd: u32, dn: u32, dm: u32) {
+        self.emit(0x1E60_2800 | ((dm & 31) << 16) | ((dn & 31) << 5) | (dd & 31));
+    }
+
+    pub fn fsub_d(&mut self, dd: u32, dn: u32, dm: u32) {
+        self.emit(0x1E60_3800 | ((dm & 31) << 16) | ((dn & 31) << 5) | (dd & 31));
+    }
+
+    pub fn fmul_d(&mut self, dd: u32, dn: u32, dm: u32) {
+        self.emit(0x1E60_0800 | ((dm & 31) << 16) | ((dn & 31) << 5) | (dd & 31));
+    }
+
+    pub fn fdiv_d(&mut self, dd: u32, dn: u32, dm: u32) {
+        self.emit(0x1E60_1800 | ((dm & 31) << 16) | ((dn & 31) << 5) | (dd & 31));
+    }
+
+    pub fn fneg_d(&mut self, dd: u32, dn: u32) {
+        self.emit(0x1E61_4000 | ((dn & 31) << 5) | (dd & 31));
+    }
+
+    pub fn fcmp_d(&mut self, dn: u32, dm: u32) {
+        self.emit(0x1E60_2000 | ((dm & 31) << 16) | ((dn & 31) << 5));
+    }
+
+    /// `SCVTF Dd, Wn` (signed 32-bit int -> f64).
+    pub fn scvtf_d_from_w(&mut self, dd: u32, wn: u32) {
+        self.emit(0x1E62_0000 | ((wn & 31) << 5) | (dd & 31));
+    }
+
+    /// `FCVTZS Wd, Dn` (truncate toward zero f64 -> i32).
+    pub fn fcvtzs_w_from_d(&mut self, wd: u32, dn: u32) {
+        self.emit(0x1E78_0000 | ((dn & 31) << 5) | (wd & 31));
+    }
+
+    /// `FCVTMS Wd, Dn` (floor toward -inf f64 -> i32).
+    pub fn fcvtms_w_from_d(&mut self, wd: u32, dn: u32) {
+        self.emit(0x1E70_0000 | ((dn & 31) << 5) | (wd & 31));
+    }
+
+    /// `FCVTPS Wd, Dn` (ceil toward +inf f64 -> i32).
+    pub fn fcvtps_w_from_d(&mut self, wd: u32, dn: u32) {
+        self.emit(0x1E68_0000 | ((dn & 31) << 5) | (wd & 31));
+    }
+
+    /// `FCVTAS Wd, Dn` (round ties away from zero f64 -> i32: exact match for `Float.round`!).
+    pub fn fcvtas_w_from_d(&mut self, wd: u32, dn: u32) {
+        self.emit(0x1E64_0000 | ((dn & 31) << 5) | (wd & 31));
+    }
+
+    // ---- Branches, Calls, PC-relative Addressing, Syscalls ----
+
+    pub fn b(&mut self, target: Label) {
+        let word_idx = self.words.len();
+        self.emit(0x1400_0000);
+        self.fixups.push(Fixup {
+            word_idx,
+            target,
+            kind: FixupKind::Branch26,
+        });
+    }
+
+    pub fn bl(&mut self, target: Label) {
+        let word_idx = self.words.len();
+        self.emit(0x9400_0000);
+        self.fixups.push(Fixup {
+            word_idx,
+            target,
+            kind: FixupKind::Branch26,
+        });
+    }
+
+    pub fn b_cond(&mut self, cond: Cond, target: Label) {
+        let word_idx = self.words.len();
+        self.emit(0x5400_0000 | (cond as u32));
+        self.fixups.push(Fixup {
+            word_idx,
+            target,
+            kind: FixupKind::Branch19,
+        });
+    }
+
+    pub fn cbz(&mut self, is64: bool, rt: u32, target: Label) {
+        let word_idx = self.words.len();
+        let sf = if is64 { 0x8000_0000 } else { 0 };
+        self.emit(sf | 0x3400_0000 | (rt & 31));
+        self.fixups.push(Fixup {
+            word_idx,
+            target,
+            kind: FixupKind::Branch19,
+        });
+    }
+
+    pub fn cbnz(&mut self, is64: bool, rt: u32, target: Label) {
+        let word_idx = self.words.len();
+        let sf = if is64 { 0x8000_0000 } else { 0 };
+        self.emit(sf | 0x3500_0000 | (rt & 31));
+        self.fixups.push(Fixup {
+            word_idx,
+            target,
+            kind: FixupKind::Branch19,
+        });
+    }
+
+    /// `ADR Xd, label` (PC-relative address within ±1 MiB).
+    pub fn adr(&mut self, rd: u32, target: Label) {
+        let word_idx = self.words.len();
+        self.emit(0x1000_0000 | (rd & 31));
+        self.fixups.push(Fixup {
+            word_idx,
+            target,
+            kind: FixupKind::Adr21,
+        });
+    }
+
+    pub fn ret(&mut self) {
+        self.emit(0xD65F_03C0);
+    }
+
+    pub fn svc(&mut self, imm16: u16) {
+        self.emit(0xD400_0001 | ((imm16 as u32) << 5));
+    }
+
+    /// Finalizes code + rodata, resolves all branch and ADR fixups, and returns the flat byte image.
+    pub fn finish(mut self) -> Result<Vec<u8>, String> {
+        // Place rodata right after code words (4-byte aligned).
+        let code_len = self.words.len() * 4;
+        let mut rodata_bytes = Vec::new();
+        for (label, data) in self.rodata {
+            let off = code_len + rodata_bytes.len();
+            self.labels.insert(label, off);
+            rodata_bytes.extend_from_slice(&data);
+            while rodata_bytes.len() % 4 != 0 {
+                rodata_bytes.push(0);
+            }
+        }
+
+        for fix in self.fixups {
+            let target_off = *self
+                .labels
+                .get(&fix.target)
+                .ok_or_else(|| format!("unresolved AArch64 label {:?}", fix.target))?;
+            let pc_off = fix.word_idx * 4;
+            let delta_bytes = target_off as isize - pc_off as isize;
+            match fix.kind {
+                FixupKind::Branch26 => {
+                    if delta_bytes % 4 != 0 {
+                        return Err("unaligned B26 branch target".into());
+                    }
+                    let imm26 = delta_bytes / 4;
+                    if !(-(1 << 25)..(1 << 25)).contains(&imm26) {
+                        return Err(format!("B26 target out of range: {imm26}"));
+                    }
+                    self.words[fix.word_idx] |= (imm26 as u32) & 0x03FF_FFFF;
+                }
+                FixupKind::Branch19 => {
+                    if delta_bytes % 4 != 0 {
+                        return Err("unaligned B19 branch target".into());
+                    }
+                    let imm19 = delta_bytes / 4;
+                    if !(-(1 << 18)..(1 << 18)).contains(&imm19) {
+                        return Err(format!("B19 target out of range: {imm19}"));
+                    }
+                    self.words[fix.word_idx] |= ((imm19 as u32) & 0x0007_FFFF) << 5;
+                }
+                FixupKind::Adr21 => {
+                    if !(-(1 << 20)..(1 << 20)).contains(&delta_bytes) {
+                        return Err(format!("ADR target out of range: {delta_bytes}"));
+                    }
+                    let u = delta_bytes as u32;
+                    let immlo = u & 0x3;
+                    let immhi = (u >> 2) & 0x7_FFFF;
+                    self.words[fix.word_idx] |= (immlo << 29) | (immhi << 5);
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(code_len + rodata_bytes.len());
+        for w in self.words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out.extend_from_slice(&rodata_bytes);
+        Ok(out)
+    }
+}

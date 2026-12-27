@@ -74,7 +74,7 @@ fn run_main_on(name: &str, main: &str, target: Target) -> (i32, String, String) 
             &options,
             |_, _| {},
         ),
-        Target::Wasm => unreachable!("the task tests run js and c"),
+        Target::Wasm | Target::Asm => unreachable!("the task tests run js and c"),
     };
     let _ = std::fs::remove_dir_all(&options.out_dir);
     // The programs may still write `use E` as an expression (W4401, deprecated).
@@ -146,7 +146,7 @@ fn run_tests_on(name: &str, main: &str, target: Target) -> Vec<(String, TestOutc
             |_| {},
             &mut out,
         ),
-        Target::Wasm => unreachable!("the task tests run js and c"),
+        Target::Wasm | Target::Asm => unreachable!("the task tests run js and c"),
     };
     let _ = std::fs::remove_dir_all(&options.out_dir);
     // The programs still write `use E` as an expression (W4401, deprecated).

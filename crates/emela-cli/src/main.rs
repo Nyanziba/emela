@@ -8,9 +8,9 @@
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use emela_driver::{
-    Analysis, Backend, BuildOutput, CoreC, CoreJs, CoreWasm, Diagnostic, DoctorFormat, FileSystem,
-    Input, Lower, LowerTests, MemoryFiles, OsFs, Output, Reporter, RunOptions, Runner, SourceDb,
-    Target, TestBackend, TestModule, TestOptions, Typecheck,
+    Analysis, Backend, BuildOutput, CoreAsm, CoreC, CoreJs, CoreWasm, Diagnostic, DoctorFormat,
+    FileSystem, Input, Lower, LowerTests, MemoryFiles, OsFs, Output, Reporter, RunOptions, Runner,
+    SourceDb, Target, TestBackend, TestModule, TestOptions, Typecheck,
 };
 use std::ffi::OsString;
 use std::io::{IsTerminal, Read, Write};
@@ -152,6 +152,8 @@ enum TargetArg {
     Native,
     /// WebAssembly (WASI) run with `wasmtime` (`EMELA_WASMTIME`)
     Wasm,
+    /// Standalone native executable emitted directly as machine code without C or an assembler
+    Asm,
 }
 
 impl TargetArg {
@@ -160,6 +162,7 @@ impl TargetArg {
             TargetArg::Js => Target::Js,
             TargetArg::Native => Target::Native,
             TargetArg::Wasm => Target::Wasm,
+            TargetArg::Asm => Target::Asm,
         }
     }
 }
@@ -473,6 +476,13 @@ fn build(
             &mut CoreWasm::default().with_optimize(optimize),
             &out_dir,
         ),
+        Target::Asm => emela_driver::build(
+            &OsFs,
+            &input,
+            &mut frontend,
+            &mut CoreAsm::default().with_optimize(optimize),
+            &out_dir,
+        ),
     };
     report(&analysis)
 }
@@ -511,6 +521,13 @@ fn run(
             &options,
             target,
             &mut CoreWasm::default().with_optimize(optimize),
+            optimize,
+        ),
+        Target::Asm => run_with(
+            &input,
+            &options,
+            target,
+            &mut CoreAsm::default().with_optimize(optimize),
             optimize,
         ),
     }
@@ -601,6 +618,13 @@ fn test(
             &options,
             target,
             &mut CoreWasm::default().with_optimize(optimize),
+            optimize,
+        ),
+        Target::Asm => test_with(
+            &input,
+            &options,
+            target,
+            &mut CoreAsm::default().with_optimize(optimize),
             optimize,
         ),
     }
