@@ -623,6 +623,8 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
     a64.sxtw(0, 1);
     a64.uxtw(2, 3);
     a64.and_u8_mask(0, 1);
+    a64.and_low_bits_mask(false, 12, 19, 2);
+    a64.and_low_bits_mask(true, 12, 19, 7);
     a64.and_align8(9, 10);
     a64.cmp_reg(true, 0, 1);
     a64.cmp_imm(false, 2, 42);
@@ -718,6 +720,8 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
   sxtw x0, w1
   mov w2, w3
   and w0, w1, #0xff
+  and w12, w19, #0x3
+  and x12, x19, #0x7f
   and x9, x10, #-8
   cmp x0, x1
   cmp w2, #42

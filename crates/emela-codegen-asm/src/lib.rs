@@ -161,6 +161,12 @@ pub fn compile_for_platform(
     if optimize && effective_options.rules.sra {
         emela_lir::opt::scalarize_record_calls(&mut lir);
     }
+    // Always run Perceus drop specialisation (and constructor reuse when optimizing) AFTER
+    // `scalarize_record_calls` compacts statements so `drop_kinds` and `reuse` IDs are final!
+    let _ = emela_lir::opt::drop_spec::run(&mut lir);
+    if optimize {
+        let _ = emela_lir::opt::reuse::run(&mut lir);
+    }
     if cfg!(debug_assertions)
         && let Err(errors) = emela_lir::verify(&lir)
     {

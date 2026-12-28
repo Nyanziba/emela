@@ -730,6 +730,170 @@ pub(super) fn match_canonical_loop(
     }
 }
 
+pub(super) struct DynamicReusePlan {
+    pub(super) old_v: VarId,
+    pub(super) class: usize,
+    pub(super) make_idx: usize,
+    pub(super) dst: VarId,
+    pub(super) variant: u32,
+    pub(super) args: Vec<Operand>,
+}
+
+/// Matches Perceus dynamic FBIP reuse: `Stmt::Drop(old_v)` (`DropKind::Block` with size `class`)
+/// followed by zero or more pure non-allocating scalar/field statements (that do not read `old_v`)
+/// and a `Value::Make` of the EXACT same `block_rc_size_class`.
+///
+/// At runtime, if `[old_v - 8] == 1` (uniquely owned), the block is reused directly in-place with
+/// ZERO free-list push/pop and ZERO `rc = 1` rewrite! Otherwise `rc` is decremented (skipping
+/// `rc == 0`) and a fresh block is popped from the free-list or bump-allocated.
+pub(super) fn match_dynamic_perceus_reuse(
+    core: &emela_core::Module,
+    f: &Function,
+    stmts: &[emela_lir::StmtId],
+    idx: usize,
+) -> Option<DynamicReusePlan> {
+    let Stmt::Drop(old_v) = f.stmts[stmts[idx]] else {
+        return None;
+    };
+    if f.drop_kinds.get(&stmts[idx]) != Some(&emela_lir::DropKind::Block) {
+        return None;
+    }
+    let class = block_rc_size_class(core, f.vars[old_v].ty)?;
+    let limit = stmts.len().min(idx + 14);
+    for (j, &sid) in stmts.iter().enumerate().take(limit).skip(idx + 1) {
+        match &f.stmts[sid] {
+            Stmt::Let {
+                dst: Some(d),
+                value: Value::Make { ctor, args },
+                on_defect: None,
+                on_suspend: None,
+            } => {
+                if !f.reuse.contains_key(&sid)
+                    && block_rc_size_class(core, f.vars[*d].ty) == Some(class)
+                    && !args.contains(&Operand::Var(old_v))
+                {
+                    return Some(DynamicReusePlan {
+                        old_v,
+                        class,
+                        make_idx: j,
+                        dst: *d,
+                        variant: ctor.variant as u32,
+                        args: args.clone(),
+                    });
+                }
+                return None;
+            }
+            Stmt::Let {
+                dst,
+                value,
+                on_defect: None,
+                on_suspend: None,
+            } => {
+                if stmt_reads_var(&f.stmts[sid], old_v) {
+                    return None;
+                }
+                let ok = value_is_pure_fast_step(f, *dst, value)
+                    || matches!(value, Value::Field { .. } | Value::TupleGet { .. });
+                if !ok {
+                    return None;
+                }
+            }
+            Stmt::Let { .. }
+            | Stmt::If { .. }
+            | Stmt::Switch { .. }
+            | Stmt::Loop { .. }
+            | Stmt::Block { .. }
+            | Stmt::Protect { .. }
+            | Stmt::Dup(_)
+            | Stmt::Drop(_) => return None,
+        }
+    }
+    None
+}
+
+pub(super) struct BranchingTailLoop {
+    pub(super) cmp_op: PrimOp,
+    pub(super) cmp_ty: PrimTy,
+    pub(super) cmp_args: Vec<Operand>,
+    pub(super) if_dst: Option<VarId>,
+    pub(super) exit_seq: SeqId,
+    pub(super) cont_seq: SeqId,
+    pub(super) continue_on_true: bool,
+}
+
+/// Matches any `Stmt::Loop` whose body is `if exit_cmp { exit_seq } else { cont_seq }` (or vice
+/// versa) where `exit_seq` has no `Recur` and `cont_seq` terminates every path in `Recur` /
+/// non-yielding exit (`Term::Unreachable | Term::Unwind`), allowing bottom-tested loop emission
+/// with a single back-edge branch instead of 2–3 taken branches per iteration!
+pub(super) fn match_branching_tail_loop(
+    f: &Function,
+    body: SeqId,
+    use_counts: &FxHashMap<VarId, u32>,
+) -> Option<BranchingTailLoop> {
+    let seq = &f.seqs[body];
+    if seq.stmts.len() != 2 {
+        return None;
+    }
+    let Stmt::Let {
+        dst: Some(cond_var),
+        value: Value::Prim { op, ty, args },
+        on_suspend: None,
+        ..
+    } = &f.stmts[seq.stmts[0]]
+    else {
+        return None;
+    };
+    if !matches!(
+        op,
+        PrimOp::Eq | PrimOp::Ne | PrimOp::Lt | PrimOp::Le | PrimOp::Gt | PrimOp::Ge
+    ) || *ty == PrimTy::String
+        || use_counts.get(cond_var).copied().unwrap_or(0) != 1
+    {
+        return None;
+    }
+    let Stmt::If {
+        dst: if_dst,
+        cond: Operand::Var(if_var),
+        then,
+        else_,
+    } = &f.stmts[seq.stmts[1]]
+    else {
+        return None;
+    };
+    if if_var != cond_var {
+        return None;
+    }
+    if !seq_contains_recur(f, *then)
+        && seq_contains_recur(f, *else_)
+        && matches!(f.seqs[*else_].term, Term::Unreachable | Term::Unwind)
+    {
+        Some(BranchingTailLoop {
+            cmp_op: *op,
+            cmp_ty: *ty,
+            cmp_args: args.clone(),
+            if_dst: *if_dst,
+            exit_seq: *then,
+            cont_seq: *else_,
+            continue_on_true: false,
+        })
+    } else if !seq_contains_recur(f, *else_)
+        && seq_contains_recur(f, *then)
+        && matches!(f.seqs[*then].term, Term::Unreachable | Term::Unwind)
+    {
+        Some(BranchingTailLoop {
+            cmp_op: *op,
+            cmp_ty: *ty,
+            cmp_args: args.clone(),
+            if_dst: *if_dst,
+            exit_seq: *else_,
+            cont_seq: *then,
+            continue_on_true: true,
+        })
+    } else {
+        None
+    }
+}
+
 fn stmt_reads_var(stmt: &Stmt, target: VarId) -> bool {
     let op_is = |o: &Operand| *o == Operand::Var(target);
     match stmt {
@@ -1434,6 +1598,56 @@ fn match_f64_dot_loop(
     Some((xs, ys, acc))
 }
 
+/// Returns the 0..8 free-list size class (`words - 1`, covering 8B..=64B payloads) for heap
+/// `Make`/`Tuple` types statically proven reference-free and finalizer-free by `drop_spec`.
+pub(super) fn block_rc_size_class(
+    core: &emela_core::Module,
+    ty: emela_core::TypeId,
+) -> Option<usize> {
+    if emela_lir::repr_of(core, ty) != Repr::Ref
+        || emela_lir::opt::drop_spec::classify(core, ty)
+            != emela_lir::opt::drop_spec::DropKind::Block
+    {
+        return None;
+    }
+    let words = match core.ty(ty) {
+        emela_core::Type::Tuple(fields) => fields.len(),
+        emela_core::Type::Enum(id, _) => {
+            let def = &core.enums[*id];
+            if def.external || def.error {
+                return None;
+            }
+            1 + def.variants.iter().map(|v| v.tys.len()).max().unwrap_or(0)
+        }
+        emela_core::Type::Int
+        | emela_core::Type::Int64
+        | emela_core::Type::UInt8
+        | emela_core::Type::UInt
+        | emela_core::Type::UInt64
+        | emela_core::Type::Float
+        | emela_core::Type::Bool
+        | emela_core::Type::Unit
+        | emela_core::Type::Never
+        | emela_core::Type::String
+        | emela_core::Type::Bytes
+        | emela_core::Type::Array(_)
+        | emela_core::Type::List(_)
+        | emela_core::Type::Fn(_)
+        | emela_core::Type::Handler(_)
+        | emela_core::Type::Evidence
+        | emela_core::Type::Cell(_)
+        | emela_core::Type::FiberScope
+        | emela_core::Type::Any
+        | emela_core::Type::Param(_)
+        | emela_core::Type::Set(_) => return None,
+    };
+    if (1..=8).contains(&words) {
+        Some(words - 1)
+    } else {
+        None
+    }
+}
+
 /// Checks if a loop is a counted `0 <= iv < limit` (+1) loop accessing loop-invariant arrays via
 /// either `ArrayGetOr` OR nested `Array.get match` bounds-check `If`s (`ArrayLoadUnchecked`).
 pub(super) fn match_guarded_array_loop(
@@ -1560,19 +1774,35 @@ pub(super) fn match_guarded_array_loop(
     })
 }
 
-/// Checks if a flat canonical loop is a small pure counted `iv < limit` (+1) loop
-/// eligible for 2x unrolling (e.g. tight LCG / numeric reduction loops).
+pub(super) enum UnrollDir {
+    /// Count-up `iv < limit` with `iv += 1`.
+    UpLt(Operand),
+    /// Count-down `iv > limit_gt` (e.g. `if n <= 0 { exit } else { ... n - 1 }`) with `iv -= 1`.
+    DownGt(i32),
+}
+
+pub(super) struct UnrollableLoop {
+    pub(super) iv: VarId,
+    pub(super) dir: UnrollDir,
+}
+
+/// Checks if a flat canonical loop is a small pure counted `iv < limit` (+1) or
+/// `iv > c` / `iv >= c` (-1) loop eligible for 4x unrolling.
 pub(super) fn match_unrollable_counted_loop(
     f: &Function,
     vars: &[VarId],
     cl: &CanonicalLoop,
-) -> Option<(VarId, Operand)> {
+) -> Option<UnrollableLoop> {
     if cl.cmp_ty != PrimTy::I32 {
         return None;
     }
     let is_lt_continue = (cl.cmp_op == PrimOp::Lt && cl.continue_on_true)
         || (cl.cmp_op == PrimOp::Ge && !cl.continue_on_true);
-    if !is_lt_continue {
+    let is_gt_continue = (cl.cmp_op == PrimOp::Gt && cl.continue_on_true)
+        || (cl.cmp_op == PrimOp::Le && !cl.continue_on_true);
+    let is_ge_continue = (cl.cmp_op == PrimOp::Ge && cl.continue_on_true)
+        || (cl.cmp_op == PrimOp::Lt && !cl.continue_on_true);
+    if !is_lt_continue && !is_gt_continue && !is_ge_continue {
         return None;
     }
     let Operand::Var(iv) = cl.cmp_args[0] else {
@@ -1616,23 +1846,77 @@ pub(super) fn match_unrollable_counted_loop(
     let Operand::Var(iv_next) = cl.recur_args[iv_pos] else {
         return None;
     };
-    let is_plus_one = rseq.stmts.iter().any(|&s| {
-        matches!(
-            &f.stmts[s],
-            Stmt::Let {
-                dst: Some(d),
-                value: Value::Prim {
-                    op: PrimOp::Add,
-                    ty: PrimTy::I32,
-                    args,
-                },
-                ..
-            } if *d == iv_next
-                && ((args[0] == Operand::Var(iv) && args[1] == Operand::Const(Const::Int(1)))
-                    || (args[1] == Operand::Var(iv) && args[0] == Operand::Const(Const::Int(1))))
-        )
-    });
-    if is_plus_one { Some((iv, limit)) } else { None }
+    if is_lt_continue {
+        let is_plus_one = rseq.stmts.iter().any(|&s| {
+            matches!(
+                &f.stmts[s],
+                Stmt::Let {
+                    dst: Some(d),
+                    value: Value::Prim {
+                        op: PrimOp::Add,
+                        ty: PrimTy::I32,
+                        args,
+                    },
+                    ..
+                } if *d == iv_next
+                    && ((args[0] == Operand::Var(iv) && args[1] == Operand::Const(Const::Int(1)))
+                        || (args[1] == Operand::Var(iv) && args[0] == Operand::Const(Const::Int(1))))
+            )
+        });
+        if is_plus_one {
+            return Some(UnrollableLoop {
+                iv,
+                dir: UnrollDir::UpLt(limit),
+            });
+        }
+    }
+    if is_gt_continue || is_ge_continue {
+        let limit_gt = match limit {
+            Operand::Const(Const::Int(c)) if is_gt_continue && c <= i32::MAX - 4 => Some(c),
+            Operand::Const(Const::Int(c))
+                if is_ge_continue && c > i32::MIN && c <= i32::MAX - 3 =>
+            {
+                Some(c - 1)
+            }
+            Operand::Var(_) | Operand::Const(_) => None,
+        }?;
+        let is_minus_one = rseq.stmts.iter().any(|&s| {
+            matches!(
+                &f.stmts[s],
+                Stmt::Let {
+                    dst: Some(d),
+                    value: Value::Prim {
+                        op: PrimOp::Sub,
+                        ty: PrimTy::I32,
+                        args,
+                    },
+                    ..
+                } if *d == iv_next
+                    && args[0] == Operand::Var(iv)
+                    && args[1] == Operand::Const(Const::Int(1))
+            ) || matches!(
+                &f.stmts[s],
+                Stmt::Let {
+                    dst: Some(d),
+                    value: Value::Prim {
+                        op: PrimOp::Add,
+                        ty: PrimTy::I32,
+                        args,
+                    },
+                    ..
+                } if *d == iv_next
+                    && ((args[0] == Operand::Var(iv) && args[1] == Operand::Const(Const::Int(-1)))
+                        || (args[1] == Operand::Var(iv) && args[0] == Operand::Const(Const::Int(-1))))
+            )
+        });
+        if is_minus_one {
+            return Some(UnrollableLoop {
+                iv,
+                dir: UnrollDir::DownGt(limit_gt),
+            });
+        }
+    }
+    None
 }
 
 struct BranchVerifyCtx<'a> {
@@ -4576,12 +4860,15 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.ret();
 
         // Slow path: refill 2 MiB (or larger) chunk via OS mmap syscall.
+        // Reserves the final 64 bytes of the chunk at `[x28 + 0..56]` as the 8-class LIFO
+        // free-list head table (copied across refills so recycled blocks stay live!).
         self.buf.bind(alloc_slow);
         self.buf.stp_pre(19, 20, 31, -16);
         self.buf.mov_reg(19, 9); // x19 = aligned_size
+        self.buf.add_imm64(9, 19, 64); // need room for 64-byte free-list table at chunk tail
         self.buf.movz(20, 0x0020, 1); // x20 = 0x20_0000 (2 MiB)
-        self.buf.cmp_reg(true, 19, 20);
-        self.buf.csel(true, 20, 19, 20, Cond::Hi); // x20 = max(aligned_size, 2 MiB)
+        self.buf.cmp_reg(true, 9, 20);
+        self.buf.csel(true, 20, 9, 20, Cond::Hi); // x20 = max(aligned_size + 64, 2 MiB)
         // mmap(addr=0, len=x20, prot=3 (R|W), flags=MAP_PRIVATE|MAP_ANON, fd=-1, offset=0)
         self.buf.mov_reg(1, 20); // x1 = chunk_size
         self.buf.movz(0, 0, 0); // x0 = NULL
@@ -4606,7 +4893,16 @@ impl<'a> AArch64Emitter<'a> {
             }
         }
         self.buf.add_reg(true, 27, 0, 19); // arena_cur = base + aligned_size
-        self.buf.add_reg(true, 28, 0, 20); // arena_end = base + chunk_size
+        self.buf.add_reg(true, 9, 0, 20); // raw_end = base + chunk_size
+        self.buf.sub_imm64(9, 9, 64); // new_end = raw_end - 64 (OS-zeroed free-list table!)
+        let fl_copy_done = self.buf.new_label();
+        self.buf.cbz(true, 28, fl_copy_done);
+        for slot in 0..8u32 {
+            self.buf.ldr_uoff64(10, 28, slot * 8);
+            self.buf.str_uoff64(10, 9, slot * 8);
+        }
+        self.buf.bind(fl_copy_done);
+        self.buf.mov_reg(28, 9);
         self.buf.ldp_post(19, 20, 31, 16);
         self.buf.ret();
 
@@ -4899,8 +5195,11 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.mov_reg(0, 5);
         self.buf.ret();
 
-        // Static rodata Option::None object ([tag = 1u64])
-        let option_none = self.buf.add_rodata(1u64.to_le_bytes().to_vec());
+        // Static rodata Option::None object ([rc = 0u64 (immortal), tag = 1u64])
+        let mut none_blob = Vec::with_capacity(16);
+        none_blob.extend_from_slice(&0u64.to_le_bytes());
+        none_blob.extend_from_slice(&1u64.to_le_bytes());
+        let option_none = self.buf.add_rodata(none_blob);
 
         // _em_string_join(x0 = List[String], x1 = sep_str) -> x0 = String
         self.buf.bind(self.string_join_helper);
@@ -5084,8 +5383,11 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.stp_pre(19, 20, 31, -16);
         self.buf.add_imm64(10, 1, 1);
         self.buf.ldr_reg_lsl3(19, 0, 10);
-        self.buf.movz(0, 16, 0);
+        self.buf.movz(0, 24, 0); // [rc=1, tag=0, elem]
         self.buf.bl(self.alloc_helper);
+        self.buf.movz(9, 1, 0);
+        self.buf.str_uoff64(9, 0, 0); // rc = 1
+        self.buf.add_imm64(0, 0, 8); // obj_ptr
         self.buf.movz(9, 0, 0); // Some tag = 0
         self.buf.str_uoff64(9, 0, 0);
         self.buf.str_uoff64(19, 0, 8);
@@ -5094,6 +5396,7 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.ret();
         self.buf.bind(ag_oob);
         self.buf.adr(0, option_none);
+        self.buf.add_imm64(0, 0, 8); // skip immortal rc=0 header
         self.buf.ret();
 
         // _em_array_set(x0 = Array[A], x1 = i32 index, x2 = value) -> x0 = Array[A]
@@ -5310,45 +5613,97 @@ impl<'a> AArch64Emitter<'a> {
         matches!(self.m.core.ty(f.vars[v].ty), emela_core::Type::Array(_))
     }
 
-    fn is_array_operand(&self, f: &Function, op: &Operand) -> bool {
-        matches!(op, Operand::Var(v) if self.is_array_var(f, *v))
+    fn is_rc_tracked_var(&self, f: &Function, v: VarId) -> bool {
+        self.is_array_var(f, v) || block_rc_size_class(&self.m.core, f.vars[v].ty).is_some()
     }
 
-    fn emit_array_dup(&mut self, f: &Function, ctx: &FnCtx, v: VarId) {
-        if !self.is_array_var(f, v) {
+    fn is_rc_tracked_operand(&self, f: &Function, op: &Operand) -> bool {
+        matches!(op, Operand::Var(v) if self.is_rc_tracked_var(f, *v))
+    }
+
+    fn emit_rc_dup(&mut self, f: &Function, ctx: &FnCtx, v: VarId) {
+        if !self.is_rc_tracked_var(f, v) {
             return;
         }
         let r = self.gpr_operand(ctx, &Operand::Var(v), 9);
         let skip = self.buf.new_label();
         self.buf.cbz(true, r, skip);
         self.buf.ldur64(10, r, -8);
+        self.buf.cbz(true, 10, skip); // rc == 0 -> immortal static .rodata object
         self.buf.add_imm64(10, 10, 1);
         self.buf.stur64(10, r, -8);
         self.buf.bind(skip);
     }
 
-    fn emit_array_drop(&mut self, f: &Function, ctx: &FnCtx, v: VarId) {
-        if !self.is_array_var(f, v) {
+    fn emit_rc_drop(&mut self, f: &Function, ctx: &FnCtx, v: VarId) {
+        if self.is_array_var(f, v) {
+            let r = self.gpr_operand(ctx, &Operand::Var(v), 9);
+            let skip = self.buf.new_label();
+            self.buf.cbz(true, r, skip);
+            self.buf.ldur64(10, r, -8);
+            self.buf.cbz(true, 10, skip);
+            self.buf.sub_imm64(10, 10, 1);
+            self.buf.stur64(10, r, -8);
+            self.buf.bind(skip);
             return;
         }
+        let Some(class) = block_rc_size_class(&self.m.core, f.vars[v].ty) else {
+            return;
+        };
         let r = self.gpr_operand(ctx, &Operand::Var(v), 9);
         let skip = self.buf.new_label();
+        let dec_only = self.buf.new_label();
         self.buf.cbz(true, r, skip);
         self.buf.ldur64(10, r, -8);
-        self.buf.cbz(true, 10, skip);
+        self.buf.cbz(true, 10, skip); // rc == 0 -> immortal static .rodata object
+        self.buf.cmp_imm(true, 10, 1);
+        self.buf.b_cond(Cond::Ne, dec_only);
+        // Last reference (rc == 1): recycle block onto L1-hot LIFO free-list `[x28 + class*8]`!
+        self.buf.cbz(true, 28, skip);
+        self.buf.ldr_uoff64(10, 28, (class * 8) as u32);
+        self.buf.str_uoff64(10, r, 0);
+        self.buf.str_uoff64(r, 28, (class * 8) as u32);
+        self.buf.b(skip);
+        self.buf.bind(dec_only);
         self.buf.sub_imm64(10, 10, 1);
         self.buf.stur64(10, r, -8);
         self.buf.bind(skip);
     }
 
-    /// Marks an Array pointer stored inside a non-Array container/closure as sticky-shared so
-    /// `Array.set` always copies-on-write and never aliases through untracked container RCs.
-    fn emit_pin_array_shared_reg(&mut self, reg: u32) {
+    /// Marks an RC-tracked pointer (Array or Block-RC record/tuple) stored inside an untracked
+    /// container/closure as sticky-shared (`0x4000_0000`) so it is never mutated or freed early.
+    fn emit_pin_rc_shared_reg(&mut self, reg: u32) {
         let skip = self.buf.new_label();
         self.buf.cbz(true, reg, skip);
+        self.buf.ldur64(10, reg, -8);
+        self.buf.cbz(true, 10, skip); // rc == 0 -> static .rodata (already immortal, read-only!)
         self.buf.load_imm64(10, 0x4000_0000);
         self.buf.stur64(10, reg, -8);
         self.buf.bind(skip);
+    }
+
+    /// Allocates a `DropKind::Block` object of `size_class` (payload = `(class + 1) * 8` bytes)
+    /// with `[out_reg - 8] = 1`: pops the L1-hot LIFO free-list `[x28 + class*8]` first, falling
+    /// back to inline bump-pointer allocation!
+    fn emit_inline_alloc_block_rc(&mut self, class: usize, out_reg: u32) {
+        let bump_lbl = self.buf.new_label();
+        let done_lbl = self.buf.new_label();
+        let total_bytes = ((class + 2) * 8) as u32; // +8B for rc header at [ptr - 8]
+        self.buf.cbz(true, 28, bump_lbl);
+        self.buf.ldr_uoff64(out_reg, 28, (class * 8) as u32);
+        self.buf.cbz(true, out_reg, bump_lbl);
+        self.buf.ldr_uoff64(9, out_reg, 0);
+        self.buf.str_uoff64(9, 28, (class * 8) as u32);
+        self.buf.movz(9, 1, 0);
+        self.buf.stur64(9, out_reg, -8);
+        self.buf.b(done_lbl);
+
+        self.buf.bind(bump_lbl);
+        self.emit_inline_alloc(total_bytes, out_reg);
+        self.buf.movz(9, 1, 0);
+        self.buf.str_uoff64(9, out_reg, 0);
+        self.buf.add_imm64(out_reg, out_reg, 8);
+        self.buf.bind(done_lbl);
     }
 
     fn emit_inline_alloc(&mut self, bytes: u32, out_reg: u32) {
@@ -6680,7 +7035,43 @@ impl<'a> AArch64Emitter<'a> {
                     continue;
                 }
             }
-            // 2a. Branchless Diamond `Recur` if-conversion (AArch64 `CSEL` / `FCSEL`):
+            // 2a. Perceus dynamic FBIP reuse: `Drop(old_v) ... pure scalar/field stmts ... Make(d)`
+            // of the same `block_rc_size_class` -> reuse `old_v` directly in-place when `rc == 1`!
+            if let Some(plan) = match_dynamic_perceus_reuse(&self.m.core, f, stmts, idx) {
+                let saved_ft = ctx.fallthrough_loop_lbl.take();
+                for &mid_sid in &stmts[idx + 1..plan.make_idx] {
+                    self.emit_stmt(f, ctx, mid_sid);
+                }
+                let slow_alloc = self.buf.new_label();
+                let init_fields = self.buf.new_label();
+                self.load_var(ctx, plan.old_v, 11);
+                self.buf.cbz(true, 11, slow_alloc);
+                self.buf.ldur64(10, 11, -8);
+                self.buf.cmp_imm(true, 10, 1);
+                self.buf.b_cond(Cond::Eq, init_fields);
+                self.buf.cbz(true, 10, slow_alloc);
+                self.buf.sub_imm64(10, 10, 1);
+                self.buf.stur64(10, 11, -8);
+                self.buf.bind(slow_alloc);
+                self.emit_inline_alloc_block_rc(plan.class, 11);
+
+                self.buf.bind(init_fields);
+                if plan.variant == 0 {
+                    self.buf.str_uoff64(31, 11, 0);
+                } else {
+                    self.buf.load_imm64(9, plan.variant as u64);
+                    self.buf.str_uoff64(9, 11, 0);
+                }
+                for (i, arg) in plan.args.iter().enumerate() {
+                    let ar = self.gpr_operand(ctx, arg, 9);
+                    self.buf.str_uoff64(ar, 11, ((i + 1) * 8) as u32);
+                }
+                self.store_var(ctx, plan.dst, 11);
+                ctx.fallthrough_loop_lbl = saved_ft;
+                idx = plan.make_idx + 1;
+                continue;
+            }
+            // 2b. Branchless Diamond `Recur` if-conversion (AArch64 `CSEL` / `FCSEL`):
             // Eliminates random loop-body branch mispredictions (e.g. pointcloud crop, tx dispatch)
             // while remaining 100% strict IEEE-754 bit-exact!
             if let Some((hdr_lbl, loop_vars)) = ctx.loops.last().cloned()
@@ -6721,9 +7112,7 @@ impl<'a> AArch64Emitter<'a> {
             {
                 let else_lbl = self.buf.new_label();
                 let end_lbl = self.buf.new_label();
-                let is_tail_if = stmts[idx + 2..]
-                    .iter()
-                    .all(|&s| matches!(f.stmts[s], Stmt::Dup(_) | Stmt::Drop(_)));
+                let is_tail_if = stmts[idx + 2..].is_empty();
                 let saved_ft = ctx.fallthrough_loop_lbl.take();
                 let cond = self.emit_cmp_flags(ctx, *op, *ty, args);
                 self.buf.b_cond(cond.invert(), else_lbl);
@@ -6739,15 +7128,13 @@ impl<'a> AArch64Emitter<'a> {
                 idx += 2;
                 continue;
             }
-            let is_last_eff = stmts[idx + 1..]
-                .iter()
-                .all(|&s| matches!(f.stmts[s], Stmt::Dup(_) | Stmt::Drop(_)));
+            let is_last_eff = idx + 1 == stmts.len();
             if !is_last_eff {
                 let saved_ft = ctx.fallthrough_loop_lbl.take();
-                self.emit_stmt(f, ctx, &f.stmts[stmts[idx]]);
+                self.emit_stmt(f, ctx, stmts[idx]);
                 ctx.fallthrough_loop_lbl = saved_ft;
             } else {
-                self.emit_stmt(f, ctx, &f.stmts[stmts[idx]]);
+                self.emit_stmt(f, ctx, stmts[idx]);
             }
             idx += 1;
         }
@@ -7130,7 +7517,8 @@ impl<'a> AArch64Emitter<'a> {
         }
     }
 
-    /// Commits `Term::Recur` arguments into `loop_vars` without branching (skips unchanged & coalesced vars).
+    /// Commits `Term::Recur` arguments into `loop_vars` via a zero-stack parallel-move
+    /// sequentializer (topological peel for acyclic DAGs + `x10`/`d1` cycle breaker for swaps/cycles).
     fn emit_recur_assigns(
         &mut self,
         f: &Function,
@@ -7138,86 +7526,166 @@ impl<'a> AArch64Emitter<'a> {
         loop_vars: &[VarId],
         args: &[Operand],
     ) {
-        let changed: Vec<(&Operand, VarId)> = args
-            .iter()
-            .zip(loop_vars.iter().copied())
-            .filter(|(op, lv)| {
-                if **op == Operand::Var(*lv) {
-                    return false;
-                }
-                if let Operand::Var(src) = **op {
-                    if ctx.gprs.contains_key(&src) && ctx.gprs.get(&src) == ctx.gprs.get(lv) {
-                        return false;
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum MoveLoc {
+            Gpr(u32),
+            Fpr(u32),
+            Slot(i32),
+        }
+        #[derive(Clone, Copy)]
+        enum MoveSrc<'a> {
+            Loc(MoveLoc),
+            Const(&'a Operand),
+            CycleGpr, // held in x10 (never allocated in ctx.gprs, never clobbered by x9/x17)
+            CycleFpr, // held in d1 (never allocated in ctx.fprs, never clobbered by d0)
+        }
+        let var_loc = |v: VarId| -> MoveLoc {
+            if let Some(&r) = ctx.gprs.get(&v) {
+                MoveLoc::Gpr(r)
+            } else if let Some(&d) = ctx.fprs.get(&v) {
+                MoveLoc::Fpr(d)
+            } else {
+                MoveLoc::Slot(ctx.slots[&v])
+            }
+        };
+        let load_slot = |buf: &mut AArch64Buf, off: i32, reg: u32| {
+            if off <= 256 {
+                buf.ldur64(reg, 29, -off);
+            } else {
+                buf.load_imm64(17, off as u64);
+                buf.sub_reg(true, 17, 29, 17);
+                buf.ldr_uoff64(reg, 17, 0);
+            }
+        };
+        let store_slot = |buf: &mut AArch64Buf, reg: u32, off: i32| {
+            if off <= 256 {
+                buf.stur64(reg, 29, -off);
+            } else {
+                buf.load_imm64(17, off as u64);
+                buf.sub_reg(true, 17, 29, 17);
+                buf.str_uoff64(reg, 17, 0);
+            }
+        };
+
+        let mut pending: Vec<(MoveSrc<'_>, MoveLoc, bool)> = Vec::with_capacity(args.len());
+        for (op, &lv) in args.iter().zip(loop_vars.iter()) {
+            let dst = var_loc(lv);
+            let is_f64 = f.vars[lv].repr == Repr::F64;
+            let src = match op {
+                Operand::Var(v) => {
+                    let sl = var_loc(*v);
+                    if sl == dst {
+                        continue;
                     }
-                    if ctx.fprs.contains_key(&src) && ctx.fprs.get(&src) == ctx.fprs.get(lv) {
-                        return false;
+                    MoveSrc::Loc(sl)
+                }
+                Operand::Const(_) => MoveSrc::Const(op),
+            };
+            pending.push((src, dst, is_f64));
+        }
+
+        while !pending.is_empty() {
+            // Step A: Peel any move whose destination is not read by any other pending move.
+            let ready = pending.iter().enumerate().position(|(i, (_, dst, _))| {
+                !pending
+                    .iter()
+                    .enumerate()
+                    .any(|(j, (src, _, _))| j != i && matches!(src, MoveSrc::Loc(sl) if sl == dst))
+            });
+            if let Some(idx) = ready {
+                let (src, dst, _is_f64) = pending.remove(idx);
+                match (src, dst) {
+                    (MoveSrc::Loc(MoveLoc::Gpr(_)) | MoveSrc::CycleGpr, dst_loc) => {
+                        let sr = if matches!(src, MoveSrc::CycleGpr) {
+                            10
+                        } else if let MoveSrc::Loc(MoveLoc::Gpr(r)) = src {
+                            r
+                        } else {
+                            unreachable!()
+                        };
+                        match dst_loc {
+                            MoveLoc::Gpr(dr) => {
+                                if dr != sr {
+                                    self.buf.mov_reg(dr, sr);
+                                }
+                            }
+                            MoveLoc::Fpr(dd) => self.buf.fmov_d_from_x(dd, sr),
+                            MoveLoc::Slot(off) => store_slot(&mut self.buf, sr, off),
+                        }
                     }
-                    if ctx.slots.contains_key(&src) && ctx.slots.get(&src) == ctx.slots.get(lv) {
-                        return false;
+                    (MoveSrc::Loc(MoveLoc::Fpr(_)) | MoveSrc::CycleFpr, dst_loc) => {
+                        let sd = if matches!(src, MoveSrc::CycleFpr) {
+                            1
+                        } else if let MoveSrc::Loc(MoveLoc::Fpr(d)) = src {
+                            d
+                        } else {
+                            unreachable!()
+                        };
+                        match dst_loc {
+                            MoveLoc::Fpr(dd) => {
+                                if dd != sd {
+                                    self.buf.fmov_d(dd, sd);
+                                }
+                            }
+                            MoveLoc::Gpr(dr) => self.buf.fmov_x_from_d(dr, sd),
+                            MoveLoc::Slot(off) => {
+                                self.buf.fmov_x_from_d(9, sd);
+                                store_slot(&mut self.buf, 9, off);
+                            }
+                        }
+                    }
+                    (MoveSrc::Loc(MoveLoc::Slot(soff)), dst_loc) => match dst_loc {
+                        MoveLoc::Gpr(dr) => load_slot(&mut self.buf, soff, dr),
+                        MoveLoc::Fpr(dd) => {
+                            load_slot(&mut self.buf, soff, 9);
+                            self.buf.fmov_d_from_x(dd, 9);
+                        }
+                        MoveLoc::Slot(doff) => {
+                            load_slot(&mut self.buf, soff, 9);
+                            store_slot(&mut self.buf, 9, doff);
+                        }
+                    },
+                    (MoveSrc::Const(op), dst_loc) => match dst_loc {
+                        MoveLoc::Fpr(dd) => {
+                            let d = self.f64_operand(ctx, op, dd);
+                            if d != dd {
+                                self.buf.fmov_d(dd, d);
+                            }
+                        }
+                        MoveLoc::Gpr(dr) => self.load_operand(ctx, op, dr),
+                        MoveLoc::Slot(doff) => {
+                            self.load_operand(ctx, op, 9);
+                            store_slot(&mut self.buf, 9, doff);
+                        }
+                    },
+                }
+            } else {
+                // Step B: All remaining moves form pure cycle(s). Save `pending[0].dst` into
+                // cycle-breaker scratch (`x10` or `d1`) and rewrite readers of it.
+                let (_, cycle_dst, _) = pending[0];
+                let replacement = match cycle_dst {
+                    MoveLoc::Fpr(sd) => {
+                        self.buf.fmov_d(1, sd);
+                        MoveSrc::CycleFpr
+                    }
+                    MoveLoc::Gpr(sr) => {
+                        self.buf.mov_reg(10, sr);
+                        MoveSrc::CycleGpr
+                    }
+                    MoveLoc::Slot(soff) => {
+                        load_slot(&mut self.buf, soff, 10);
+                        MoveSrc::CycleGpr
+                    }
+                };
+                for (src, _, _) in &mut pending {
+                    if matches!(src, MoveSrc::Loc(sl) if *sl == cycle_dst) {
+                        *src = match replacement {
+                            MoveSrc::CycleFpr => MoveSrc::CycleFpr,
+                            MoveSrc::CycleGpr => MoveSrc::CycleGpr,
+                            MoveSrc::Loc(_) | MoveSrc::Const(_) => unreachable!(),
+                        };
                     }
                 }
-                true
-            })
-            .collect();
-        let has_alias = changed.iter().enumerate().any(|(i, (op, _))| {
-            matches!(op, Operand::Var(v) if changed[..i].iter().any(|(_, lv)| lv == v))
-        });
-        if !has_alias {
-            for (op, lv) in changed {
-                if f.vars[lv].repr == Repr::F64 {
-                    let d = self.f64_operand(ctx, op, 0);
-                    self.finish_f64_dst(ctx, Some(lv), d);
-                } else if let Some(&dst_r) = ctx.gprs.get(&lv) {
-                    self.load_operand(ctx, op, dst_r);
-                } else {
-                    let r = self.gpr_operand(ctx, op, 9);
-                    self.store_var(ctx, lv, r);
-                }
-            }
-        } else if changed.len() <= 7 && !ctx.uses_caller_saved_pins {
-            let mut gpr_stage = 9u32;
-            let mut fpr_stage = 0u32;
-            let mut plan: Vec<(VarId, bool, u32)> = Vec::with_capacity(changed.len());
-            for (op, lv) in changed {
-                if f.vars[lv].repr == Repr::F64 {
-                    let d = fpr_stage;
-                    fpr_stage += 1;
-                    let src_d = self.f64_operand(ctx, op, d);
-                    if src_d != d {
-                        self.buf.fmov_d(d, src_d);
-                    }
-                    plan.push((lv, true, d));
-                } else {
-                    let r = gpr_stage;
-                    gpr_stage += 1;
-                    self.load_operand(ctx, op, r);
-                    plan.push((lv, false, r));
-                }
-            }
-            for (lv, is_f64, reg) in plan {
-                if is_f64 {
-                    self.finish_f64_dst(ctx, Some(lv), reg);
-                } else {
-                    self.store_var(ctx, lv, reg);
-                }
-            }
-        } else {
-            let n = changed.len();
-            let tmp_bytes = (((n * 8) + 15) & !15) as u32;
-            self.sub_sp(tmp_bytes);
-            for (i, (op, _)) in changed.iter().enumerate() {
-                self.load_operand(ctx, op, 9);
-                self.buf.str_uoff64(9, 31, (i * 8) as u32);
-            }
-            for (i, &(_, lv)) in changed.iter().enumerate() {
-                self.buf.ldr_uoff64(9, 31, (i * 8) as u32);
-                self.store_var(ctx, lv, 9);
-            }
-            let mut rem = tmp_bytes;
-            while rem > 0 {
-                let step = rem.min(4080);
-                self.buf.add_imm64(31, 31, step);
-                rem -= step;
             }
         }
     }
@@ -7273,7 +7741,9 @@ impl<'a> AArch64Emitter<'a> {
             Term::Recur(args) => {
                 if let Some((hdr_lbl, loop_vars)) = ctx.loops.last().cloned() {
                     self.emit_recur_assigns(f, ctx, &loop_vars, args);
-                    self.buf.b(hdr_lbl);
+                    if ctx.fallthrough_loop_lbl != Some(hdr_lbl) {
+                        self.buf.b(hdr_lbl);
+                    }
                 } else {
                     self.errors.push(AsmError::new(
                         AsmErrorKind::Internal,
@@ -7311,7 +7781,8 @@ impl<'a> AArch64Emitter<'a> {
         self.emit_term(f, ctx, seq_id, yield_dst);
     }
 
-    fn emit_stmt(&mut self, f: &Function, ctx: &mut FnCtx, stmt: &Stmt) {
+    fn emit_stmt(&mut self, f: &Function, ctx: &mut FnCtx, sid: emela_lir::StmtId) {
+        let stmt = &f.stmts[sid];
         match stmt {
             Stmt::Let {
                 dst,
@@ -7329,7 +7800,8 @@ impl<'a> AArch64Emitter<'a> {
                     ));
                     return;
                 }
-                self.emit_value(f, ctx, *dst, value);
+                let reuse_var = f.reuse.get(&sid).copied();
+                self.emit_value(f, ctx, *dst, value, reuse_var);
             }
             Stmt::If {
                 dst,
@@ -7631,27 +8103,55 @@ impl<'a> AArch64Emitter<'a> {
                     };
                     self.buf.b_cond(continue_cond.invert(), exit_lbl);
 
-                    if let Some((iv, limit)) = match_unrollable_counted_loop(f, vars, &cl) {
-                        // 4x-unrolled tight counted leaf loop (e.g. LCG / numeric reductions).
+                    if let Some(ul) = match_unrollable_counted_loop(f, vars, &cl) {
+                        // 4x-unrolled tight counted leaf loop (count-up or count-down).
                         let unroll4_lbl = self.buf.new_label();
                         let tail_lbl = self.buf.new_label();
-                        let iv_r = self.gpr_operand(ctx, &Operand::Var(iv), 9);
-                        self.buf.cmp_imm(false, iv_r, 0);
-                        self.buf.b_cond(Cond::Lt, tail_lbl);
-                        let lim_r = self.gpr_operand(ctx, &limit, 10);
-                        self.buf.sub_imm(false, 16, lim_r, 3);
-                        let iv_r = self.gpr_operand(ctx, &Operand::Var(iv), 9);
-                        self.buf.cmp_reg(false, iv_r, 16);
-                        self.buf.b_cond(Cond::Ge, tail_lbl);
+                        match ul.dir {
+                            UnrollDir::UpLt(limit) => {
+                                let iv_r = self.gpr_operand(ctx, &Operand::Var(ul.iv), 9);
+                                self.buf.cmp_imm(false, iv_r, 0);
+                                self.buf.b_cond(Cond::Lt, tail_lbl);
+                                let lim_r = self.gpr_operand(ctx, &limit, 10);
+                                self.buf.sub_imm(false, 16, lim_r, 3);
+                                let iv_r = self.gpr_operand(ctx, &Operand::Var(ul.iv), 9);
+                                self.buf.cmp_reg(false, iv_r, 16);
+                                self.buf.b_cond(Cond::Ge, tail_lbl);
 
-                        self.buf.bind(unroll4_lbl);
-                        for _ in 0..4 {
-                            self.emit_seq_stmts(f, ctx, cl.recur_seq);
-                            self.emit_recur_assigns(f, ctx, vars, &cl.recur_args);
+                                self.buf.bind(unroll4_lbl);
+                                for _ in 0..4 {
+                                    self.emit_seq_stmts(f, ctx, cl.recur_seq);
+                                    self.emit_recur_assigns(f, ctx, vars, &cl.recur_args);
+                                }
+                                let iv_r = self.gpr_operand(ctx, &Operand::Var(ul.iv), 9);
+                                self.buf.cmp_reg(false, iv_r, 16);
+                                self.buf.b_cond(Cond::Lt, unroll4_lbl);
+                            }
+                            UnrollDir::DownGt(limit_gt) => {
+                                let thresh = limit_gt + 3;
+                                let iv_r = self.gpr_operand(ctx, &Operand::Var(ul.iv), 9);
+                                if (0..4096).contains(&thresh) {
+                                    self.buf.cmp_imm(false, iv_r, thresh as u32);
+                                } else {
+                                    self.buf.load_imm64(16, (thresh as u32) as u64);
+                                    self.buf.cmp_reg(false, iv_r, 16);
+                                }
+                                self.buf.b_cond(Cond::Le, tail_lbl);
+
+                                self.buf.bind(unroll4_lbl);
+                                for _ in 0..4 {
+                                    self.emit_seq_stmts(f, ctx, cl.recur_seq);
+                                    self.emit_recur_assigns(f, ctx, vars, &cl.recur_args);
+                                }
+                                let iv_r = self.gpr_operand(ctx, &Operand::Var(ul.iv), 9);
+                                if (0..4096).contains(&thresh) {
+                                    self.buf.cmp_imm(false, iv_r, thresh as u32);
+                                } else {
+                                    self.buf.cmp_reg(false, iv_r, 16);
+                                }
+                                self.buf.b_cond(Cond::Gt, unroll4_lbl);
+                            }
                         }
-                        let iv_r = self.gpr_operand(ctx, &Operand::Var(iv), 9);
-                        self.buf.cmp_reg(false, iv_r, 16);
-                        self.buf.b_cond(Cond::Lt, unroll4_lbl);
 
                         self.buf.bind(tail_lbl);
                         let tail_cond =
@@ -7869,6 +8369,38 @@ impl<'a> AArch64Emitter<'a> {
                     self.emit_seq(f, ctx, bl.exit_seq, bl.if_dst);
                     self.emit_term(f, ctx, *body, *dst);
                     self.buf.bind(done_lbl);
+                } else if let Some(bt) = match_branching_tail_loop(f, *body, &ctx.use_counts) {
+                    let exit_lbl = self.buf.new_label();
+                    let body_hdr = self.buf.new_label();
+                    let loop_check = self.buf.new_label();
+                    let entry_cond = self.emit_cmp_flags(ctx, bt.cmp_op, bt.cmp_ty, &bt.cmp_args);
+                    let continue_cond = if bt.continue_on_true {
+                        entry_cond
+                    } else {
+                        entry_cond.invert()
+                    };
+                    self.buf.b_cond(continue_cond.invert(), exit_lbl);
+
+                    let prev_ft = ctx.fallthrough_loop_lbl.take();
+                    self.buf.bind(body_hdr);
+                    ctx.loops.push((loop_check, vars.clone()));
+                    ctx.fallthrough_loop_lbl = Some(loop_check);
+                    self.emit_seq_stmts(f, ctx, bt.cont_seq);
+                    ctx.fallthrough_loop_lbl = prev_ft;
+                    ctx.loops.pop();
+
+                    self.buf.bind(loop_check);
+                    let bot_cond = self.emit_cmp_flags(ctx, bt.cmp_op, bt.cmp_ty, &bt.cmp_args);
+                    let bot_cont = if bt.continue_on_true {
+                        bot_cond
+                    } else {
+                        bot_cond.invert()
+                    };
+                    self.buf.b_cond(bot_cont, body_hdr);
+
+                    self.buf.bind(exit_lbl);
+                    self.emit_seq(f, ctx, bt.exit_seq, bt.if_dst);
+                    self.emit_term(f, ctx, *body, *dst);
                 } else {
                     let hdr_lbl = self.buf.new_label();
                     self.buf.bind(hdr_lbl);
@@ -7884,8 +8416,8 @@ impl<'a> AArch64Emitter<'a> {
                 self.buf.bind(exit_lbl);
                 ctx.blocks.remove(label);
             }
-            Stmt::Dup(v) => self.emit_array_dup(f, ctx, *v),
-            Stmt::Drop(v) => self.emit_array_drop(f, ctx, *v),
+            Stmt::Dup(v) => self.emit_rc_dup(f, ctx, *v),
+            Stmt::Drop(v) => self.emit_rc_drop(f, ctx, *v),
             Stmt::Protect { .. } => {
                 self.errors.push(AsmError::new(
                     AsmErrorKind::Internal,
@@ -7898,7 +8430,14 @@ impl<'a> AArch64Emitter<'a> {
         }
     }
 
-    fn emit_value(&mut self, f: &Function, ctx: &mut FnCtx, dst: Option<VarId>, value: &Value) {
+    fn emit_value(
+        &mut self,
+        f: &Function,
+        ctx: &mut FnCtx,
+        dst: Option<VarId>,
+        value: &Value,
+        reuse_var: Option<VarId>,
+    ) {
         match value {
             Value::Const(c) => {
                 if let Some(d) = dst {
@@ -8081,27 +8620,51 @@ impl<'a> AArch64Emitter<'a> {
                         self.store_var(ctx, d, 9);
                     } else {
                         // Heap enum/record object: [u64 tag, field_0, field_1, ...]
-                        let bytes = ((1 + args.len()) * 8) as u32;
-                        self.emit_inline_alloc(bytes, 11);
+                        if let Some(old_v) = reuse_var {
+                            // Perceus static constructor reuse (`LirRules::reuse`): overwrite old
+                            // uniquely-owned block in place (zero allocation, zero free-list touch!).
+                            self.load_var(ctx, old_v, 11);
+                        } else if let Some(class) = block_rc_size_class(&self.m.core, f.vars[d].ty)
+                        {
+                            self.emit_inline_alloc_block_rc(class, 11);
+                        } else {
+                            let bytes = ((1 + args.len()) * 8) as u32;
+                            self.emit_inline_alloc(bytes, 11);
+                        }
                         self.store_var(ctx, d, 11);
-                        self.buf.load_imm64(9, ctor.variant as u64);
-                        self.buf.str_uoff64(9, 11, 0);
+                        if ctor.variant == 0 {
+                            self.buf.str_uoff64(31, 11, 0);
+                        } else {
+                            self.buf.load_imm64(9, ctor.variant as u64);
+                            self.buf.str_uoff64(9, 11, 0);
+                        }
                         for (i, arg) in args.iter().enumerate() {
-                            self.load_operand(ctx, arg, 9);
-                            if self.is_array_operand(f, arg) {
-                                self.emit_pin_array_shared_reg(9);
+                            if self.is_rc_tracked_operand(f, arg) {
+                                self.load_operand(ctx, arg, 9);
+                                self.emit_pin_rc_shared_reg(9);
+                                let obj_r = self.gpr_operand(ctx, &Operand::Var(d), 10);
+                                self.buf.str_uoff64(9, obj_r, ((i + 1) * 8) as u32);
+                            } else {
+                                let ar = self.gpr_operand(ctx, arg, 9);
+                                let obj_r = self.gpr_operand(ctx, &Operand::Var(d), 10);
+                                self.buf.str_uoff64(ar, obj_r, ((i + 1) * 8) as u32);
                             }
-                            let obj_r = self.gpr_operand(ctx, &Operand::Var(d), 10);
-                            self.buf.str_uoff64(9, obj_r, ((i + 1) * 8) as u32);
                         }
                     }
                 }
             }
             Value::Field { base, index, .. } => {
                 if let Some(d) = dst {
-                    self.load_var(ctx, *base, 10);
-                    self.buf.ldr_uoff64(9, 10, ((*index + 1) * 8) as u32);
-                    self.store_var(ctx, d, 9);
+                    let base_r = self.gpr_operand(ctx, &Operand::Var(*base), 10);
+                    if let Some(&dd) = ctx.fprs.get(&d) {
+                        self.buf.ldr_uoff64(9, base_r, ((*index + 1) * 8) as u32);
+                        self.buf.fmov_d_from_x(dd, 9);
+                    } else {
+                        let d_reg = Self::gpr_dst(ctx, Some(d), 9);
+                        self.buf
+                            .ldr_uoff64(d_reg, base_r, ((*index + 1) * 8) as u32);
+                        self.finish_gpr_dst(ctx, Some(d), d_reg);
+                    }
                 }
             }
             Value::Tag(v) => {
@@ -8125,13 +8688,17 @@ impl<'a> AArch64Emitter<'a> {
                         self.buf.movz(9, 0, 0);
                         self.store_var(ctx, d, 9);
                     } else {
-                        let bytes = (elems.len() * 8) as u32;
-                        self.emit_inline_alloc(bytes, 11);
+                        if let Some(class) = block_rc_size_class(&self.m.core, f.vars[d].ty) {
+                            self.emit_inline_alloc_block_rc(class, 11);
+                        } else {
+                            let bytes = (elems.len() * 8) as u32;
+                            self.emit_inline_alloc(bytes, 11);
+                        }
                         self.store_var(ctx, d, 11);
                         for (i, elem) in elems.iter().enumerate() {
                             self.load_operand(ctx, elem, 9);
-                            if self.is_array_operand(f, elem) {
-                                self.emit_pin_array_shared_reg(9);
+                            if self.is_rc_tracked_operand(f, elem) {
+                                self.emit_pin_rc_shared_reg(9);
                             }
                             let obj_r = self.gpr_operand(ctx, &Operand::Var(d), 10);
                             self.buf.str_uoff64(9, obj_r, (i * 8) as u32);
@@ -8158,8 +8725,8 @@ impl<'a> AArch64Emitter<'a> {
                         self.buf.sub_reg(false, 10, lim_r, iv_r);
                         let arr_r = self.gpr_operand(ctx, &Operand::Var(fb.acc), 11);
                         self.load_operand(ctx, &elems[0], 9);
-                        if self.is_array_operand(f, &elems[0]) {
-                            self.emit_pin_array_shared_reg(9);
+                        if self.is_rc_tracked_operand(f, &elems[0]) {
+                            self.emit_pin_rc_shared_reg(9);
                         }
                         self.buf.str_reg_lsl3(9, arr_r, 10);
                         self.store_var(ctx, d, arr_r);
@@ -8175,8 +8742,8 @@ impl<'a> AArch64Emitter<'a> {
                     for elem in elems.iter().rev() {
                         self.emit_inline_alloc(16, 11);
                         self.load_operand(ctx, elem, 9);
-                        if self.is_array_operand(f, elem) {
-                            self.emit_pin_array_shared_reg(9);
+                        if self.is_rc_tracked_operand(f, elem) {
+                            self.emit_pin_rc_shared_reg(9);
                         }
                         self.load_var(ctx, d, 10);
                         self.buf.str_uoff64(9, 11, 0);
@@ -8219,8 +8786,8 @@ impl<'a> AArch64Emitter<'a> {
                     self.buf.str_uoff64(9, 0, 0);
                     for (i, &cap) in captures.iter().enumerate() {
                         self.load_var(ctx, cap, 9);
-                        if self.is_array_var(f, cap) {
-                            self.emit_pin_array_shared_reg(9);
+                        if self.is_rc_tracked_var(f, cap) {
+                            self.emit_pin_rc_shared_reg(9);
                         }
                         self.load_var(ctx, d, 10);
                         self.buf.str_uoff64(9, 10, ((i + 1) * 8) as u32);
@@ -8621,10 +9188,29 @@ impl<'a> AArch64Emitter<'a> {
                 }
             }
             Builtin::IntBitAnd | Builtin::UIntBitAnd | Builtin::UInt8BitAnd => {
-                let r0 = self.gpr_operand(ctx, &args[0], 9);
-                let r1 = self.gpr_operand(ctx, &args[1], 10);
                 let d_reg = Self::gpr_dst(ctx, dst, 9);
-                self.buf.and_reg(false, d_reg, r0, r1);
+                let low_mask_bits = |op: &Operand| -> Option<u32> {
+                    let Operand::Const(Const::Int(m)) = op else {
+                        return None;
+                    };
+                    let mu = *m as u32;
+                    if mu != 0 && mu != u32::MAX && (mu & (mu + 1)) == 0 {
+                        Some(mu.count_ones())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(bits) = low_mask_bits(&args[1]) {
+                    let r0 = self.gpr_operand(ctx, &args[0], 9);
+                    self.buf.and_low_bits_mask(false, d_reg, r0, bits);
+                } else if let Some(bits) = low_mask_bits(&args[0]) {
+                    let r1 = self.gpr_operand(ctx, &args[1], 9);
+                    self.buf.and_low_bits_mask(false, d_reg, r1, bits);
+                } else {
+                    let r0 = self.gpr_operand(ctx, &args[0], 9);
+                    let r1 = self.gpr_operand(ctx, &args[1], 10);
+                    self.buf.and_reg(false, d_reg, r0, r1);
+                }
                 self.finish_gpr_dst(ctx, dst, d_reg);
             }
             Builtin::IntBitOr | Builtin::UIntBitOr | Builtin::UInt8BitOr => {
@@ -8655,10 +9241,29 @@ impl<'a> AArch64Emitter<'a> {
                 self.finish_gpr_dst(ctx, dst, d_reg);
             }
             Builtin::Int64BitAnd | Builtin::UInt64BitAnd => {
-                let r0 = self.gpr_operand(ctx, &args[0], 9);
-                let r1 = self.gpr_operand(ctx, &args[1], 10);
                 let d_reg = Self::gpr_dst(ctx, dst, 9);
-                self.buf.and_reg(true, d_reg, r0, r1);
+                let low_mask_bits = |op: &Operand| -> Option<u32> {
+                    let Operand::Const(Const::Int64(m)) = op else {
+                        return None;
+                    };
+                    let mu = *m as u64;
+                    if mu != 0 && mu != u64::MAX && (mu & (mu + 1)) == 0 {
+                        Some(mu.count_ones())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(bits) = low_mask_bits(&args[1]) {
+                    let r0 = self.gpr_operand(ctx, &args[0], 9);
+                    self.buf.and_low_bits_mask(true, d_reg, r0, bits);
+                } else if let Some(bits) = low_mask_bits(&args[0]) {
+                    let r1 = self.gpr_operand(ctx, &args[1], 9);
+                    self.buf.and_low_bits_mask(true, d_reg, r1, bits);
+                } else {
+                    let r0 = self.gpr_operand(ctx, &args[0], 9);
+                    let r1 = self.gpr_operand(ctx, &args[1], 10);
+                    self.buf.and_reg(true, d_reg, r0, r1);
+                }
                 self.finish_gpr_dst(ctx, dst, d_reg);
             }
             Builtin::Int64BitOr | Builtin::UInt64BitOr => {
@@ -8931,8 +9536,8 @@ impl<'a> AArch64Emitter<'a> {
                 self.load_operand(ctx, &args[0], 0);
                 self.load_operand(ctx, &args[1], 1);
                 self.load_operand(ctx, &args[2], 2);
-                if self.is_array_operand(f, &args[2]) {
-                    self.emit_pin_array_shared_reg(2);
+                if self.is_rc_tracked_operand(f, &args[2]) {
+                    self.emit_pin_rc_shared_reg(2);
                 }
                 self.buf.bl(self.array_set_helper);
                 if let Some(d) = dst {
@@ -8962,9 +9567,11 @@ impl<'a> AArch64Emitter<'a> {
                 self.buf.bl(self.array_map_range_helper);
                 if let Some(d) = dst {
                     if let emela_core::Type::Array(inner) = self.m.core.ty(f.vars[d].ty)
-                        && matches!(self.m.core.ty(*inner), emela_core::Type::Array(_))
+                        && (matches!(self.m.core.ty(*inner), emela_core::Type::Array(_))
+                            || block_rc_size_class(&self.m.core, *inner).is_some())
                     {
-                        // Nested `Array[Array[T]]`: pin each element array as sticky-shared.
+                        // Array of tracked RC elements (`Array[Array[_]]` / `Array[Point]`):
+                        // pin each element as sticky-shared so Array never dangles!
                         self.buf.ldr_uoff64(11, 0, 0); // len
                         self.buf.movz(12, 1, 0);
                         let pin_lp = self.buf.new_label();
@@ -8973,7 +9580,7 @@ impl<'a> AArch64Emitter<'a> {
                         self.buf.cmp_reg(true, 12, 11);
                         self.buf.b_cond(Cond::Gt, pin_done);
                         self.buf.ldr_reg_lsl3(9, 0, 12);
-                        self.emit_pin_array_shared_reg(9);
+                        self.emit_pin_rc_shared_reg(9);
                         self.buf.add_imm64(12, 12, 1);
                         self.buf.b(pin_lp);
                         self.buf.bind(pin_done);

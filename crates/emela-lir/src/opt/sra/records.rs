@@ -7,16 +7,19 @@
 //!
 //! A single escaping use rules out the entire type, keeping every caller
 //! and callee on the same ABI. Never specialize externally observable ABIs.
-use crate::{Callee, Function, Module, Operand, Repr, Stmt, SwitchOn, Term, Value, VarData, VarId};
+use crate::{
+    Callee, Function, Module, Operand, Repr, Stmt, SwitchOn, Term, Value, VarData, VarId, repr_of,
+};
 use emela_core::{Type, TypeId};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-type Widths = FxHashMap<TypeId, usize>;
+type FieldLayouts = FxHashMap<TypeId, Vec<(TypeId, Repr)>>;
 type Fields = FxHashMap<VarId, Vec<Operand>>;
 
-/// Expand non-escaping integer records across direct calls in verified Heap IR.
+/// Expand non-escaping scalar records (`Int`, `Int64`, `UInt*`, `Float`, `Bool`, 1..=4 fields)
+/// across direct calls and loop back edges in verified Heap IR.
 pub fn scalarize_record_calls(m: &mut Module) {
-    let mut widths = Widths::default();
+    let mut layouts = FieldLayouts::default();
     for (_, f) in m.functions.iter() {
         for (_, v) in f.vars.iter() {
             if let Type::Enum(id, _) = m.core.ty(v.ty) {
@@ -26,25 +29,37 @@ pub fn scalarize_record_calls(m: &mut Module) {
                     && !def.external
                     && def.params == 0
                     && (1..=4).contains(&variant.tys.len())
-                    && variant.tys.iter().all(|t| *t == TypeId::INT)
                 {
-                    widths.insert(v.ty, variant.tys.len());
+                    let mut fields = Vec::with_capacity(variant.tys.len());
+                    let mut all_scalar = true;
+                    for &t in &variant.tys {
+                        let r = repr_of(&m.core, t);
+                        if matches!(r, Repr::I32 | Repr::I64 | Repr::F64) {
+                            fields.push((t, r));
+                        } else {
+                            all_scalar = false;
+                            break;
+                        }
+                    }
+                    if all_scalar {
+                        layouts.insert(v.ty, fields);
+                    }
                 }
             }
         }
     }
-    if widths.is_empty() {
+    if layouts.is_empty() {
         return;
     }
-    exclude_escapes(m, &mut widths);
+    exclude_escapes(m, &mut layouts);
     for (_, f) in m.functions.iter_mut() {
-        if f.vars.iter().any(|(_, v)| widths.contains_key(&v.ty)) {
-            expand(f, &widths);
+        if f.vars.iter().any(|(_, v)| layouts.contains_key(&v.ty)) {
+            expand(f, &layouts);
         }
     }
 }
 
-fn exclude_escapes(m: &Module, widths: &mut Widths) {
+fn exclude_escapes(m: &Module, layouts: &mut FieldLayouts) {
     let mut taken: FxHashSet<_> = m.error_shows.iter().map(|x| x.1).collect();
     for (_, f) in m.functions.iter() {
         for (_, stmt) in f.stmts.iter() {
@@ -58,20 +73,20 @@ fn exclude_escapes(m: &Module, widths: &mut Widths) {
         }
     }
     for (id, f) in m.functions.iter() {
-        widths.remove(&f.ret);
+        layouts.remove(&f.ret);
         if f.suspends || f.fails || !f.reuse.is_empty() || f.env.is_some() {
             for (_, v) in f.vars.iter() {
-                widths.remove(&v.ty);
+                layouts.remove(&v.ty);
             }
             continue;
         }
         let arity: usize = f
             .params
             .iter()
-            .map(|v| widths.get(&f.vars[*v].ty).copied().unwrap_or(1))
+            .map(|v| layouts.get(&f.vars[*v].ty).map_or(1, Vec::len))
             .sum();
         let mut reject = |v: VarId| {
-            widths.remove(&f.vars[v].ty);
+            layouts.remove(&f.vars[v].ty);
         };
         if f.exported || f.external.is_some() || taken.contains(&id) || arity > 8 {
             for &v in &f.params {
@@ -115,7 +130,7 @@ fn exclude_escapes(m: &Module, widths: &mut Widths) {
                             && f.vars[*v].ty != ty
                         {
                             // Erased calling conventions cannot be expanded positionally.
-                            widths.clear();
+                            layouts.clear();
                             return;
                         }
                     }
@@ -179,19 +194,21 @@ fn operands(args: &mut Vec<Operand>, fields: &Fields) {
         .collect();
 }
 
-fn expand(f: &mut Function, widths: &Widths) {
+fn expand(f: &mut Function, layouts: &FieldLayouts) {
     let mut plan = super::Plan::default();
     let mut fields = Fields::default();
     let mut split = |v: VarId| {
-        let Some(&n) = widths.get(&f.vars[v].ty) else {
+        let Some(field_tys) = layouts.get(&f.vars[v].ty) else {
             return vec![v];
         };
-        let vars: Vec<_> = (0..n)
-            .map(|i| {
+        let vars: Vec<_> = field_tys
+            .iter()
+            .enumerate()
+            .map(|(i, &(ty, repr))| {
                 f.vars.alloc(VarData {
                     hint: format!("{}_{}", f.vars[v].hint, i),
-                    ty: TypeId::INT,
-                    repr: Repr::I32,
+                    ty,
+                    repr,
                 })
             })
             .collect();
@@ -220,7 +237,7 @@ fn expand(f: &mut Function, widths: &Widths) {
             value: Value::Make { args, .. },
             ..
         } = s
-            && widths.contains_key(&f.vars[*v].ty)
+            && layouts.contains_key(&f.vars[*v].ty)
         {
             fields.insert(*v, args.clone());
         }

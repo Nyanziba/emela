@@ -307,6 +307,13 @@ impl AArch64Buf {
         self.emit(0x1200_1C00 | ((rn & 31) << 5) | (rd & 31));
     }
 
+    /// `AND Wd, Wn, #((1<<bits)-1)` (32-bit, `1..=31`) or `AND Xd, Xn, #((1<<bits)-1)` (64-bit, `1..=63`).
+    pub fn and_low_bits_mask(&mut self, is64: bool, rd: u32, rn: u32, bits: u32) {
+        debug_assert!((1..=(if is64 { 63 } else { 31 })).contains(&bits));
+        let base = if is64 { 0x9240_0000 } else { 0x1200_0000 };
+        self.emit(base | ((bits - 1) << 10) | ((rn & 31) << 5) | (rd & 31));
+    }
+
     /// `AND Xd, Xn, #-8` (clears low 3 bits for 8-byte alignment: N=1, immr=61, imms=60).
     pub fn and_align8(&mut self, rd: u32, rn: u32) {
         self.emit(0x927D_F000 | ((rn & 31) << 5) | (rd & 31));

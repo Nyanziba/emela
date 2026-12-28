@@ -1058,3 +1058,136 @@ fn main() {
         &[],
     );
 }
+
+#[test]
+fn parity_perceus_rc_reuse_and_escaping_records() {
+    assert_parity(
+        "perceus_rc_escaping_and_shared_records",
+        r#"
+import Std.Array
+
+type Pair(x: Int, y: Int)
+type Vec3(x: Float, y: Float, z: Float)
+
+enum Shape {
+  Empty
+  Dot(Int)
+  Rect(Int, Int, Int)
+}
+
+# 1. Escaping (returned) record loop: exercises Perceus static reuse + free-list recycling!
+fn step_pair(n: Int, p: Pair) -> Pair {
+  if n <= 0 {
+    p
+  } else {
+    step_pair(n - 1, Pair(x: p.y, y: p.x + p.y + n))
+  }
+}
+
+# 2. Escaping dynamically-shared record loop: exercises BOTH rc==1 recycle AND rc>1 dec!
+fn step_shared(n: Int, a: Pair, b: Pair) -> Pair {
+  if n <= 0 {
+    Pair(x: a.x + b.x, y: a.y + b.y)
+  } else if n % 4 == 0 {
+    step_shared(n - 1, a, a)
+  } else {
+    step_shared(n - 1, Pair(x: a.y + b.x, y: a.x + b.y + n), a)
+  }
+}
+
+# 3. Non-escaping Float record across calls/loops: exercises generalized scalarize_record_calls!
+fn step_vec3(n: Int, v: Vec3) -> Float {
+  if n <= 0 {
+    v.x + v.y + v.z
+  } else {
+    step_vec3(n - 1, Vec3(x: v.x + 0.5, y: v.y - 0.25, z: v.z + 1.0))
+  }
+}
+
+# 4. Multi-variant Block enum switching sizes across iterations (max_words free-list soundness!)
+fn step_shape(n: Int, s: Shape, acc: Int) -> Int {
+  if n <= 0 {
+    acc
+  } else {
+    next = if n % 3 == 0 {
+      Empty
+    } else if n % 3 == 1 {
+      Dot(n)
+    } else {
+      Rect(n, n + 1, n + 2)
+    }
+    v = s match {
+      Empty -> 0
+      Dot(a) -> a
+      Rect(a, b, c) -> a + b + c
+    }
+    step_shape(n - 1, next, acc + v)
+  }
+}
+
+# 5. Negative & INT_MIN power-of-2 modulo zero checks
+fn check_mod_zero(x: Int) -> Int {
+  a = if x % 4 == 0 { 1 } else { 0 }
+  b = if x % 8 != 0 { 2 } else { 0 }
+  c = if x % 2 == 0 { 4 } else { 0 }
+  a + b + c
+}
+
+fn id(x: Int) -> Int { x }
+
+fn main() {
+  r1 = step_pair(5000, Pair(x: 1, y: 2))
+  _ = dbg(r1.x)
+  _ = dbg(r1.y)
+
+  r2 = step_shared(5000, Pair(x: 1, y: 2), Pair(x: 3, y: 4))
+  _ = dbg(r2.x)
+  _ = dbg(r2.y)
+
+  _ = dbg(Float.round(step_vec3(1000, Vec3(x: 1.0, y: 2.0, z: 3.0)) * 100.0))
+  _ = dbg(step_shape(3000, Empty, 0))
+
+  # 6. Sticky-shared pinning when escaping record is stored in Option/List/Array/Tuple/Closure
+  pinned = Pair(x: 11, y: 22)
+  opt = Some(pinned)
+  lst = [pinned]
+  arr = Array.from_list([pinned])
+  tup = (pinned, 99)
+  cls = || pinned.x * 10 + pinned.y
+  # Churn thousands of same-class Pair allocations after pinning: pinned MUST stay intact!
+  churn = step_pair(2000, Pair(x: 5, y: 6))
+  _ = dbg(churn.x)
+  opt_val = opt match {
+    None -> -1
+    Some(p) -> p.x + p.y
+  }
+  _ = dbg(opt_val)
+  _ = dbg(List.length(lst))
+  arr_val = Array.get(arr, 0) match {
+    None -> -1
+    Some(p) -> p.x + p.y
+  }
+  _ = dbg(arr_val)
+  (tp, tk) = tup
+  _ = dbg(tp.x + tp.y + tk)
+  _ = dbg(cls())
+
+  # 7. Immortal .rodata Option::None (Array.get OOB) dup/drop/stored-in-list
+  xs = Array.from_list([10, 20])
+  oob = Array.get(xs, id(99))
+  oob_list = [oob, oob]
+  _ = dbg(List.length(oob_list))
+  _ = dbg(oob.or(-7))
+
+  # 8. Signed negative & INT_MIN % 2^k == 0 parity
+  _ = dbg(check_mod_zero(id(0)))
+  _ = dbg(check_mod_zero(id(-1)))
+  _ = dbg(check_mod_zero(id(-4)))
+  _ = dbg(check_mod_zero(id(-7)))
+  _ = dbg(check_mod_zero(id(-8)))
+  _ = dbg(check_mod_zero(id(-2147483647 - 1)))
+}
+"#,
+        &[],
+    );
+}

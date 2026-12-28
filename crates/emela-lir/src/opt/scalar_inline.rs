@@ -14,6 +14,7 @@ use crate::{
     Callee, Case, CaseKey, Const, FnId, Function, LabelData, LabelId, Module, Operand, PrimOp,
     PrimTy, Repr, Seq, SeqId, Stmt, StmtId, SwitchOn, Term, Value, VarId, opt::Stats,
 };
+use emela_core::Builtin;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 const MAX_INLINE_CALLEE_STMTS: usize = 48;
@@ -33,6 +34,7 @@ pub fn run(m: &mut Module) -> Stats {
     for (_, f) in m.functions.iter_mut() {
         deforested_switches += deforest_function(f);
         sunk_const_divs += sink_common_const_div_in_function(f);
+        rewrite_pow2_rem_in_function(f);
     }
     Stats {
         inlined_calls,
@@ -2508,4 +2510,278 @@ fn deforest_function(f: &mut Function) -> u32 {
         }
     }
     count
+}
+
+// ============================================================================
+// Pass 4: Power-of-2 modulo strength reduction
+// - Unsigned `x % 2^k` -> `x & (2^k - 1)` unconditionally.
+// - Signed `x % 2^k` whose ONLY uses are `== 0` / `!= 0` -> `x & (2^k - 1)`
+//   (exact in two's complement for ALL signed integers including negative values and INT_MIN!).
+// ============================================================================
+
+fn collect_rem_zero_uses(
+    f: &Function,
+    seq_id: SeqId,
+    total_uses: &mut FxHashMap<VarId, u32>,
+    zero_cmp_uses: &mut FxHashMap<VarId, u32>,
+) {
+    fn bump_op(total_uses: &mut FxHashMap<VarId, u32>, op: &Operand) {
+        if let Operand::Var(v) = op {
+            *total_uses.entry(*v).or_insert(0) += 1;
+        }
+    }
+    let seq = &f.seqs[seq_id];
+    for &sid in &seq.stmts {
+        match &f.stmts[sid] {
+            Stmt::Let {
+                value, on_defect, ..
+            } => {
+                match value {
+                    Value::Const(_) | Value::FnRef(_) | Value::Closure(_) => {}
+                    Value::Prim { op, ty, args } => {
+                        for a in args {
+                            bump_op(total_uses, a);
+                        }
+                        if matches!(op, PrimOp::Eq | PrimOp::Ne) && args.len() == 2 {
+                            let is_zero = |o: &Operand| {
+                                matches!(
+                                    (ty, o),
+                                    (
+                                        PrimTy::I32 | PrimTy::U32 | PrimTy::U8,
+                                        Operand::Const(Const::Int(0)),
+                                    ) | (
+                                        PrimTy::I64 | PrimTy::U64,
+                                        Operand::Const(Const::Int64(0)),
+                                    )
+                                )
+                            };
+                            if let Operand::Var(v) = args[0]
+                                && is_zero(&args[1])
+                            {
+                                *zero_cmp_uses.entry(v).or_insert(0) += 1;
+                            } else if let Operand::Var(v) = args[1]
+                                && is_zero(&args[0])
+                            {
+                                *zero_cmp_uses.entry(v).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                    Value::Builtin { args, .. }
+                    | Value::Runtime { args, .. }
+                    | Value::Make { args, .. }
+                    | Value::Tuple(args)
+                    | Value::Fiber { args, .. } => {
+                        for a in args {
+                            bump_op(total_uses, a);
+                        }
+                    }
+                    Value::Call { callee, args, .. } => {
+                        match callee {
+                            Callee::Direct(_) => {}
+                            Callee::Indirect(v) => {
+                                *total_uses.entry(*v).or_insert(0) += 1;
+                            }
+                            Callee::Op { handler, .. } => {
+                                *total_uses.entry(*handler).or_insert(0) += 1;
+                            }
+                        }
+                        for a in args {
+                            bump_op(total_uses, a);
+                        }
+                    }
+                    Value::Field { base, .. }
+                    | Value::TupleGet { base, .. }
+                    | Value::EnvGet { env: base, .. }
+                    | Value::EvLookup { ev: base, .. }
+                    | Value::Tag(base)
+                    | Value::Coerce(base)
+                    | Value::ListIsEmpty(base)
+                    | Value::ListHead(base)
+                    | Value::ListTail(base)
+                    | Value::IsError { error: base, .. }
+                    | Value::AsError { error: base, .. } => {
+                        *total_uses.entry(*base).or_insert(0) += 1;
+                    }
+                    Value::List { elems, tail } => {
+                        for e in elems {
+                            bump_op(total_uses, e);
+                        }
+                        if let Some(t) = tail {
+                            bump_op(total_uses, t);
+                        }
+                    }
+                    Value::MakeClosure { captures, .. } => {
+                        for &c in captures {
+                            *total_uses.entry(c).or_insert(0) += 1;
+                        }
+                    }
+                    Value::EvExtend { base, bindings } => {
+                        if let Some(b) = base {
+                            *total_uses.entry(*b).or_insert(0) += 1;
+                        }
+                        for &(_, h) in bindings {
+                            *total_uses.entry(h).or_insert(0) += 1;
+                        }
+                    }
+                    Value::Handler { ops, .. } => {
+                        for &o in ops {
+                            *total_uses.entry(o).or_insert(0) += 1;
+                        }
+                    }
+                }
+                if let Some(dseq) = on_defect {
+                    collect_rem_zero_uses(f, *dseq, total_uses, zero_cmp_uses);
+                }
+            }
+            Stmt::If {
+                cond, then, else_, ..
+            } => {
+                bump_op(total_uses, cond);
+                collect_rem_zero_uses(f, *then, total_uses, zero_cmp_uses);
+                collect_rem_zero_uses(f, *else_, total_uses, zero_cmp_uses);
+            }
+            Stmt::Switch {
+                on, cases, default, ..
+            } => {
+                match *on {
+                    SwitchOn::Tag(v) | SwitchOn::Lit(v) => {
+                        *total_uses.entry(v).or_insert(0) += 1;
+                    }
+                }
+                for c in cases {
+                    collect_rem_zero_uses(f, c.body, total_uses, zero_cmp_uses);
+                }
+                if let Some(d) = default {
+                    collect_rem_zero_uses(f, *d, total_uses, zero_cmp_uses);
+                }
+            }
+            Stmt::Loop { inits, body, .. } => {
+                for init in inits {
+                    bump_op(total_uses, init);
+                }
+                collect_rem_zero_uses(f, *body, total_uses, zero_cmp_uses);
+            }
+            Stmt::Block { body, .. } => {
+                collect_rem_zero_uses(f, *body, total_uses, zero_cmp_uses);
+            }
+            Stmt::Protect { body, cleanup, .. } => {
+                collect_rem_zero_uses(f, *body, total_uses, zero_cmp_uses);
+                collect_rem_zero_uses(f, *cleanup, total_uses, zero_cmp_uses);
+            }
+            Stmt::Dup(v) | Stmt::Drop(v) => {
+                *total_uses.entry(*v).or_insert(0) += 1;
+            }
+        }
+    }
+    match &seq.term {
+        Term::Yield(Some(o))
+        | Term::Return(Some(o))
+        | Term::Break { value: Some(o), .. }
+        | Term::Defect(o, _)
+        | Term::Fail(o) => bump_op(total_uses, o),
+        Term::Recur(args) => {
+            for a in args {
+                bump_op(total_uses, a);
+            }
+        }
+        Term::Yield(None)
+        | Term::Return(None)
+        | Term::Break { value: None, .. }
+        | Term::Unwind
+        | Term::Unreachable => {}
+    }
+}
+
+fn rewrite_pow2_rem_in_function(f: &mut Function) {
+    let Some(body) = f.body else {
+        return;
+    };
+    let mut total_uses = FxHashMap::default();
+    let mut zero_cmp_uses = FxHashMap::default();
+    collect_rem_zero_uses(f, body, &mut total_uses, &mut zero_cmp_uses);
+
+    for (_, stmt) in f.stmts.iter_mut() {
+        let Stmt::Let {
+            dst: Some(dv),
+            value,
+            on_defect,
+            on_suspend: None,
+        } = stmt
+        else {
+            continue;
+        };
+        let Value::Prim {
+            op: PrimOp::Rem,
+            ty,
+            args,
+        } = value
+        else {
+            continue;
+        };
+        if args.len() != 2 {
+            continue;
+        }
+        let only_zero_cmp = {
+            let tot = total_uses.get(dv).copied().unwrap_or(0);
+            tot > 0 && zero_cmp_uses.get(dv).copied().unwrap_or(0) == tot
+        };
+        let replacement = match (ty, &args[1]) {
+            (PrimTy::U8, Operand::Const(Const::Int(d))) => {
+                let du = *d as u8;
+                if du >= 2 && du.is_power_of_two() {
+                    Some((Builtin::UInt8BitAnd, Const::Int((du - 1) as i32)))
+                } else {
+                    None
+                }
+            }
+            (PrimTy::U32, Operand::Const(Const::Int(d))) => {
+                let du = *d as u32;
+                if du >= 2 && du.is_power_of_two() {
+                    Some((Builtin::UIntBitAnd, Const::Int((du - 1) as i32)))
+                } else {
+                    None
+                }
+            }
+            (PrimTy::U64, Operand::Const(Const::Int64(d))) => {
+                let du = *d as u64;
+                if du >= 2 && du.is_power_of_two() {
+                    Some((Builtin::UInt64BitAnd, Const::Int64((du - 1) as i64)))
+                } else {
+                    None
+                }
+            }
+            (PrimTy::I32, Operand::Const(Const::Int(d))) if only_zero_cmp => {
+                if *d >= 2 && (*d as u32).is_power_of_two() {
+                    Some((Builtin::IntBitAnd, Const::Int(*d - 1)))
+                } else {
+                    None
+                }
+            }
+            (PrimTy::I64, Operand::Const(Const::Int64(d))) if only_zero_cmp => {
+                if *d >= 2 && (*d as u64).is_power_of_two() {
+                    Some((Builtin::Int64BitAnd, Const::Int64(*d - 1)))
+                } else {
+                    None
+                }
+            }
+            (
+                PrimTy::I32
+                | PrimTy::I64
+                | PrimTy::U8
+                | PrimTy::U32
+                | PrimTy::U64
+                | PrimTy::F64
+                | PrimTy::String,
+                _,
+            ) => None,
+        };
+        if let Some((bop, mask)) = replacement {
+            let lhs = args[0].clone();
+            *value = Value::Builtin {
+                op: bop,
+                args: vec![lhs, Operand::Const(mask)],
+            };
+            *on_defect = None;
+        }
+    }
 }
