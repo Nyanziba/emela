@@ -100,6 +100,7 @@ mod rc;
 pub mod reuse;
 pub mod scalar_inline;
 mod sra;
+pub use sra::records::scalarize_record_calls;
 pub mod switch;
 
 #[cfg(test)]

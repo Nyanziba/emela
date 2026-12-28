@@ -155,8 +155,12 @@ pub fn compile_for_platform(
     let mut effective_options = lir_options;
     if optimize {
         effective_options.rules.scalar_inline = true;
+        effective_options.rules.sra_records = true;
     }
     emela_lir::to_heap_with_options(&mut lir, optimize, effective_options);
+    if optimize && effective_options.rules.sra {
+        emela_lir::opt::scalarize_record_calls(&mut lir);
+    }
     if cfg!(debug_assertions)
         && let Err(errors) = emela_lir::verify(&lir)
     {

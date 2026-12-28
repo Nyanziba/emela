@@ -1014,3 +1014,47 @@ proptest! {
         );
     }
 }
+
+#[test]
+fn parity_scalar_record_edges() {
+    assert_parity(
+        "record_recur",
+        r#"
+type Point(x: Int, y: Int)
+
+fn walk(n: Int, a: Point, b: Point) -> Int {
+  if n <= 0 {
+    a.x + b.y
+  } else if n % 4 == 0 {
+    walk(n - 1, a, a)
+  } else {
+    walk(n - 1, Point(x: a.y + b.x, y: a.x + b.y + n), a)
+  }
+}
+
+fn main() {
+  _ = dbg(walk(1000, Point(x: 1, y: 2), Point(x: 3, y: 4)))
+}
+"#,
+        &[],
+    );
+    assert_parity(
+        "record_escape",
+        r#"
+type Point(x: Int, y: Int)
+
+fn make(x: Int) -> Point {
+  Point(x: x, y: x + 1)
+}
+
+fn read(p: Point) -> Int {
+  p.x + p.y
+}
+
+fn main() {
+  _ = dbg(read(make(41)))
+}
+"#,
+        &[],
+    );
+}
