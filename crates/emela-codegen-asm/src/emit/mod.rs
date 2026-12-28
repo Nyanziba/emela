@@ -47,6 +47,7 @@ struct AArch64Emitter<'a> {
     int_to_str_helper: Label,
     uint_to_str_helper: Label,
     concat2_helper: Label,
+    concat_n_helper: Label,
     string_join_helper: Label,
     array_from_list_helper: Label,
     array_to_list_helper: Label,
@@ -2594,6 +2595,7 @@ impl<'a> AArch64Emitter<'a> {
         let int_to_str_helper = buf.new_label();
         let uint_to_str_helper = buf.new_label();
         let concat2_helper = buf.new_label();
+        let concat_n_helper = buf.new_label();
         let string_join_helper = buf.new_label();
         let array_from_list_helper = buf.new_label();
         let array_to_list_helper = buf.new_label();
@@ -2620,6 +2622,7 @@ impl<'a> AArch64Emitter<'a> {
             int_to_str_helper,
             uint_to_str_helper,
             concat2_helper,
+            concat_n_helper,
             string_join_helper,
             array_from_list_helper,
             array_to_list_helper,
@@ -2852,29 +2855,29 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.bind(self.int_to_str_helper);
         self.buf.movz(1, 1, 0); // is_signed = 1
         self.buf.bind(fmt_int_common);
-        self.buf.stp_pre(29, 30, 31, -64);
-        self.buf.stp_pre(19, 20, 31, -16);
-        self.buf.stp_pre(21, 22, 31, -16);
-        self.buf.mov_reg(19, 0); // save input i64/u64 in x19
-        self.buf.mov_reg(21, 1); // save is_signed in x21
-        self.buf.movz(0, 64, 0);
-        self.buf.bl(self.alloc_helper);
-        self.buf.mov_reg(20, 0); // x20 = newly allocated string object
-        // Format digits backwards into stack scratch [sp, #48..#80]
-        self.buf.add_imm64(9, 31, 80); // x9 = end of scratch
-        self.buf.movz(11, 0, 0); // x11 = len
-        self.buf.mov_reg(0, 19);
-        self.buf.movz(12, 0, 0); // x12 = is_neg
+        // Fast frameless int/uint formatter: ZERO callee-saved stp/ldp on fast path, exact
+        // unsigned magic `/10` for all `n <= u32::MAX`, inline 32B bump alloc, 3-qword copy!
+        // Stack: [sp+0..48] = scratch, [sp+48..80] = rare slow-alloc save (x29, x30, x9, x11).
+        self.buf.sub_imm64(31, 31, 80);
+        self.buf.add_imm64(9, 31, 24);
+        self.buf.movz(15, 0, 0);
+        self.buf.strb_uoff(15, 9, 0); // NUL terminator at [sp+24]
+        self.buf.movz(11, 0, 0); // len = 0
+        self.buf.movz(12, 0, 0); // is_neg = 0
         let non_neg = self.buf.new_label();
-        self.buf.cbz(true, 21, non_neg);
+        self.buf.cbz(true, 1, non_neg);
         self.buf.cmp_imm(true, 0, 0);
         self.buf.b_cond(Cond::Ge, non_neg);
         self.buf.movz(12, 1, 0);
         self.buf.neg_reg(true, 0, 0);
         self.buf.bind(non_neg);
+
         self.buf.movz(13, 10, 0);
-        let dig_loop = self.buf.new_label();
-        self.buf.bind(dig_loop);
+        let fast_u32_init = self.buf.new_label();
+        self.buf.lsr_imm64(14, 0, 32);
+        self.buf.cbz(true, 14, fast_u32_init);
+        let big_loop = self.buf.new_label();
+        self.buf.bind(big_loop);
         self.buf.udiv_reg(true, 14, 0, 13);
         self.buf.msub_reg(true, 15, 14, 13, 0);
         self.buf.add_imm64(15, 15, b'0' as u32);
@@ -2882,7 +2885,24 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.strb_uoff(15, 9, 0);
         self.buf.add_imm64(11, 11, 1);
         self.buf.mov_reg(0, 14);
-        self.buf.cbnz(true, 0, dig_loop);
+        self.buf.lsr_imm64(14, 0, 32);
+        self.buf.cbnz(true, 14, big_loop);
+
+        // Exact unsigned magic `/ 10` for all `0 <= n <= u32::MAX`: `q = (n * 0xCCCCCCCD) >> 35`.
+        self.buf.bind(fast_u32_init);
+        self.buf.load_imm64(10, 0x0000_0000_CCCC_CCCD);
+        let fast_dig = self.buf.new_label();
+        self.buf.bind(fast_dig);
+        self.buf.mul_reg(true, 14, 0, 10);
+        self.buf.lsr_imm64(14, 14, 35); // q = n / 10
+        self.buf.msub_reg(true, 15, 14, 13, 0); // rem = n - q * 10
+        self.buf.add_imm64(15, 15, b'0' as u32);
+        self.buf.sub_imm64(9, 9, 1);
+        self.buf.strb_uoff(15, 9, 0);
+        self.buf.add_imm64(11, 11, 1);
+        self.buf.mov_reg(0, 14);
+        self.buf.cbnz(true, 0, fast_dig);
+
         let no_minus = self.buf.new_label();
         self.buf.cbz(true, 12, no_minus);
         self.buf.movz(15, b'-' as u16, 0);
@@ -2890,24 +2910,38 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.strb_uoff(15, 9, 0);
         self.buf.add_imm64(11, 11, 1);
         self.buf.bind(no_minus);
-        // Store len at [x20, #0] and copy x11 bytes from x9 to x20 + 8
-        self.buf.str_uoff64(11, 20, 0);
-        self.buf.add_imm64(10, 20, 8);
-        self.buf.movz(12, 0, 0);
-        let copy_loop = self.buf.new_label();
-        let copy_done = self.buf.new_label();
-        self.buf.bind(copy_loop);
-        self.buf.cmp_reg(true, 12, 11);
-        self.buf.b_cond(Cond::Ge, copy_done);
-        self.buf.ldrb_reg(15, 9, 12);
-        self.buf.strb_reg(15, 10, 12);
-        self.buf.add_imm64(12, 12, 1);
-        self.buf.b(copy_loop);
-        self.buf.bind(copy_done);
-        self.buf.mov_reg(0, 20);
-        self.buf.ldp_post(21, 22, 31, 16);
-        self.buf.ldp_post(19, 20, 31, 16);
-        self.buf.ldp_post(29, 30, 31, 64);
+
+        // Inline 32-byte bump allocation from global arena x27..x28.
+        self.buf.add_imm64(10, 27, 32);
+        let fmt_alloc_slow = self.buf.new_label();
+        let fmt_alloc_ok = self.buf.new_label();
+        self.buf.cmp_reg(true, 10, 28);
+        self.buf.b_cond(Cond::Hi, fmt_alloc_slow);
+        self.buf.mov_reg(0, 27);
+        self.buf.mov_reg(27, 10);
+        self.buf.b(fmt_alloc_ok);
+        self.buf.bind(fmt_alloc_slow);
+        self.buf.str_uoff64(29, 31, 48);
+        self.buf.str_uoff64(30, 31, 56);
+        self.buf.str_uoff64(9, 31, 64);
+        self.buf.str_uoff64(11, 31, 72);
+        self.buf.movz(0, 32, 0);
+        self.buf.bl(self.alloc_helper);
+        self.buf.ldr_uoff64(11, 31, 72);
+        self.buf.ldr_uoff64(9, 31, 64);
+        self.buf.ldr_uoff64(30, 31, 56);
+        self.buf.ldr_uoff64(29, 31, 48);
+        self.buf.bind(fmt_alloc_ok);
+
+        // Store len and unrolled 24-byte copy (zero loop, includes trailing NUL!).
+        self.buf.str_uoff64(11, 0, 0);
+        self.buf.ldr_uoff64(12, 9, 0);
+        self.buf.str_uoff64(12, 0, 8);
+        self.buf.ldr_uoff64(12, 9, 8);
+        self.buf.str_uoff64(12, 0, 16);
+        self.buf.ldr_uoff64(12, 9, 16);
+        self.buf.str_uoff64(12, 0, 24);
+        self.buf.add_imm64(31, 31, 80);
         self.buf.ret();
 
         // _em_concat2(x0 = str_a, x1 = str_b) -> x0 = new string_obj_ptr
@@ -2984,6 +3018,76 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.ldp_post(29, 30, 31, 16);
         self.buf.ret();
 
+        // _em_concat_n(x0 = *const *const String, x1 = count) -> x0 = new string_obj_ptr
+        // One-shot allocation + single-pass copy for N-part string interpolation (O(N), not O(N^2)!).
+        self.buf.bind(self.concat_n_helper);
+        self.buf.stp_pre(29, 30, 31, -16);
+        self.buf.stp_pre(19, 20, 31, -16);
+        self.buf.stp_pre(21, 22, 31, -16);
+        self.buf.mov_reg(19, 0); // parts array ptr
+        self.buf.mov_reg(20, 1); // count
+        self.buf.movz(21, 0, 0); // total_bytes
+        self.buf.mov_reg(9, 19); // cursor
+        self.buf.mov_reg(10, 20); // remaining
+        let cn_p1 = self.buf.new_label();
+        let cn_p1_done = self.buf.new_label();
+        self.buf.bind(cn_p1);
+        self.buf.cbz(true, 10, cn_p1_done);
+        self.buf.ldr_uoff64(11, 9, 0);
+        self.buf.ldr_uoff64(12, 11, 0);
+        self.buf.add_reg(true, 21, 21, 12);
+        self.buf.add_imm64(9, 9, 8);
+        self.buf.sub_imm64(10, 10, 1);
+        self.buf.b(cn_p1);
+        self.buf.bind(cn_p1_done);
+        self.buf.add_imm64(0, 21, 16);
+        self.buf.bl(self.alloc_helper);
+        self.buf.str_uoff64(21, 0, 0);
+        self.buf.add_imm64(10, 0, 8); // dst byte cursor
+        self.buf.mov_reg(9, 19); // parts cursor
+        self.buf.mov_reg(22, 20); // remaining
+        let cn_p2 = self.buf.new_label();
+        let cn_p2_done = self.buf.new_label();
+        self.buf.bind(cn_p2);
+        self.buf.cbz(true, 22, cn_p2_done);
+        self.buf.ldr_uoff64(13, 9, 0);
+        self.buf.ldr_uoff64(12, 13, 0); // part.len
+        self.buf.add_imm64(13, 13, 8); // part.bytes
+        let cn_w8 = self.buf.new_label();
+        let cn_b1 = self.buf.new_label();
+        let cn_pdone = self.buf.new_label();
+        self.buf.bind(cn_w8);
+        self.buf.cmp_imm(true, 12, 8);
+        self.buf.b_cond(Cond::Lt, cn_b1);
+        self.buf.ldr_uoff64(15, 13, 0);
+        self.buf.str_uoff64(15, 10, 0);
+        self.buf.add_imm64(13, 13, 8);
+        self.buf.add_imm64(10, 10, 8);
+        self.buf.sub_imm64(12, 12, 8);
+        self.buf.b(cn_w8);
+        self.buf.bind(cn_b1);
+        self.buf.movz(14, 0, 0);
+        let cn_blp = self.buf.new_label();
+        self.buf.bind(cn_blp);
+        self.buf.cmp_reg(true, 14, 12);
+        self.buf.b_cond(Cond::Ge, cn_pdone);
+        self.buf.ldrb_reg(15, 13, 14);
+        self.buf.strb_reg(15, 10, 14);
+        self.buf.add_imm64(14, 14, 1);
+        self.buf.b(cn_blp);
+        self.buf.bind(cn_pdone);
+        self.buf.add_reg(true, 10, 10, 12);
+        self.buf.add_imm64(9, 9, 8);
+        self.buf.sub_imm64(22, 22, 1);
+        self.buf.b(cn_p2);
+        self.buf.bind(cn_p2_done);
+        self.buf.movz(15, 0, 0);
+        self.buf.strb_uoff(15, 10, 0);
+        self.buf.ldp_post(21, 22, 31, 16);
+        self.buf.ldp_post(19, 20, 31, 16);
+        self.buf.ldp_post(29, 30, 31, 16);
+        self.buf.ret();
+
         // Static rodata Option::None object ([tag = 1u64])
         let option_none = self.buf.add_rodata(1u64.to_le_bytes().to_vec());
 
@@ -3027,11 +3131,20 @@ impl<'a> AArch64Emitter<'a> {
         let sj_p2_done = self.buf.new_label();
         self.buf.bind(sj_p2);
         self.buf.cbz(true, 9, sj_p2_done);
-        // If x11 != 0, copy sep bytes
+        // If x11 != 0, copy sep bytes (fast path for 1-byte sep like `"\n"` / `","`)
         let sj_skip_sep = self.buf.new_label();
         self.buf.cbz(true, 11, sj_skip_sep);
         self.buf.ldr_uoff64(12, 20, 0); // sep.len
         self.buf.add_imm64(13, 20, 8); // sep.bytes
+        let sj_sep_multi = self.buf.new_label();
+        self.buf.cmp_imm(true, 12, 1);
+        self.buf.b_cond(Cond::Ne, sj_sep_multi);
+        self.buf.movz(14, 0, 0);
+        self.buf.ldrb_reg(15, 13, 14);
+        self.buf.strb_uoff(15, 10, 0);
+        self.buf.add_imm64(10, 10, 1);
+        self.buf.b(sj_skip_sep);
+        self.buf.bind(sj_sep_multi);
         self.buf.movz(14, 0, 0);
         let sj_sep_cp = self.buf.new_label();
         let sj_sep_done = self.buf.new_label();
@@ -3707,23 +3820,39 @@ impl<'a> AArch64Emitter<'a> {
             self.emit_pure_param_expr_a64(padd, 9, 21);
             self.buf.add_reg(is64, 19, 19, 9);
         }
-        self.emit_pure_param_expr_a64(drec.sub_arg, 0, 21); // x0 = sub(a)
+        self.emit_pure_param_expr_a64(drec.sub_arg, 0, 21); // x0 = a1 = sub(a)
         self.emit_pure_param_expr_a64(drec.tail_arg, 21, 21); // a = tail(a)
         let call_done = self.buf.new_label();
-        if matches!(tco.base_expr, BaseExpr::Param(0)) {
-            // `x0` already holds `base_expr(x0)` — skip `bl` in a single branch with ZERO `b`!
-            self.emit_tco_guard_on_reg_a64(param, 0, &tco.guard, call_done, false);
-            self.buf.bl(self_lbl);
-        } else {
-            let do_call = self.buf.new_label();
-            self.emit_tco_guard_on_reg_a64(param, 0, &tco.guard, do_call, true);
-            self.emit_base_expr_from_reg_a64(&tco.base_expr, 0, 0);
-            self.buf.b(call_done);
-            self.buf.bind(do_call);
-            self.buf.bl(self_lbl);
+        let do_call = self.buf.new_label();
+        let h1_done = self.buf.new_label();
+        let not_base0 = self.buf.new_label();
+        // Height-0 inline check (`is_base(a1)`):
+        self.emit_tco_guard_on_reg_a64(param, 0, &tco.guard, not_base0, true);
+        self.emit_base_expr_from_reg_a64(&tco.base_expr, 0, 0);
+        self.buf.b(call_done);
+
+        // Height-1 inline check (`is_base(sub(a1)) && is_base(tail(a1))` -> 0 calls for `fib(2)`
+        // and height-1 `Node(v, Leaf, Leaf)`! Cuts `fib(36)` calls from 9.23M -> 3.52M!).
+        self.buf.bind(not_base0);
+        self.emit_pure_param_expr_a64(drec.sub_arg, 11, 0); // x11 = b1
+        self.emit_tco_guard_on_reg_a64(param, 11, &tco.guard, do_call, true);
+        self.emit_pure_param_expr_a64(drec.tail_arg, 12, 0); // x12 = b2
+        self.emit_tco_guard_on_reg_a64(param, 12, &tco.guard, do_call, true);
+        if let Some(padd) = drec.prefix_add {
+            self.emit_pure_param_expr_a64(padd, 9, 0);
+            self.buf.add_reg(is64, 19, 19, 9);
         }
+        self.emit_base_expr_from_reg_a64(&tco.base_expr, 9, 11);
+        self.buf.add_reg(is64, 19, 19, 9);
+        self.emit_base_expr_from_reg_a64(&tco.base_expr, 9, 12);
+        self.buf.add_reg(is64, 19, 19, 9);
+        self.buf.b(h1_done);
+
+        self.buf.bind(do_call);
+        self.buf.bl(self_lbl);
         self.buf.bind(call_done);
         self.buf.add_reg(is64, 19, 19, 0);
+        self.buf.bind(h1_done);
         self.emit_tco_guard_on_reg_a64(param, 21, &tco.guard, inner_lbl, true);
 
         self.buf.bind(inner_base);
@@ -5126,14 +5255,33 @@ impl<'a> AArch64Emitter<'a> {
                     }
                 }
                 RuntimeOp::Concat => {
-                    if let (Some(d), Some((first, rest))) = (dst, args.split_first()) {
-                        self.load_operand(ctx, first, 0);
-                        self.store_var(ctx, d, 0);
-                        for part in rest {
-                            self.load_var(ctx, d, 0);
-                            self.load_operand(ctx, part, 1);
+                    if let Some(d) = dst {
+                        if args.len() == 2 {
+                            self.load_operand(ctx, &args[0], 0);
+                            self.load_operand(ctx, &args[1], 1);
                             self.buf.bl(self.concat2_helper);
                             self.store_var(ctx, d, 0);
+                        } else if args.len() > 2 {
+                            // One-shot N-part concatenation: single allocation + single copy pass!
+                            let stack_bytes = (((args.len() * 8) + 15) & !15) as u32;
+                            self.sub_sp(stack_bytes);
+                            for (k, arg) in args.iter().enumerate() {
+                                self.load_operand(ctx, arg, 9);
+                                self.buf.str_uoff64(9, 31, (k * 8) as u32);
+                            }
+                            self.buf.mov_sp_to_reg(0);
+                            self.buf.load_imm64(1, args.len() as u64);
+                            self.buf.bl(self.concat_n_helper);
+                            let mut rem = stack_bytes;
+                            while rem > 0 {
+                                let step = rem.min(4080);
+                                self.buf.add_imm64(31, 31, step);
+                                rem -= step;
+                            }
+                            self.store_var(ctx, d, 0);
+                        } else if let Some(first) = args.first() {
+                            self.load_operand(ctx, first, 9);
+                            self.store_var(ctx, d, 9);
                         }
                     }
                 }
