@@ -1145,6 +1145,43 @@ fn remap_value(val: &Value, var_map: &FxHashMap<VarId, VarId>) -> Value {
     cloned
 }
 
+fn seq_has_defect_landing(f: &Function, seq_id: SeqId) -> bool {
+    let seq = &f.seqs[seq_id];
+    for &sid in &seq.stmts {
+        match &f.stmts[sid] {
+            Stmt::Let { on_defect, .. } => {
+                if on_defect.is_some() {
+                    return true;
+                }
+            }
+            Stmt::If { then, else_, .. } => {
+                if seq_has_defect_landing(f, *then) || seq_has_defect_landing(f, *else_) {
+                    return true;
+                }
+            }
+            Stmt::Switch { cases, default, .. } => {
+                if cases.iter().any(|c| seq_has_defect_landing(f, c.body))
+                    || default.is_some_and(|d| seq_has_defect_landing(f, d))
+                {
+                    return true;
+                }
+            }
+            Stmt::Block { body, .. } | Stmt::Loop { body, .. } => {
+                if seq_has_defect_landing(f, *body) {
+                    return true;
+                }
+            }
+            Stmt::Protect { body, cleanup, .. } => {
+                if seq_has_defect_landing(f, *body) || seq_has_defect_landing(f, *cleanup) {
+                    return true;
+                }
+            }
+            Stmt::Dup(_) | Stmt::Drop(_) => {}
+        }
+    }
+    false
+}
+
 fn clone_callee_seq(
     caller: &mut Function,
     callee: &Function,
@@ -1160,10 +1197,14 @@ fn clone_callee_seq(
             Stmt::Let {
                 dst,
                 value,
+                on_defect,
                 on_suspend,
                 ..
             } => {
                 let new_val = remap_value(value, var_map);
+                let new_defect = on_defect.map(|dseq| {
+                    clone_callee_seq(caller, callee, dseq, ret_lbl, var_map, label_map)
+                });
                 let new_dst = dst.map(|d| {
                     let nv = caller.vars.alloc(callee.vars[d].clone());
                     var_map.insert(d, nv);
@@ -1172,7 +1213,7 @@ fn clone_callee_seq(
                 Stmt::Let {
                     dst: new_dst,
                     value: new_val,
-                    on_defect: None,
+                    on_defect: new_defect,
                     on_suspend: on_suspend.clone(),
                 }
             }
@@ -1296,13 +1337,15 @@ fn inline_in_seq(
                         suspends: false,
                         on_fail: None,
                     },
+                on_defect,
                 on_suspend: None,
-                ..
             } if *inline_budget > 0
                 && *cid != caller_id
-                && callees
-                    .get(cid)
-                    .is_some_and(|c| c.params.len() == args.len()) =>
+                && callees.get(cid).is_some_and(|c| {
+                    c.params.len() == args.len()
+                        && (on_defect.is_none()
+                            || !c.body.is_some_and(|b| seq_has_defect_landing(c, b)))
+                }) =>
             {
                 Some((*dst, *cid, args.clone()))
             }
@@ -1707,11 +1750,16 @@ fn verify_producer_stmt(
 ) -> bool {
     match &f.stmts[sid] {
         Stmt::Let {
-            value: Value::Make { ctor, .. },
+            value: Value::Make { ctor, args },
             on_suspend: None,
             ..
         } => {
-            if cons.case_body_for_variant(ctor.variant).is_some() {
+            // Only deforest scalar-payload constructors so removing `Make` + `Drop(target)` never
+            // leaks reference fields whose ownership was transferred into `Make`.
+            let all_scalar = args
+                .iter()
+                .all(|a| !matches!(a, Operand::Var(v) if f.vars[*v].repr == Repr::Ref));
+            if all_scalar && cons.case_body_for_variant(ctor.variant).is_some() {
                 *leaves += 1;
                 true
             } else {
