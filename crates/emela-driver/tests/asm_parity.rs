@@ -551,6 +551,74 @@ fn main() {
 }
 
 #[test]
+fn parity_array_set_inplace_and_cow_aliasing() {
+    assert_parity(
+        "array_set_inplace_and_cow",
+        r#"
+import Std.Array.{Array}
+
+fn fill_linear(a: Array[Int], i: Int, n: Int) -> Array[Int] {
+  if i >= n {
+    a
+  } else {
+    fill_linear(Array.set(a, i, i * 3 + 1), i + 1, n)
+  }
+}
+
+fn main() {
+  # 1. Linear rc==1 in-place fill
+  a1 = fill_linear(Array.repeat(0, 8), 0, 8)
+  _ = dbg(Array.get(a1, 0).or(-1))
+  _ = dbg(Array.get(a1, 7).or(-1))
+
+  # 2. Direct sharing (rc > 1): mutating b must not corrupt a1
+  b1 = Array.set(a1, 0, 999)
+  _ = dbg(Array.get(a1, 0).or(-1))
+  _ = dbg(Array.get(b1, 0).or(-1))
+
+  # 3. Escaping into Option, Tuple, List, Closure (sticky-shared pinning)
+  base = Array.from_list([10, 20, 30])
+  wrapped = Some(base)
+  pair = (base, 1)
+  lst = [base]
+  getter = || Array.get(base, 1).or(-1)
+  m1 = wrapped match {
+    None -> base
+    Some(x) -> Array.set(x, 1, 777)
+  }
+  (p_arr, _) = pair
+  m2 = Array.set(p_arr, 0, 555)
+  _ = dbg(Array.get(base, 0).or(-1))
+  _ = dbg(Array.get(base, 1).or(-1))
+  _ = dbg(Array.get(m1, 1).or(-1))
+  _ = dbg(Array.get(m2, 0).or(-1))
+  _ = dbg(getter())
+  _ = dbg(List.length(lst))
+
+  # 4. Linear accumulator inside Array.fold
+  idxs = Array.from_list([0, 1, 2, 1, 0, 2, 2])
+  hist = Array.fold(idxs, Array.repeat(0, 3), |acc, k| {
+    cur = Array.get(acc, k).or(0)
+    Array.set(acc, k, cur + 1)
+  })
+  _ = dbg(Array.get(hist, 0).or(-1))
+  _ = dbg(Array.get(hist, 1).or(-1))
+  _ = dbg(Array.get(hist, 2).or(-1))
+
+  # 5. Nested Array[Array[Int]] created via Array.repeat
+  nested = Array.repeat(Array.from_list([1, 2]), 3)
+  inner0 = Array.get(nested, 0).or(Array.from_list([]))
+  inner0_mod = Array.set(inner0, 0, 42)
+  inner1 = Array.get(nested, 1).or(Array.from_list([]))
+  _ = dbg(Array.get(inner0_mod, 0).or(-1))
+  _ = dbg(Array.get(inner1, 0).or(-1))
+}
+"#,
+        &[],
+    );
+}
+
+#[test]
 fn parity_enums_records_recursive_trees_lists_and_closures() {
     assert_parity(
         "enums_records_and_trees",

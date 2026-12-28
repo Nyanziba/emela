@@ -929,9 +929,12 @@ impl<'a> X86Emitter<'a> {
         self.buf.jmp(afl_cnt);
         self.buf.bind(afl_cnt_done);
         self.buf.mov_rr(Reg::Rdi, Reg::R12);
-        self.buf.add_r_imm32(Reg::Rdi, 1);
+        self.buf.add_r_imm32(Reg::Rdi, 2); // [rc, len, elems...]
         self.buf.shl_imm(true, Reg::Rdi, 3);
-        self.buf.call(self.alloc_helper); // rax = arr
+        self.buf.call(self.alloc_helper); // rax = raw
+        self.buf.mov_imm32(Reg::Rcx, 1);
+        self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::Rcx); // rc = 1
+        self.buf.add_r_imm32(Reg::Rax, 8); // arr_ptr -> [len, elems...]
         self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::R12);
         self.buf.mov_rr(Reg::Rcx, Reg::Rbx);
         self.buf.mov_imm32(Reg::Rdx, 1);
@@ -1011,11 +1014,28 @@ impl<'a> X86Emitter<'a> {
         self.buf.ret();
 
         // _em_array_set(rdi = Array[A], rsi = i32 index, rdx = value) -> rax = Array[A]
+        // O(1) zero-frame in-place update when rc == 1; copy-on-write when shared (rc != 1).
         self.buf.bind(self.array_set_helper);
         self.buf.movsxd(Reg::Rsi, Reg::Rsi);
         self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rdi, 0);
         self.buf.cmp_rr(Reg::Rsi, Reg::Rcx);
         self.buf.jcc(Cond::Ae, self.defect_array_bounds);
+        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rdi, -8); // rc
+        let aset_slow = self.buf.new_label();
+        self.buf.cmp_r_imm32(true, Reg::Rcx, 1);
+        self.buf.jcc(Cond::Ne, aset_slow);
+        self.buf.add_r_imm32(Reg::Rsi, 1);
+        self.buf.mov_mr_indexed8(Reg::Rdi, Reg::Rsi, Reg::Rdx);
+        self.buf.mov_rr(Reg::Rax, Reg::Rdi);
+        self.buf.ret();
+
+        self.buf.bind(aset_slow);
+        let aset_dec_skip = self.buf.new_label();
+        self.buf.test_rr(true, Reg::Rcx, Reg::Rcx);
+        self.buf.jcc(Cond::E, aset_dec_skip);
+        self.buf.sub_r_imm32(Reg::Rcx, 1);
+        self.buf.mov_mr_disp32(Reg::Rdi, -8, Reg::Rcx);
+        self.buf.bind(aset_dec_skip);
         self.buf.push(Reg::Rbp);
         self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
         self.buf.push(Reg::Rbx);
@@ -1027,9 +1047,12 @@ impl<'a> X86Emitter<'a> {
         self.buf.mov_rr(Reg::R13, Reg::Rdx); // value
         self.buf.mov_rm_disp32(Reg::Rdi, Reg::Rbx, 0); // len
         self.buf.mov_mr_disp32(Reg::Rbp, -32, Reg::Rdi);
-        self.buf.add_r_imm32(Reg::Rdi, 1);
+        self.buf.add_r_imm32(Reg::Rdi, 2); // [rc, len, elems...]
         self.buf.shl_imm(true, Reg::Rdi, 3);
-        self.buf.call(self.alloc_helper); // rax = new arr
+        self.buf.call(self.alloc_helper); // rax = new raw
+        self.buf.mov_imm32(Reg::Rcx, 1);
+        self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::Rcx); // rc = 1
+        self.buf.add_r_imm32(Reg::Rax, 8); // arr_ptr
         self.buf.mov_rm_disp32(Reg::R8, Reg::Rbp, -32); // len
         self.buf.mov_imm32(Reg::Rcx, 0);
         let aset_cp = self.buf.new_label();
@@ -1091,9 +1114,12 @@ impl<'a> X86Emitter<'a> {
         self.buf.mov_imm32(Reg::R13, 0);
         self.buf.bind(cnt_ok);
         self.buf.mov_rr(Reg::Rdi, Reg::R13);
-        self.buf.add_r_imm32(Reg::Rdi, 1);
+        self.buf.add_r_imm32(Reg::Rdi, 2);
         self.buf.shl_imm(true, Reg::Rdi, 3);
-        self.buf.call(self.alloc_helper); // rax = out
+        self.buf.call(self.alloc_helper); // rax = raw
+        self.buf.mov_imm32(Reg::Rcx, 1);
+        self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::Rcx);
+        self.buf.add_r_imm32(Reg::Rax, 8);
         self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::R13);
         self.buf.mov_imm32(Reg::Rcx, 0);
         let sl_cp = self.buf.new_label();
@@ -1139,9 +1165,12 @@ impl<'a> X86Emitter<'a> {
         self.buf.jmp(ac_p1);
         self.buf.bind(ac_p1_done);
         self.buf.mov_rr(Reg::Rdi, Reg::R12);
-        self.buf.add_r_imm32(Reg::Rdi, 1);
+        self.buf.add_r_imm32(Reg::Rdi, 2);
         self.buf.shl_imm(true, Reg::Rdi, 3);
-        self.buf.call(self.alloc_helper); // rax = out
+        self.buf.call(self.alloc_helper); // rax = raw
+        self.buf.mov_imm32(Reg::Rcx, 1);
+        self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::Rcx);
+        self.buf.add_r_imm32(Reg::Rax, 8);
         self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::R12);
         self.buf.mov_rr(Reg::R8, Reg::Rbx); // parts cursor
         self.buf.mov_imm32(Reg::R9, 1); // dst word idx
@@ -1192,9 +1221,12 @@ impl<'a> X86Emitter<'a> {
         self.buf.mov_imm32(Reg::R13, 0);
         self.buf.bind(mr_ok);
         self.buf.mov_rr(Reg::Rdi, Reg::R13);
-        self.buf.add_r_imm32(Reg::Rdi, 1);
+        self.buf.add_r_imm32(Reg::Rdi, 2);
         self.buf.shl_imm(true, Reg::Rdi, 3);
         self.buf.call(self.alloc_helper);
+        self.buf.mov_imm32(Reg::Rcx, 1);
+        self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::Rcx);
+        self.buf.add_r_imm32(Reg::Rax, 8);
         self.buf.mov_mr_disp32(Reg::Rbp, -32, Reg::Rax); // out_arr
         self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::R13);
         self.buf.mov_imm32(Reg::Rax, 0);
@@ -1227,6 +1259,56 @@ impl<'a> X86Emitter<'a> {
         self.buf.pop(Reg::Rbx);
         self.buf.pop(Reg::Rbp);
         self.buf.ret();
+    }
+
+    fn is_array_var(&self, f: &Function, v: VarId) -> bool {
+        matches!(self.m.core.ty(f.vars[v].ty), emela_core::Type::Array(_))
+    }
+
+    fn is_array_operand(&self, f: &Function, op: &Operand) -> bool {
+        matches!(op, Operand::Var(v) if self.is_array_var(f, *v))
+    }
+
+    fn emit_array_dup(&mut self, f: &Function, ctx: &FnCtx, v: VarId) {
+        if !self.is_array_var(f, v) {
+            return;
+        }
+        let r = self.gpr_operand(ctx, &Operand::Var(v), Reg::Rax);
+        let tmp = if r == Reg::Rcx { Reg::Rdx } else { Reg::Rcx };
+        let skip = self.buf.new_label();
+        self.buf.test_rr(true, r, r);
+        self.buf.jcc(Cond::E, skip);
+        self.buf.mov_rm_disp32(tmp, r, -8);
+        self.buf.add_r_imm32(tmp, 1);
+        self.buf.mov_mr_disp32(r, -8, tmp);
+        self.buf.bind(skip);
+    }
+
+    fn emit_array_drop(&mut self, f: &Function, ctx: &FnCtx, v: VarId) {
+        if !self.is_array_var(f, v) {
+            return;
+        }
+        let r = self.gpr_operand(ctx, &Operand::Var(v), Reg::Rax);
+        let tmp = if r == Reg::Rcx { Reg::Rdx } else { Reg::Rcx };
+        let skip = self.buf.new_label();
+        self.buf.test_rr(true, r, r);
+        self.buf.jcc(Cond::E, skip);
+        self.buf.mov_rm_disp32(tmp, r, -8);
+        self.buf.test_rr(true, tmp, tmp);
+        self.buf.jcc(Cond::E, skip);
+        self.buf.sub_r_imm32(tmp, 1);
+        self.buf.mov_mr_disp32(r, -8, tmp);
+        self.buf.bind(skip);
+    }
+
+    fn emit_pin_array_shared_reg(&mut self, reg: Reg) {
+        let tmp = if reg == Reg::Rcx { Reg::R11 } else { Reg::Rcx };
+        let skip = self.buf.new_label();
+        self.buf.test_rr(true, reg, reg);
+        self.buf.jcc(Cond::E, skip);
+        self.buf.mov_imm32(tmp, 0x4000_0000);
+        self.buf.mov_mr_disp32(reg, -8, tmp);
+        self.buf.bind(skip);
     }
 
     fn emit_inline_alloc(&mut self, bytes: u32) {
@@ -3104,16 +3186,19 @@ impl<'a> X86Emitter<'a> {
                 if let Some(fb) = ctx.fused_builder.clone()
                     && fb.loop_body == *body
                 {
-                    // Allocate `(max(0, limit) + 1) * 8` array once and write `[len = n]` into `acc`!
+                    // Allocate `(max(0, limit) + 2) * 8` array once (`[rc=1, len=n, elems...]`)!
                     self.load_operand(ctx, &fb.limit, Reg::Rax);
                     self.buf.movsxd(Reg::Rax, Reg::Rax);
                     self.buf.mov_imm32(Reg::Rcx, 0);
                     self.buf.test_rr(true, Reg::Rax, Reg::Rax);
                     self.buf.cmov_rr(true, Cond::L, Reg::Rax, Reg::Rcx);
                     self.buf.mov_rr(Reg::Rdi, Reg::Rax);
-                    self.buf.add_r_imm32(Reg::Rdi, 1);
+                    self.buf.add_r_imm32(Reg::Rdi, 2);
                     self.buf.shl_imm(true, Reg::Rdi, 3);
                     self.buf.call(self.alloc_helper);
+                    self.buf.mov_imm32(Reg::Rcx, 1);
+                    self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::Rcx);
+                    self.buf.add_r_imm32(Reg::Rax, 8);
                     self.load_operand(ctx, &fb.limit, Reg::Rcx);
                     self.buf.movsxd(Reg::Rcx, Reg::Rcx);
                     self.buf.mov_imm32(Reg::Rdx, 0);
@@ -3382,7 +3467,8 @@ impl<'a> X86Emitter<'a> {
                 self.buf.bind(exit_lbl);
                 ctx.blocks.remove(label);
             }
-            Stmt::Dup(_) | Stmt::Drop(_) => {}
+            Stmt::Dup(v) => self.emit_array_dup(f, ctx, *v),
+            Stmt::Drop(v) => self.emit_array_drop(f, ctx, *v),
             Stmt::Protect { .. } => {
                 self.errors.push(AsmError::new(
                     AsmErrorKind::Internal,
@@ -3565,6 +3651,9 @@ impl<'a> X86Emitter<'a> {
                         self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::Rcx);
                         for (i, arg) in args.iter().enumerate() {
                             self.load_operand(ctx, arg, Reg::Rax);
+                            if self.is_array_operand(f, arg) {
+                                self.emit_pin_array_shared_reg(Reg::Rax);
+                            }
                             let obj_r = self.gpr_operand(ctx, &Operand::Var(d), Reg::Rcx);
                             self.buf
                                 .mov_mr_disp32(obj_r, ((i + 1) * 8) as i32, Reg::Rax);
@@ -3606,6 +3695,9 @@ impl<'a> X86Emitter<'a> {
                         self.store_var(ctx, d, Reg::Rax);
                         for (i, elem) in elems.iter().enumerate() {
                             self.load_operand(ctx, elem, Reg::Rax);
+                            if self.is_array_operand(f, elem) {
+                                self.emit_pin_array_shared_reg(Reg::Rax);
+                            }
                             let obj_r = self.gpr_operand(ctx, &Operand::Var(d), Reg::Rcx);
                             self.buf.mov_mr_disp32(obj_r, (i * 8) as i32, Reg::Rax);
                         }
@@ -3635,6 +3727,9 @@ impl<'a> X86Emitter<'a> {
                         self.buf.sub_rr_sized(false, Reg::Rcx, iv_r);
                         let arr_r = self.gpr_operand(ctx, &Operand::Var(fb.acc), Reg::R11);
                         self.load_operand(ctx, &elems[0], Reg::Rax);
+                        if self.is_array_operand(f, &elems[0]) {
+                            self.emit_pin_array_shared_reg(Reg::Rax);
+                        }
                         self.buf.mov_mr_indexed8(arr_r, Reg::Rcx, Reg::Rax);
                         self.store_var(ctx, d, arr_r);
                         return;
@@ -3650,6 +3745,9 @@ impl<'a> X86Emitter<'a> {
                         self.emit_inline_alloc(16);
                         self.buf.mov_rr(Reg::R11, Reg::Rax);
                         self.load_operand(ctx, elem, Reg::Rax);
+                        if self.is_array_operand(f, elem) {
+                            self.emit_pin_array_shared_reg(Reg::Rax);
+                        }
                         self.load_var(ctx, d, Reg::Rcx);
                         self.buf.mov_mr_disp32(Reg::R11, 0, Reg::Rax);
                         self.buf.mov_mr_disp32(Reg::R11, 8, Reg::Rcx);
@@ -3691,6 +3789,9 @@ impl<'a> X86Emitter<'a> {
                     self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::Rcx);
                     for (i, &cap) in captures.iter().enumerate() {
                         self.load_var(ctx, cap, Reg::Rax);
+                        if self.is_array_var(f, cap) {
+                            self.emit_pin_array_shared_reg(Reg::Rax);
+                        }
                         self.load_var(ctx, d, Reg::Rcx);
                         self.buf
                             .mov_mr_disp32(Reg::Rcx, ((i + 1) * 8) as i32, Reg::Rax);
@@ -4481,6 +4582,9 @@ impl<'a> X86Emitter<'a> {
                 self.load_operand(ctx, &args[0], Reg::Rdi);
                 self.load_operand(ctx, &args[1], Reg::Rsi);
                 self.load_operand(ctx, &args[2], Reg::Rdx);
+                if self.is_array_operand(f, &args[2]) {
+                    self.emit_pin_array_shared_reg(Reg::Rdx);
+                }
                 self.buf.call(self.array_set_helper);
                 if let Some(d) = dst {
                     self.store_var(ctx, d, Reg::Rax);
@@ -4508,6 +4612,22 @@ impl<'a> X86Emitter<'a> {
                 self.load_operand(ctx, &args[2], Reg::Rdx);
                 self.buf.call(self.array_map_range_helper);
                 if let Some(d) = dst {
+                    if let emela_core::Type::Array(inner) = self.m.core.ty(f.vars[d].ty)
+                        && matches!(self.m.core.ty(*inner), emela_core::Type::Array(_))
+                    {
+                        self.buf.mov_rm_disp32(Reg::Rdx, Reg::Rax, 0); // len
+                        self.buf.mov_imm32(Reg::Rsi, 1);
+                        let pin_lp = self.buf.new_label();
+                        let pin_done = self.buf.new_label();
+                        self.buf.bind(pin_lp);
+                        self.buf.cmp_rr(Reg::Rsi, Reg::Rdx);
+                        self.buf.jcc(Cond::G, pin_done);
+                        self.buf.mov_rm_indexed8(Reg::Rdi, Reg::Rax, Reg::Rsi);
+                        self.emit_pin_array_shared_reg(Reg::Rdi);
+                        self.buf.add_r_imm32(Reg::Rsi, 1);
+                        self.buf.jmp(pin_lp);
+                        self.buf.bind(pin_done);
+                    }
                     self.store_var(ctx, d, Reg::Rax);
                 }
             }

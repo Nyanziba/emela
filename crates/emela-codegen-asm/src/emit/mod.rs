@@ -2138,9 +2138,7 @@ fn stmts_are_speculatively_safe(
     let mut i = 0;
     while i < stmts.len() {
         match &f.stmts[stmts[i]] {
-            Stmt::Dup(_) | Stmt::Drop(_) => {
-                i += 1;
-            }
+            Stmt::Dup(_) | Stmt::Drop(_) => return false,
             Stmt::Let {
                 value,
                 on_suspend: None,
@@ -5010,7 +5008,7 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.ldp_post(29, 30, 31, 16);
         self.buf.ret();
 
-        // _em_array_from_list(x0 = List[A]) -> x0 = Array[A] ([u64 len, elem_0..])
+        // _em_array_from_list(x0 = List[A]) -> x0 = Array[A] ([rc@-8, u64 len@0, elem_0@8..])
         self.buf.bind(self.array_from_list_helper);
         self.buf.stp_pre(29, 30, 31, -16);
         self.buf.stp_pre(19, 20, 31, -16);
@@ -5025,9 +5023,12 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.ldr_uoff64(9, 9, 8);
         self.buf.b(afl_cnt);
         self.buf.bind(afl_cnt_done);
-        self.buf.add_imm64(0, 20, 1);
+        self.buf.add_imm64(0, 20, 2); // [rc, len, elems...]
         self.buf.lsl_imm64(0, 0, 3);
         self.buf.bl(self.alloc_helper);
+        self.buf.movz(9, 1, 0);
+        self.buf.str_uoff64(9, 0, 0); // rc = 1
+        self.buf.add_imm64(0, 0, 8); // arr_ptr -> [len, elems...]
         self.buf.str_uoff64(20, 0, 0);
         self.buf.mov_reg(9, 19);
         self.buf.movz(10, 1, 0);
@@ -5096,11 +5097,26 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.ret();
 
         // _em_array_set(x0 = Array[A], x1 = i32 index, x2 = value) -> x0 = Array[A]
+        // O(1) zero-frame in-place update when rc == 1; copy-on-write when shared (rc != 1).
         self.buf.bind(self.array_set_helper);
         self.buf.sxtw(1, 1);
         self.buf.ldr_uoff64(9, 0, 0);
         self.buf.cmp_reg(true, 1, 9);
         self.buf.b_cond(Cond::Cs, self.defect_array_bounds);
+        self.buf.ldur64(10, 0, -8); // rc
+        let aset_slow = self.buf.new_label();
+        self.buf.cmp_imm(true, 10, 1);
+        self.buf.b_cond(Cond::Ne, aset_slow);
+        self.buf.add_imm64(10, 1, 1);
+        self.buf.str_reg_lsl3(2, 0, 10);
+        self.buf.ret();
+
+        self.buf.bind(aset_slow);
+        let aset_dec_skip = self.buf.new_label();
+        self.buf.cbz(true, 10, aset_dec_skip);
+        self.buf.sub_imm64(10, 10, 1);
+        self.buf.stur64(10, 0, -8);
+        self.buf.bind(aset_dec_skip);
         self.buf.stp_pre(29, 30, 31, -16);
         self.buf.stp_pre(19, 20, 31, -16);
         self.buf.stp_pre(21, 22, 31, -16);
@@ -5108,9 +5124,12 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.mov_reg(20, 1); // index
         self.buf.mov_reg(21, 2); // value
         self.buf.ldr_uoff64(22, 19, 0); // len
-        self.buf.add_imm64(0, 22, 1);
+        self.buf.add_imm64(0, 22, 2); // [rc, len, elems...]
         self.buf.lsl_imm64(0, 0, 3);
         self.buf.bl(self.alloc_helper);
+        self.buf.movz(9, 1, 0);
+        self.buf.str_uoff64(9, 0, 0); // rc = 1
+        self.buf.add_imm64(0, 0, 8); // arr_ptr
         self.buf.movz(10, 0, 0);
         let aset_cp = self.buf.new_label();
         let aset_cp_done = self.buf.new_label();
@@ -5164,9 +5183,12 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.b_cond(Cond::Ge, cnt_ok);
         self.buf.movz(22, 0, 0);
         self.buf.bind(cnt_ok);
-        self.buf.add_imm64(0, 22, 1);
+        self.buf.add_imm64(0, 22, 2);
         self.buf.lsl_imm64(0, 0, 3);
         self.buf.bl(self.alloc_helper);
+        self.buf.movz(9, 1, 0);
+        self.buf.str_uoff64(9, 0, 0);
+        self.buf.add_imm64(0, 0, 8);
         self.buf.str_uoff64(22, 0, 0);
         self.buf.movz(10, 0, 0);
         let sl_cp = self.buf.new_label();
@@ -5204,9 +5226,12 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.ldr_uoff64(9, 9, 8);
         self.buf.b(ac_p1);
         self.buf.bind(ac_p1_done);
-        self.buf.add_imm64(0, 20, 1);
+        self.buf.add_imm64(0, 20, 2);
         self.buf.lsl_imm64(0, 0, 3);
         self.buf.bl(self.alloc_helper);
+        self.buf.movz(9, 1, 0);
+        self.buf.str_uoff64(9, 0, 0);
+        self.buf.add_imm64(0, 0, 8);
         self.buf.str_uoff64(20, 0, 0);
         self.buf.mov_reg(9, 19);
         self.buf.movz(10, 1, 0); // dst word idx
@@ -5250,10 +5275,12 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.b_cond(Cond::Ge, mr_ok);
         self.buf.movz(21, 0, 0);
         self.buf.bind(mr_ok);
-        self.buf.add_imm64(0, 21, 1);
+        self.buf.add_imm64(0, 21, 2);
         self.buf.lsl_imm64(0, 0, 3);
         self.buf.bl(self.alloc_helper);
-        self.buf.mov_reg(22, 0); // out arr
+        self.buf.movz(9, 1, 0);
+        self.buf.str_uoff64(9, 0, 0);
+        self.buf.add_imm64(22, 0, 8); // out arr
         self.buf.str_uoff64(21, 22, 0);
         self.buf.movz(23, 0, 0); // i = 0
         let mr_lp = self.buf.new_label();
@@ -5277,6 +5304,51 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.ldp_post(19, 20, 31, 16);
         self.buf.ldp_post(29, 30, 31, 16);
         self.buf.ret();
+    }
+
+    fn is_array_var(&self, f: &Function, v: VarId) -> bool {
+        matches!(self.m.core.ty(f.vars[v].ty), emela_core::Type::Array(_))
+    }
+
+    fn is_array_operand(&self, f: &Function, op: &Operand) -> bool {
+        matches!(op, Operand::Var(v) if self.is_array_var(f, *v))
+    }
+
+    fn emit_array_dup(&mut self, f: &Function, ctx: &FnCtx, v: VarId) {
+        if !self.is_array_var(f, v) {
+            return;
+        }
+        let r = self.gpr_operand(ctx, &Operand::Var(v), 9);
+        let skip = self.buf.new_label();
+        self.buf.cbz(true, r, skip);
+        self.buf.ldur64(10, r, -8);
+        self.buf.add_imm64(10, 10, 1);
+        self.buf.stur64(10, r, -8);
+        self.buf.bind(skip);
+    }
+
+    fn emit_array_drop(&mut self, f: &Function, ctx: &FnCtx, v: VarId) {
+        if !self.is_array_var(f, v) {
+            return;
+        }
+        let r = self.gpr_operand(ctx, &Operand::Var(v), 9);
+        let skip = self.buf.new_label();
+        self.buf.cbz(true, r, skip);
+        self.buf.ldur64(10, r, -8);
+        self.buf.cbz(true, 10, skip);
+        self.buf.sub_imm64(10, 10, 1);
+        self.buf.stur64(10, r, -8);
+        self.buf.bind(skip);
+    }
+
+    /// Marks an Array pointer stored inside a non-Array container/closure as sticky-shared so
+    /// `Array.set` always copies-on-write and never aliases through untracked container RCs.
+    fn emit_pin_array_shared_reg(&mut self, reg: u32) {
+        let skip = self.buf.new_label();
+        self.buf.cbz(true, reg, skip);
+        self.buf.load_imm64(10, 0x4000_0000);
+        self.buf.stur64(10, reg, -8);
+        self.buf.bind(skip);
     }
 
     fn emit_inline_alloc(&mut self, bytes: u32, out_reg: u32) {
@@ -7350,14 +7422,17 @@ impl<'a> AArch64Emitter<'a> {
                 if let Some(fb) = ctx.fused_builder.clone()
                     && fb.loop_body == *body
                 {
-                    // Allocate `(max(0, limit) + 1) * 8` array once and write `[len = n]` into `acc`!
+                    // Allocate `(max(0, limit) + 2) * 8` array once (`[rc=1, len=n, elems...]`)!
                     self.load_operand(ctx, &fb.limit, 9);
                     self.buf.sxtw(9, 9);
                     self.buf.cmp_imm(true, 9, 0);
                     self.buf.csel(true, 9, 31, 9, Cond::Lt); // x9 = max(0, limit) (x31=XZR!)
-                    self.buf.add_imm64(0, 9, 1);
+                    self.buf.add_imm64(0, 9, 2);
                     self.buf.lsl_imm64(0, 0, 3);
                     self.buf.bl(self.alloc_helper);
+                    self.buf.movz(9, 1, 0);
+                    self.buf.str_uoff64(9, 0, 0); // rc = 1
+                    self.buf.add_imm64(0, 0, 8); // arr_ptr
                     self.load_operand(ctx, &fb.limit, 9);
                     self.buf.sxtw(9, 9);
                     self.buf.cmp_imm(true, 9, 0);
@@ -7809,9 +7884,8 @@ impl<'a> AArch64Emitter<'a> {
                 self.buf.bind(exit_lbl);
                 ctx.blocks.remove(label);
             }
-            Stmt::Dup(_) | Stmt::Drop(_) => {
-                // Static rodata strings and scalar values need no RC; heap RC arrives with allocator.
-            }
+            Stmt::Dup(v) => self.emit_array_dup(f, ctx, *v),
+            Stmt::Drop(v) => self.emit_array_drop(f, ctx, *v),
             Stmt::Protect { .. } => {
                 self.errors.push(AsmError::new(
                     AsmErrorKind::Internal,
@@ -8014,6 +8088,9 @@ impl<'a> AArch64Emitter<'a> {
                         self.buf.str_uoff64(9, 11, 0);
                         for (i, arg) in args.iter().enumerate() {
                             self.load_operand(ctx, arg, 9);
+                            if self.is_array_operand(f, arg) {
+                                self.emit_pin_array_shared_reg(9);
+                            }
                             let obj_r = self.gpr_operand(ctx, &Operand::Var(d), 10);
                             self.buf.str_uoff64(9, obj_r, ((i + 1) * 8) as u32);
                         }
@@ -8053,6 +8130,9 @@ impl<'a> AArch64Emitter<'a> {
                         self.store_var(ctx, d, 11);
                         for (i, elem) in elems.iter().enumerate() {
                             self.load_operand(ctx, elem, 9);
+                            if self.is_array_operand(f, elem) {
+                                self.emit_pin_array_shared_reg(9);
+                            }
                             let obj_r = self.gpr_operand(ctx, &Operand::Var(d), 10);
                             self.buf.str_uoff64(9, obj_r, (i * 8) as u32);
                         }
@@ -8078,6 +8158,9 @@ impl<'a> AArch64Emitter<'a> {
                         self.buf.sub_reg(false, 10, lim_r, iv_r);
                         let arr_r = self.gpr_operand(ctx, &Operand::Var(fb.acc), 11);
                         self.load_operand(ctx, &elems[0], 9);
+                        if self.is_array_operand(f, &elems[0]) {
+                            self.emit_pin_array_shared_reg(9);
+                        }
                         self.buf.str_reg_lsl3(9, arr_r, 10);
                         self.store_var(ctx, d, arr_r);
                         return;
@@ -8092,6 +8175,9 @@ impl<'a> AArch64Emitter<'a> {
                     for elem in elems.iter().rev() {
                         self.emit_inline_alloc(16, 11);
                         self.load_operand(ctx, elem, 9);
+                        if self.is_array_operand(f, elem) {
+                            self.emit_pin_array_shared_reg(9);
+                        }
                         self.load_var(ctx, d, 10);
                         self.buf.str_uoff64(9, 11, 0);
                         self.buf.str_uoff64(10, 11, 8);
@@ -8133,6 +8219,9 @@ impl<'a> AArch64Emitter<'a> {
                     self.buf.str_uoff64(9, 0, 0);
                     for (i, &cap) in captures.iter().enumerate() {
                         self.load_var(ctx, cap, 9);
+                        if self.is_array_var(f, cap) {
+                            self.emit_pin_array_shared_reg(9);
+                        }
                         self.load_var(ctx, d, 10);
                         self.buf.str_uoff64(9, 10, ((i + 1) * 8) as u32);
                     }
@@ -8842,6 +8931,9 @@ impl<'a> AArch64Emitter<'a> {
                 self.load_operand(ctx, &args[0], 0);
                 self.load_operand(ctx, &args[1], 1);
                 self.load_operand(ctx, &args[2], 2);
+                if self.is_array_operand(f, &args[2]) {
+                    self.emit_pin_array_shared_reg(2);
+                }
                 self.buf.bl(self.array_set_helper);
                 if let Some(d) = dst {
                     self.store_var(ctx, d, 0);
@@ -8869,6 +8961,23 @@ impl<'a> AArch64Emitter<'a> {
                 self.load_operand(ctx, &args[2], 2);
                 self.buf.bl(self.array_map_range_helper);
                 if let Some(d) = dst {
+                    if let emela_core::Type::Array(inner) = self.m.core.ty(f.vars[d].ty)
+                        && matches!(self.m.core.ty(*inner), emela_core::Type::Array(_))
+                    {
+                        // Nested `Array[Array[T]]`: pin each element array as sticky-shared.
+                        self.buf.ldr_uoff64(11, 0, 0); // len
+                        self.buf.movz(12, 1, 0);
+                        let pin_lp = self.buf.new_label();
+                        let pin_done = self.buf.new_label();
+                        self.buf.bind(pin_lp);
+                        self.buf.cmp_reg(true, 12, 11);
+                        self.buf.b_cond(Cond::Gt, pin_done);
+                        self.buf.ldr_reg_lsl3(9, 0, 12);
+                        self.emit_pin_array_shared_reg(9);
+                        self.buf.add_imm64(12, 12, 1);
+                        self.buf.b(pin_lp);
+                        self.buf.bind(pin_done);
+                    }
                     self.store_var(ctx, d, 0);
                 }
             }
