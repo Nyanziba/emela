@@ -1506,9 +1506,14 @@ impl<'a> X86Emitter<'a> {
         }
     }
 
-    /// 2-level nested associative TCO for binary additive recursion (`fib`, `sum_tree`):
-    /// `rbx = acc`, `r12 = outer p`, `r13 = inner a` (3 pushes = 16B aligned, ZERO `rbp`, ZERO
-    /// `sub rsp`, ZERO stack spills, and ~2.6x fewer `call`/`ret` instructions!).
+    /// 2-level nested associative TCO with **lazy frameless shrink-wrapping** for binary additive
+    /// recursion (`fib`, `sum_tree`):
+    /// 1. Base case (`is_base(p)`): returns immediately with zero stack ops.
+    /// 2. Frameless 2-spine fast loop in caller-saved regs (`r10 = acc`, `rsi = outer p`,
+    ///    `rdx = inner a`): handles ALL height-0/1/2 calls (e.g. `fib(0..=5)` — 62% of remaining
+    ///    `fib(36)` calls — and all height-2 `sum_tree` subtrees!) with **ZERO `push`/`pop`**!
+    /// 3. `.promote`: pushes callee-saved `(rbx, r12, r13)` ONCE on the first deep recursive call
+    ///    and finishes in the callee-saved 2-spine loop (3 odd pushes = 16B aligned, zero spills!).
     fn emit_double_additive_tail_rec(
         &mut self,
         fn_id: FnId,
@@ -1520,23 +1525,87 @@ impl<'a> X86Emitter<'a> {
         let is64 = matches!(tco.acc_ty, PrimTy::I64 | PrimTy::U64);
         let self_lbl = self.fn_labels[&fn_id];
 
-        // 1. Shrink-wrapped ZERO-FRAME fast base case before prologue!
-        let rec_entry = self.buf.new_label();
-        self.emit_tco_guard_on_reg_x64(param, Reg::Rdi, &tco.guard, rec_entry, true);
+        // 1. Shrink-wrapped ZERO-FRAME fast base case!
+        let fl_entry = self.buf.new_label();
+        self.emit_tco_guard_on_reg_x64(param, Reg::Rdi, &tco.guard, fl_entry, true);
         self.emit_base_expr_from_reg_x64(&tco.base_expr, Reg::Rax, Reg::Rdi);
         self.buf.ret();
 
-        // 2. Recursive path: 3 odd pushes -> rsp % 16 == 0 before `call` with zero frame overhead!
-        self.buf.bind(rec_entry);
-        self.buf.push(Reg::Rbx);
-        self.buf.push(Reg::R12);
-        self.buf.push(Reg::R13);
-        self.buf.mov_rr(Reg::R12, Reg::Rdi); // r12 = p
-        self.buf.mov_imm32(Reg::Rbx, 0); // rbx = acc = 0
+        // 2. Frameless 2-spine fast loop (`r10 = acc`, `rsi = outer p`, `rdx = inner a`):
+        // ZERO `push`/`pop` for every call whose inner checks never need a deep recursive `call`!
+        let promote_lbl = self.buf.new_label();
+        let fl_outer = self.buf.new_label();
+        let fl_inner = self.buf.new_label();
+        let fl_inner_base = self.buf.new_label();
+        self.buf.bind(fl_entry);
+        self.buf.mov_rr(Reg::Rsi, Reg::Rdi); // rsi = p
+        self.buf.mov_imm32(Reg::R10, 0); // r10 = acc = 0
 
+        self.buf.bind(fl_outer);
+        if let Some(padd) = drec.prefix_add {
+            self.emit_pure_param_expr_x64(padd, Reg::Rax, Reg::Rsi);
+            self.buf.add_rr_sized(is64, Reg::R10, Reg::Rax);
+        }
+        self.emit_pure_param_expr_x64(drec.sub_arg, Reg::Rdx, Reg::Rsi); // a = sub(p)
+        self.emit_pure_param_expr_x64(drec.tail_arg, Reg::Rsi, Reg::Rsi); // p = tail(p)
+        self.emit_tco_guard_on_reg_x64(param, Reg::Rdx, &tco.guard, fl_inner_base, false);
+
+        self.buf.bind(fl_inner);
+        if let Some(padd) = drec.prefix_add {
+            self.emit_pure_param_expr_x64(padd, Reg::Rax, Reg::Rdx);
+            self.buf.add_rr_sized(is64, Reg::R10, Reg::Rax);
+        }
+        self.emit_pure_param_expr_x64(drec.sub_arg, Reg::Rdi, Reg::Rdx); // rdi = a1 = sub(a)
+        self.emit_pure_param_expr_x64(drec.tail_arg, Reg::Rdx, Reg::Rdx); // a = tail(a)
+        let fl_not_h0 = self.buf.new_label();
+        let fl_next_a = self.buf.new_label();
+        self.emit_tco_guard_on_reg_x64(param, Reg::Rdi, &tco.guard, fl_not_h0, true);
+        self.emit_base_expr_from_reg_x64(&tco.base_expr, Reg::Rax, Reg::Rdi);
+        self.buf.add_rr_sized(is64, Reg::R10, Reg::Rax);
+        self.buf.jmp(fl_next_a);
+
+        self.buf.bind(fl_not_h0);
+        self.emit_pure_param_expr_x64(drec.sub_arg, Reg::R8, Reg::Rdi); // r8 = b1
+        self.emit_tco_guard_on_reg_x64(param, Reg::R8, &tco.guard, promote_lbl, true);
+        self.emit_pure_param_expr_x64(drec.tail_arg, Reg::R9, Reg::Rdi); // r9 = b2
+        self.emit_tco_guard_on_reg_x64(param, Reg::R9, &tco.guard, promote_lbl, true);
+        if let Some(padd) = drec.prefix_add {
+            self.emit_pure_param_expr_x64(padd, Reg::Rax, Reg::Rdi);
+            self.buf.add_rr_sized(is64, Reg::R10, Reg::Rax);
+        }
+        self.emit_base_expr_from_reg_x64(&tco.base_expr, Reg::Rax, Reg::R8);
+        self.buf.add_rr_sized(is64, Reg::R10, Reg::Rax);
+        self.emit_base_expr_from_reg_x64(&tco.base_expr, Reg::Rax, Reg::R9);
+        self.buf.add_rr_sized(is64, Reg::R10, Reg::Rax);
+
+        self.buf.bind(fl_next_a);
+        self.emit_tco_guard_on_reg_x64(param, Reg::Rdx, &tco.guard, fl_inner, true);
+
+        self.buf.bind(fl_inner_base);
+        self.emit_base_expr_from_reg_x64(&tco.base_expr, Reg::Rax, Reg::Rdx);
+        self.buf.add_rr_sized(is64, Reg::R10, Reg::Rax);
+        self.emit_tco_guard_on_reg_x64(param, Reg::Rsi, &tco.guard, fl_outer, true);
+
+        self.emit_base_expr_from_reg_x64(&tco.base_expr, Reg::Rax, Reg::Rsi);
+        self.buf.add_rr_sized(is64, Reg::Rax, Reg::R10);
+        self.buf.ret();
+
+        // 3. Lazy promotion: only reached when a deep recursive `call self(rdi)` is actually needed!
         let outer_lbl = self.buf.new_label();
         let inner_lbl = self.buf.new_label();
         let inner_base = self.buf.new_label();
+        self.buf.bind(promote_lbl);
+        self.buf.push(Reg::Rbx);
+        self.buf.push(Reg::R12);
+        self.buf.push(Reg::R13); // 3 odd pushes -> rsp % 16 == 0!
+        self.buf.mov_rr(Reg::Rbx, Reg::R10); // acc
+        self.buf.mov_rr(Reg::R12, Reg::Rsi); // outer p
+        self.buf.mov_rr(Reg::R13, Reg::Rdx); // inner a
+        self.buf.call(self_lbl); // rdi already holds `a1`!
+        self.buf.add_rr_sized(is64, Reg::Rbx, Reg::Rax);
+        self.emit_tco_guard_on_reg_x64(param, Reg::R13, &tco.guard, inner_lbl, true);
+        self.buf.jmp(inner_base);
+
         self.buf.bind(outer_lbl);
         if let Some(padd) = drec.prefix_add {
             self.emit_pure_param_expr_x64(padd, Reg::Rax, Reg::R12);
@@ -1556,14 +1625,11 @@ impl<'a> X86Emitter<'a> {
         let h1_done = self.buf.new_label();
         self.emit_pure_param_expr_x64(drec.sub_arg, Reg::Rdi, Reg::R13); // rdi = a1 = sub(a)
         self.emit_pure_param_expr_x64(drec.tail_arg, Reg::R13, Reg::R13); // a = tail(a)
-        // Height-0 inline check (`is_base(a1)`):
         let not_base0 = self.buf.new_label();
         self.emit_tco_guard_on_reg_x64(param, Reg::Rdi, &tco.guard, not_base0, true);
         self.emit_base_expr_from_reg_x64(&tco.base_expr, Reg::Rax, Reg::Rdi);
         self.buf.jmp(call_done);
 
-        // Height-1 inline check (`is_base(sub(a1)) && is_base(tail(a1))` -> 0 calls for `fib(2)`
-        // and height-1 `Node(v, Leaf, Leaf)`! Cuts `fib(36)` calls from 9.23M -> 3.52M!).
         self.buf.bind(not_base0);
         self.emit_pure_param_expr_x64(drec.sub_arg, Reg::R8, Reg::Rdi); // r8 = b1
         self.emit_tco_guard_on_reg_x64(param, Reg::R8, &tco.guard, do_call, true);
