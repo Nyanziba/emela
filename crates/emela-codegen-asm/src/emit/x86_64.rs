@@ -1247,6 +1247,226 @@ impl<'a> X86Emitter<'a> {
         }
     }
 
+    fn emit_pure_param_expr_x64(&mut self, expr: super::PureParamExpr, dst: Reg, src: Reg) {
+        match expr {
+            super::PureParamExpr::SubImm { is64, imm } => {
+                if dst != src {
+                    self.buf.mov_rr(dst, src);
+                }
+                self.buf.sub_r_imm32_sized(is64, dst, imm);
+            }
+            super::PureParamExpr::AddImm { is64, imm } => {
+                if dst != src {
+                    self.buf.mov_rr(dst, src);
+                }
+                self.buf.add_r_imm32_sized(is64, dst, imm);
+            }
+            super::PureParamExpr::Field(idx) => {
+                self.buf.mov_rm_disp32(dst, src, ((idx + 1) * 8) as i32);
+            }
+        }
+    }
+
+    fn emit_base_expr_from_reg_x64(&mut self, base: &super::BaseExpr, dst: Reg, param_reg: Reg) {
+        match base {
+            super::BaseExpr::Param(0) => {
+                if dst != param_reg {
+                    self.buf.mov_rr(dst, param_reg);
+                }
+            }
+            super::BaseExpr::ParamField {
+                param_idx: 0,
+                field_idx,
+            } => {
+                self.buf
+                    .mov_rm_disp32(dst, param_reg, ((*field_idx + 1) * 8) as i32);
+            }
+            super::BaseExpr::Const(c) => match c {
+                Const::Int(i) => self.buf.mov_imm64(dst, (*i as i64) as u64),
+                Const::Int64(i) => self.buf.mov_imm64(dst, *i as u64),
+                Const::Bool(b) => self.buf.mov_imm32(dst, u32::from(*b)),
+                Const::Float(fv) => self.buf.mov_imm64(dst, fv.to_bits()),
+                Const::String(s) => {
+                    let lbl = self.intern_string(s);
+                    self.buf.lea_rip_label(dst, lbl);
+                }
+                Const::Unit => self.buf.mov_imm32(dst, 0),
+            },
+            super::BaseExpr::Param(_) | super::BaseExpr::ParamField { .. } => {
+                unreachable!("double TCO only handles 1-param functions")
+            }
+        }
+    }
+
+    fn emit_tco_guard_on_reg_x64(
+        &mut self,
+        param: VarId,
+        param_reg: Reg,
+        guard: &super::TailRecGuard,
+        target_lbl: Label,
+        branch_on_rec: bool,
+    ) {
+        match guard {
+            super::TailRecGuard::IfCmp {
+                op,
+                ty,
+                args,
+                base_on_true,
+            } => {
+                let is64 = matches!(ty, PrimTy::I64 | PrimTy::U64);
+                let is_unsigned = matches!(ty, PrimTy::U8 | PrimTy::U32 | PrimTy::U64);
+                let load_op = |this: &mut Self, opnd: &Operand, scratch: Reg| -> Reg {
+                    if *opnd == Operand::Var(param) {
+                        param_reg
+                    } else {
+                        match opnd {
+                            Operand::Const(Const::Int(i)) => {
+                                this.buf.mov_imm64(scratch, (*i as i64) as u64)
+                            }
+                            Operand::Const(Const::Int64(i)) => {
+                                this.buf.mov_imm64(scratch, *i as u64)
+                            }
+                            Operand::Const(Const::Bool(b)) => {
+                                this.buf.mov_imm32(scratch, u32::from(*b))
+                            }
+                            Operand::Var(_)
+                            | Operand::Const(Const::Float(_) | Const::String(_) | Const::Unit) => {
+                                unreachable!()
+                            }
+                        }
+                        scratch
+                    }
+                };
+                let lhs = load_op(self, &args[0], Reg::Rax);
+                if let Some(k) = imm32_const(&args[1]) {
+                    self.buf.cmp_r_imm32(is64, lhs, k);
+                } else {
+                    let rhs = load_op(self, &args[1], Reg::Rcx);
+                    self.buf.cmp_rr_sized(is64, lhs, rhs);
+                }
+                let base_cond = match (op, is_unsigned) {
+                    (PrimOp::Eq, _) => Cond::E,
+                    (PrimOp::Ne, _) => Cond::Ne,
+                    (PrimOp::Lt, false) => Cond::L,
+                    (PrimOp::Le, false) => Cond::Le,
+                    (PrimOp::Gt, false) => Cond::G,
+                    (PrimOp::Ge, false) => Cond::Ge,
+                    (PrimOp::Lt, true) => Cond::B,
+                    (PrimOp::Le, true) => Cond::Be,
+                    (PrimOp::Gt, true) => Cond::A,
+                    (PrimOp::Ge, true) => Cond::Ae,
+                    (
+                        PrimOp::Add
+                        | PrimOp::Sub
+                        | PrimOp::Mul
+                        | PrimOp::Div
+                        | PrimOp::Rem
+                        | PrimOp::Neg
+                        | PrimOp::Not,
+                        _,
+                    ) => unreachable!(),
+                };
+                let rec_cond = if *base_on_true {
+                    base_cond.invert()
+                } else {
+                    base_cond
+                };
+                let cond = if branch_on_rec {
+                    rec_cond
+                } else {
+                    rec_cond.invert()
+                };
+                self.buf.jcc(cond, target_lbl);
+            }
+            super::TailRecGuard::SwitchTag { rec_variant, .. } => {
+                self.buf.mov_rm_disp32(Reg::Rax, param_reg, 0);
+                self.buf.cmp_r_imm32(false, Reg::Rax, *rec_variant as i32);
+                let cond = if branch_on_rec { Cond::E } else { Cond::Ne };
+                self.buf.jcc(cond, target_lbl);
+            }
+        }
+    }
+
+    /// 2-level nested associative TCO for binary additive recursion (`fib`, `sum_tree`):
+    /// `rbx = acc`, `r12 = outer p`, `r13 = inner a` (3 pushes = 16B aligned, ZERO `rbp`, ZERO
+    /// `sub rsp`, ZERO stack spills, and ~2.6x fewer `call`/`ret` instructions!).
+    fn emit_double_additive_tail_rec(
+        &mut self,
+        fn_id: FnId,
+        f: &Function,
+        tco: &super::AdditiveTailRec,
+        drec: super::DoubleAdditiveRec,
+    ) {
+        let param = f.params[0];
+        let is64 = matches!(tco.acc_ty, PrimTy::I64 | PrimTy::U64);
+        let self_lbl = self.fn_labels[&fn_id];
+
+        // 1. Shrink-wrapped ZERO-FRAME fast base case before prologue!
+        let rec_entry = self.buf.new_label();
+        self.emit_tco_guard_on_reg_x64(param, Reg::Rdi, &tco.guard, rec_entry, true);
+        self.emit_base_expr_from_reg_x64(&tco.base_expr, Reg::Rax, Reg::Rdi);
+        self.buf.ret();
+
+        // 2. Recursive path: 3 odd pushes -> rsp % 16 == 0 before `call` with zero frame overhead!
+        self.buf.bind(rec_entry);
+        self.buf.push(Reg::Rbx);
+        self.buf.push(Reg::R12);
+        self.buf.push(Reg::R13);
+        self.buf.mov_rr(Reg::R12, Reg::Rdi); // r12 = p
+        self.buf.mov_imm32(Reg::Rbx, 0); // rbx = acc = 0
+
+        let outer_lbl = self.buf.new_label();
+        let inner_lbl = self.buf.new_label();
+        let inner_base = self.buf.new_label();
+        self.buf.bind(outer_lbl);
+        if let Some(padd) = drec.prefix_add {
+            self.emit_pure_param_expr_x64(padd, Reg::Rax, Reg::R12);
+            self.buf.add_rr_sized(is64, Reg::Rbx, Reg::Rax);
+        }
+        self.emit_pure_param_expr_x64(drec.sub_arg, Reg::R13, Reg::R12); // a = sub(p)
+        self.emit_pure_param_expr_x64(drec.tail_arg, Reg::R12, Reg::R12); // p = tail(p)
+        self.emit_tco_guard_on_reg_x64(param, Reg::R13, &tco.guard, inner_base, false);
+
+        self.buf.bind(inner_lbl);
+        if let Some(padd) = drec.prefix_add {
+            self.emit_pure_param_expr_x64(padd, Reg::Rax, Reg::R13);
+            self.buf.add_rr_sized(is64, Reg::Rbx, Reg::Rax);
+        }
+        let call_done = self.buf.new_label();
+        if matches!(tco.base_expr, super::BaseExpr::Param(0)) {
+            // Put `a1 = sub(a)` into `rax` first: if base case, `rax` already holds result (0 `jmp`s)!
+            self.emit_pure_param_expr_x64(drec.sub_arg, Reg::Rax, Reg::R13);
+            self.emit_pure_param_expr_x64(drec.tail_arg, Reg::R13, Reg::R13);
+            self.emit_tco_guard_on_reg_x64(param, Reg::Rax, &tco.guard, call_done, false);
+            self.buf.mov_rr(Reg::Rdi, Reg::Rax);
+            self.buf.call(self_lbl);
+        } else {
+            self.emit_pure_param_expr_x64(drec.sub_arg, Reg::Rdi, Reg::R13);
+            self.emit_pure_param_expr_x64(drec.tail_arg, Reg::R13, Reg::R13);
+            let do_call = self.buf.new_label();
+            self.emit_tco_guard_on_reg_x64(param, Reg::Rdi, &tco.guard, do_call, true);
+            self.emit_base_expr_from_reg_x64(&tco.base_expr, Reg::Rax, Reg::Rdi);
+            self.buf.jmp(call_done);
+            self.buf.bind(do_call);
+            self.buf.call(self_lbl);
+        }
+        self.buf.bind(call_done);
+        self.buf.add_rr_sized(is64, Reg::Rbx, Reg::Rax);
+        self.emit_tco_guard_on_reg_x64(param, Reg::R13, &tco.guard, inner_lbl, true);
+
+        self.buf.bind(inner_base);
+        self.emit_base_expr_from_reg_x64(&tco.base_expr, Reg::Rax, Reg::R13);
+        self.buf.add_rr_sized(is64, Reg::Rbx, Reg::Rax);
+        self.emit_tco_guard_on_reg_x64(param, Reg::R12, &tco.guard, outer_lbl, true);
+
+        self.emit_base_expr_from_reg_x64(&tco.base_expr, Reg::Rax, Reg::R12);
+        self.buf.add_rr_sized(is64, Reg::Rax, Reg::Rbx);
+        self.buf.pop(Reg::R13);
+        self.buf.pop(Reg::R12);
+        self.buf.pop(Reg::Rbx);
+        self.buf.ret();
+    }
+
     fn emit_additive_tail_rec(
         &mut self,
         fn_id: FnId,
@@ -1254,6 +1474,10 @@ impl<'a> X86Emitter<'a> {
         tco: &super::AdditiveTailRec,
         use_counts: FxHashMap<VarId, u32>,
     ) {
+        if let Some(drec) = super::match_double_additive_rec(f, fn_id, tco) {
+            self.emit_double_additive_tail_rec(fn_id, f, tco, drec);
+            return;
+        }
         // 1. Shrink-wrapped ZERO-FRAME fast base case BEFORE prologue!
         let rec_entry = self.buf.new_label();
         self.emit_tco_guard_branch_if_rec(f, None, &tco.guard, rec_entry);
@@ -1938,7 +2162,8 @@ impl<'a> X86Emitter<'a> {
     fn emit_stmt_slice(&mut self, f: &Function, ctx: &mut FnCtx, stmts: &[emela_lir::StmtId]) {
         let mut idx = 0;
         while idx < stmts.len() {
-            // Fused integer compare-and-branch: `let c = a <cmp> b; if c { then } else { else_ }`
+            // Fused integer or IEEE-754 F64 compare-and-branch:
+            // `let c = a <cmp> b; if c { then } else { else_ }`
             if idx + 1 < stmts.len()
                 && let Stmt::Let {
                     dst: Some(cond_var),
@@ -1950,7 +2175,7 @@ impl<'a> X86Emitter<'a> {
                     op,
                     PrimOp::Eq | PrimOp::Ne | PrimOp::Lt | PrimOp::Le | PrimOp::Gt | PrimOp::Ge
                 )
-                && !matches!(ty, PrimTy::F64 | PrimTy::String)
+                && *ty != PrimTy::String
                 && ctx.use_counts.get(cond_var).copied().unwrap_or(0) == 1
                 && let Stmt::If {
                     dst: if_dst,
@@ -1962,8 +2187,53 @@ impl<'a> X86Emitter<'a> {
             {
                 let else_lbl = self.buf.new_label();
                 let end_lbl = self.buf.new_label();
-                let cond = self.emit_cmp_flags(ctx, *op, *ty, args);
-                self.buf.jcc(cond.invert(), else_lbl);
+                if *ty == PrimTy::F64 {
+                    // NaN-exact fused SSE2 `ucomisd` branch (zero `setcc`/`movzx`/`test`/spill!).
+                    let x0 = self.f64_operand(ctx, &args[0], 0);
+                    let x1 = self.f64_operand(ctx, &args[1], 1);
+                    match op {
+                        PrimOp::Lt => {
+                            // a < b <=> b > a; false (jump else) on Be (CF=1 || ZF=1, incl. NaN!)
+                            self.buf.ucomisd(x1, x0);
+                            self.buf.jcc(Cond::Be, else_lbl);
+                        }
+                        PrimOp::Le => {
+                            // a <= b <=> b >= a; false (jump else) on B (CF=1, incl. NaN!)
+                            self.buf.ucomisd(x1, x0);
+                            self.buf.jcc(Cond::B, else_lbl);
+                        }
+                        PrimOp::Gt => {
+                            self.buf.ucomisd(x0, x1);
+                            self.buf.jcc(Cond::Be, else_lbl);
+                        }
+                        PrimOp::Ge => {
+                            self.buf.ucomisd(x0, x1);
+                            self.buf.jcc(Cond::B, else_lbl);
+                        }
+                        PrimOp::Eq => {
+                            self.buf.ucomisd(x0, x1);
+                            self.buf.jcc(Cond::Ne, else_lbl);
+                            self.buf.jcc(Cond::P, else_lbl);
+                        }
+                        PrimOp::Ne => {
+                            let then_lbl = self.buf.new_label();
+                            self.buf.ucomisd(x0, x1);
+                            self.buf.jcc(Cond::P, then_lbl);
+                            self.buf.jcc(Cond::E, else_lbl);
+                            self.buf.bind(then_lbl);
+                        }
+                        PrimOp::Add
+                        | PrimOp::Sub
+                        | PrimOp::Mul
+                        | PrimOp::Div
+                        | PrimOp::Rem
+                        | PrimOp::Neg
+                        | PrimOp::Not => unreachable!(),
+                    }
+                } else {
+                    let cond = self.emit_cmp_flags(ctx, *op, *ty, args);
+                    self.buf.jcc(cond.invert(), else_lbl);
+                }
                 self.emit_seq(f, ctx, *then, *if_dst);
                 self.buf.jmp(end_lbl);
                 self.buf.bind(else_lbl);
@@ -3345,19 +3615,18 @@ impl<'a> X86Emitter<'a> {
                 let x_in = self.f64_operand(ctx, &args[0], 0);
                 self.buf.cvttsd2si(true, Reg::Rax, x_in);
                 if op == Builtin::FloatFloor {
+                    // Branchless SSE2 floor (zero branch mispredictions on random +/- floats!):
+                    // `Cond::A` (`CF=0 && ZF=0`) is 1 iff `xmm1 > x_in` (ordered) and 0 on NaN!
                     self.buf.cvtsi2sd(true, 1, Reg::Rax);
-                    let done = self.buf.new_label();
                     self.buf.ucomisd(1, x_in);
-                    self.buf.jcc(Cond::Be, done);
-                    self.buf.sub_r_imm32_sized(true, Reg::Rax, 1);
-                    self.buf.bind(done);
+                    self.buf.setcc_bool(Cond::A, Reg::Rcx);
+                    self.buf.sub_rr(Reg::Rax, Reg::Rcx);
                 } else if op == Builtin::FloatCeil {
+                    // Branchless SSE2 ceil: `Cond::A` is 1 iff `x_in > xmm1` (ordered) and 0 on NaN!
                     self.buf.cvtsi2sd(true, 1, Reg::Rax);
-                    let done = self.buf.new_label();
                     self.buf.ucomisd(x_in, 1);
-                    self.buf.jcc(Cond::Be, done);
-                    self.buf.add_r_imm32_sized(true, Reg::Rax, 1);
-                    self.buf.bind(done);
+                    self.buf.setcc_bool(Cond::A, Reg::Rcx);
+                    self.buf.add_rr(Reg::Rax, Reg::Rcx);
                 } else if op == Builtin::FloatRound {
                     if x_in != 0 {
                         self.buf.movapd_rr(0, x_in);

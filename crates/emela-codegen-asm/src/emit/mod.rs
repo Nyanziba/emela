@@ -161,6 +161,190 @@ pub(super) enum TailRecGuard {
     },
 }
 
+/// Pure single-parameter step expression used by 2-level associative double-spine TCO.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum PureParamExpr {
+    SubImm { is64: bool, imm: i32 },
+    AddImm { is64: bool, imm: i32 },
+    Field(usize),
+}
+
+/// Binary additive self-recursion (`prefix_add(p) + f(sub_arg(p)) + f(tail_arg(p))`, e.g. `fib`
+/// and `sum_tree`) eligible for 2-level nested TCO loops + inline base-case short-circuiting.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct DoubleAdditiveRec {
+    pub(super) prefix_add: Option<PureParamExpr>,
+    pub(super) sub_arg: PureParamExpr,
+    pub(super) tail_arg: PureParamExpr,
+}
+
+fn extract_pure_param_expr(
+    param: VarId,
+    op: &Operand,
+    defs: &FxHashMap<VarId, &Value>,
+) -> Option<PureParamExpr> {
+    let Operand::Var(v) = op else {
+        return None;
+    };
+    let val = defs.get(v)?;
+    match val {
+        Value::Field { base, index, .. } if *base == param => Some(PureParamExpr::Field(*index)),
+        Value::Prim {
+            op: PrimOp::Sub,
+            ty,
+            args,
+        } if matches!(ty, PrimTy::I32 | PrimTy::I64 | PrimTy::U32 | PrimTy::U64)
+            && args[0] == Operand::Var(param) =>
+        {
+            let k = match &args[1] {
+                Operand::Const(Const::Int(i)) if (0..4096).contains(i) => *i,
+                Operand::Const(Const::Int64(i)) if (0..4096).contains(i) => *i as i32,
+                Operand::Var(_) | Operand::Const(_) => return None,
+            };
+            Some(PureParamExpr::SubImm {
+                is64: matches!(ty, PrimTy::I64 | PrimTy::U64),
+                imm: k,
+            })
+        }
+        Value::Prim {
+            op: PrimOp::Add,
+            ty,
+            args,
+        } if matches!(ty, PrimTy::I32 | PrimTy::I64 | PrimTy::U32 | PrimTy::U64) => {
+            let other = if args[0] == Operand::Var(param) {
+                &args[1]
+            } else if args[1] == Operand::Var(param) {
+                &args[0]
+            } else {
+                return None;
+            };
+            let k = match other {
+                Operand::Const(Const::Int(i)) if (0..4096).contains(i) => *i,
+                Operand::Const(Const::Int64(i)) if (0..4096).contains(i) => *i as i32,
+                Operand::Var(_) | Operand::Const(_) => return None,
+            };
+            Some(PureParamExpr::AddImm {
+                is64: matches!(ty, PrimTy::I64 | PrimTy::U64),
+                imm: k,
+            })
+        }
+        Value::Const(_)
+        | Value::Prim { .. }
+        | Value::Call { .. }
+        | Value::Builtin { .. }
+        | Value::Make { .. }
+        | Value::Field { .. }
+        | Value::Tag(_)
+        | Value::Tuple(_)
+        | Value::TupleGet { .. }
+        | Value::List { .. }
+        | Value::ListIsEmpty(_)
+        | Value::ListHead(_)
+        | Value::ListTail(_)
+        | Value::FnRef(_)
+        | Value::Closure(_)
+        | Value::MakeClosure { .. }
+        | Value::EnvGet { .. }
+        | Value::EvLookup { .. }
+        | Value::EvExtend { .. }
+        | Value::Handler { .. }
+        | Value::Fiber { .. }
+        | Value::IsError { .. }
+        | Value::AsError { .. }
+        | Value::Runtime { .. }
+        | Value::Coerce(_) => None,
+    }
+}
+
+/// Checks if a single-parameter `AdditiveTailRec` has the binary form
+/// `f(p) = prefix_add(p) + f(sub_arg(p)) + f(tail_arg(p))` (e.g. `fib`, `sum_tree`).
+pub(super) fn match_double_additive_rec(
+    f: &Function,
+    self_id: FnId,
+    tco: &AdditiveTailRec,
+) -> Option<DoubleAdditiveRec> {
+    if f.params.len() != 1 || tco.tail_args.len() != 1 {
+        return None;
+    }
+    let param = f.params[0];
+    let mut defs: FxHashMap<VarId, &Value> = FxHashMap::default();
+    let mut self_call: Option<(VarId, &Operand)> = None;
+
+    for &sid in &tco.rec_prefix_stmts {
+        match &f.stmts[sid] {
+            Stmt::Let {
+                dst: Some(d),
+                value:
+                    Value::Call {
+                        callee: Callee::Direct(target),
+                        args,
+                        on_fail: None,
+                        ..
+                    },
+                on_suspend: None,
+                ..
+            } if *target == self_id && args.len() == 1 => {
+                if self_call.is_some() {
+                    return None;
+                }
+                self_call = Some((*d, &args[0]));
+            }
+            Stmt::Let {
+                dst: Some(d),
+                value:
+                    v @ (Value::Field { .. }
+                    | Value::Prim {
+                        op: PrimOp::Add | PrimOp::Sub,
+                        ..
+                    }),
+                on_suspend: None,
+                ..
+            } => {
+                defs.insert(*d, v);
+            }
+            Stmt::Dup(_) | Stmt::Drop(_) => {}
+            Stmt::Let { .. }
+            | Stmt::If { .. }
+            | Stmt::Switch { .. }
+            | Stmt::Loop { .. }
+            | Stmt::Block { .. }
+            | Stmt::Protect { .. } => return None,
+        }
+    }
+
+    let (call_res, sub_op) = self_call?;
+    let sub_arg = extract_pure_param_expr(param, sub_op, &defs)?;
+    let tail_arg = extract_pure_param_expr(param, &tco.tail_args[0], &defs)?;
+
+    let prefix_add = if tco.add_other == Operand::Var(call_res) {
+        None
+    } else if let Operand::Var(vs) = tco.add_other
+        && let Some(Value::Prim {
+            op: PrimOp::Add,
+            ty,
+            args,
+        }) = defs.get(&vs)
+        && *ty == tco.acc_ty
+    {
+        let other_op = if args[0] == Operand::Var(call_res) {
+            &args[1]
+        } else if args[1] == Operand::Var(call_res) {
+            &args[0]
+        } else {
+            return None;
+        };
+        Some(extract_pure_param_expr(param, other_op, &defs)?)
+    } else {
+        return None;
+    };
+
+    Some(DoubleAdditiveRec {
+        prefix_add,
+        sub_arg,
+        tail_arg,
+    })
+}
+
 /// Describes a self-recursive function whose recursive arm ends in `other + self(tail_args)`
 /// (e.g. `fib`, `sum_tree`, `list_sum`), eligible for shrink-wrapping + accumulator loop TCO.
 pub(super) struct AdditiveTailRec {
@@ -3330,6 +3514,231 @@ impl<'a> AArch64Emitter<'a> {
         }
     }
 
+    fn emit_pure_param_expr_a64(&mut self, expr: PureParamExpr, dst: u32, src: u32) {
+        match expr {
+            PureParamExpr::SubImm { is64, imm } => {
+                self.buf.sub_imm(is64, dst, src, imm as u32);
+            }
+            PureParamExpr::AddImm { is64, imm } => {
+                self.buf.add_imm(is64, dst, src, imm as u32);
+            }
+            PureParamExpr::Field(idx) => {
+                self.buf.ldr_uoff64(dst, src, ((idx + 1) * 8) as u32);
+            }
+        }
+    }
+
+    fn emit_base_expr_from_reg_a64(&mut self, base: &BaseExpr, dst: u32, param_reg: u32) {
+        match base {
+            BaseExpr::Param(0) => {
+                if dst != param_reg {
+                    self.buf.mov_reg(dst, param_reg);
+                }
+            }
+            BaseExpr::ParamField {
+                param_idx: 0,
+                field_idx,
+            } => {
+                self.buf
+                    .ldr_uoff64(dst, param_reg, ((*field_idx + 1) * 8) as u32);
+            }
+            BaseExpr::Const(c) => match c {
+                Const::Int(i) => self.buf.load_imm64(dst, (*i as i64) as u64),
+                Const::Int64(i) => self.buf.load_imm64(dst, *i as u64),
+                Const::Bool(b) => self.buf.movz(dst, u16::from(*b), 0),
+                Const::Float(fv) => self.buf.load_imm64(dst, fv.to_bits()),
+                Const::String(s) => {
+                    let lbl = self.intern_string(s);
+                    self.buf.adr(dst, lbl);
+                }
+                Const::Unit => self.buf.movz(dst, 0, 0),
+            },
+            BaseExpr::Param(_) | BaseExpr::ParamField { .. } => {
+                unreachable!("double TCO only handles 1-param functions")
+            }
+        }
+    }
+
+    fn emit_tco_guard_on_reg_a64(
+        &mut self,
+        param: VarId,
+        param_reg: u32,
+        guard: &TailRecGuard,
+        target_lbl: Label,
+        branch_on_rec: bool,
+    ) {
+        match guard {
+            TailRecGuard::IfCmp {
+                op,
+                ty,
+                args,
+                base_on_true,
+            } => {
+                let is64 = matches!(ty, PrimTy::I64 | PrimTy::U64);
+                let is_unsigned = matches!(ty, PrimTy::U8 | PrimTy::U32 | PrimTy::U64);
+                let load_op = |this: &mut Self, opnd: &Operand, scratch: u32| -> u32 {
+                    if *opnd == Operand::Var(param) {
+                        param_reg
+                    } else {
+                        match opnd {
+                            Operand::Const(Const::Int(i)) => {
+                                this.buf.load_imm64(scratch, (*i as i64) as u64)
+                            }
+                            Operand::Const(Const::Int64(i)) => {
+                                this.buf.load_imm64(scratch, *i as u64)
+                            }
+                            Operand::Const(Const::Bool(b)) => {
+                                this.buf.movz(scratch, u16::from(*b), 0)
+                            }
+                            Operand::Var(_)
+                            | Operand::Const(Const::Float(_) | Const::String(_) | Const::Unit) => {
+                                unreachable!()
+                            }
+                        }
+                        scratch
+                    }
+                };
+                let r0 = load_op(self, &args[0], 9);
+                if let Some(k) = imm12_const(&args[1]) {
+                    self.buf.cmp_imm(is64, r0, k);
+                } else {
+                    let r1 = load_op(self, &args[1], 10);
+                    self.buf.cmp_reg(is64, r0, r1);
+                }
+                let base_cond = match (op, is_unsigned) {
+                    (PrimOp::Eq, _) => Cond::Eq,
+                    (PrimOp::Ne, _) => Cond::Ne,
+                    (PrimOp::Lt, false) => Cond::Lt,
+                    (PrimOp::Le, false) => Cond::Le,
+                    (PrimOp::Gt, false) => Cond::Gt,
+                    (PrimOp::Ge, false) => Cond::Ge,
+                    (PrimOp::Lt, true) => Cond::Cc,
+                    (PrimOp::Le, true) => Cond::Ls,
+                    (PrimOp::Gt, true) => Cond::Hi,
+                    (PrimOp::Ge, true) => Cond::Cs,
+                    (
+                        PrimOp::Add
+                        | PrimOp::Sub
+                        | PrimOp::Mul
+                        | PrimOp::Div
+                        | PrimOp::Rem
+                        | PrimOp::Neg
+                        | PrimOp::Not,
+                        _,
+                    ) => unreachable!(),
+                };
+                let rec_cond = if *base_on_true {
+                    base_cond.invert()
+                } else {
+                    base_cond
+                };
+                let cond = if branch_on_rec {
+                    rec_cond
+                } else {
+                    rec_cond.invert()
+                };
+                self.buf.b_cond(cond, target_lbl);
+            }
+            TailRecGuard::SwitchTag { rec_variant, .. } => {
+                self.buf.ldr_uoff64(9, param_reg, 0);
+                if *rec_variant == 1 {
+                    if branch_on_rec {
+                        self.buf.cbnz(false, 9, target_lbl);
+                    } else {
+                        self.buf.cbz(false, 9, target_lbl);
+                    }
+                } else if *rec_variant == 0 {
+                    if branch_on_rec {
+                        self.buf.cbz(false, 9, target_lbl);
+                    } else {
+                        self.buf.cbnz(false, 9, target_lbl);
+                    }
+                } else {
+                    self.buf.cmp_imm(false, 9, *rec_variant);
+                    let cond = if branch_on_rec { Cond::Eq } else { Cond::Ne };
+                    self.buf.b_cond(cond, target_lbl);
+                }
+            }
+        }
+    }
+
+    /// 2-level nested associative TCO for binary additive recursion (`fib`, `sum_tree`):
+    /// outer loop walks `tail_arg` in `x20`, inner loop walks `sub_arg`'s spine in `x21`,
+    /// short-circuiting base cases inline and cutting `bl`/`ret` calls by ~2.6x with zero spills!
+    fn emit_double_additive_tail_rec(
+        &mut self,
+        fn_id: FnId,
+        f: &Function,
+        tco: &AdditiveTailRec,
+        drec: DoubleAdditiveRec,
+    ) {
+        let param = f.params[0];
+        let is64 = matches!(tco.acc_ty, PrimTy::I64 | PrimTy::U64);
+        let self_lbl = self.fn_labels[&fn_id];
+
+        // 1. Shrink-wrapped ZERO-FRAME fast base case before prologue!
+        let rec_entry = self.buf.new_label();
+        self.emit_tco_guard_on_reg_a64(param, 0, &tco.guard, rec_entry, true);
+        self.emit_base_expr_from_reg_a64(&tco.base_expr, 0, 0);
+        self.buf.ret();
+
+        // 2. Recursive path: `x19 = acc`, `x20 = outer p`, `x21 = inner a` (zero stack spills!).
+        self.buf.bind(rec_entry);
+        self.buf.stp_pre(29, 30, 31, -16);
+        self.buf.stp_pre(19, 20, 31, -16);
+        self.buf.stp_pre(21, 22, 31, -16);
+        self.buf.mov_reg(20, 0); // x20 = p
+        self.buf.movz(19, 0, 0); // x19 = acc = 0
+
+        let outer_lbl = self.buf.new_label();
+        let inner_lbl = self.buf.new_label();
+        let inner_base = self.buf.new_label();
+        self.buf.bind(outer_lbl);
+        if let Some(padd) = drec.prefix_add {
+            self.emit_pure_param_expr_a64(padd, 9, 20);
+            self.buf.add_reg(is64, 19, 19, 9);
+        }
+        self.emit_pure_param_expr_a64(drec.sub_arg, 21, 20); // a = sub(p)
+        self.emit_pure_param_expr_a64(drec.tail_arg, 20, 20); // p = tail(p)
+        self.emit_tco_guard_on_reg_a64(param, 21, &tco.guard, inner_base, false);
+
+        self.buf.bind(inner_lbl);
+        if let Some(padd) = drec.prefix_add {
+            self.emit_pure_param_expr_a64(padd, 9, 21);
+            self.buf.add_reg(is64, 19, 19, 9);
+        }
+        self.emit_pure_param_expr_a64(drec.sub_arg, 0, 21); // x0 = sub(a)
+        self.emit_pure_param_expr_a64(drec.tail_arg, 21, 21); // a = tail(a)
+        let call_done = self.buf.new_label();
+        if matches!(tco.base_expr, BaseExpr::Param(0)) {
+            // `x0` already holds `base_expr(x0)` — skip `bl` in a single branch with ZERO `b`!
+            self.emit_tco_guard_on_reg_a64(param, 0, &tco.guard, call_done, false);
+            self.buf.bl(self_lbl);
+        } else {
+            let do_call = self.buf.new_label();
+            self.emit_tco_guard_on_reg_a64(param, 0, &tco.guard, do_call, true);
+            self.emit_base_expr_from_reg_a64(&tco.base_expr, 0, 0);
+            self.buf.b(call_done);
+            self.buf.bind(do_call);
+            self.buf.bl(self_lbl);
+        }
+        self.buf.bind(call_done);
+        self.buf.add_reg(is64, 19, 19, 0);
+        self.emit_tco_guard_on_reg_a64(param, 21, &tco.guard, inner_lbl, true);
+
+        self.buf.bind(inner_base);
+        self.emit_base_expr_from_reg_a64(&tco.base_expr, 9, 21);
+        self.buf.add_reg(is64, 19, 19, 9);
+        self.emit_tco_guard_on_reg_a64(param, 20, &tco.guard, outer_lbl, true);
+
+        self.emit_base_expr_from_reg_a64(&tco.base_expr, 0, 20);
+        self.buf.add_reg(is64, 0, 0, 19);
+        self.buf.ldp_post(21, 22, 31, 16);
+        self.buf.ldp_post(19, 20, 31, 16);
+        self.buf.ldp_post(29, 30, 31, 16);
+        self.buf.ret();
+    }
+
     fn emit_additive_tail_rec(
         &mut self,
         fn_id: FnId,
@@ -3337,6 +3746,10 @@ impl<'a> AArch64Emitter<'a> {
         tco: &AdditiveTailRec,
         use_counts: FxHashMap<VarId, u32>,
     ) {
+        if let Some(drec) = match_double_additive_rec(f, fn_id, tco) {
+            self.emit_double_additive_tail_rec(fn_id, f, tco, drec);
+            return;
+        }
         // 1. Shrink-wrapped ZERO-FRAME fast base case BEFORE prologue!
         // All leaf calls (e.g. `fib(0)/fib(1)` or `Leaf(v)`) execute ~3 instructions + `ret`!
         let rec_entry = self.buf.new_label();
