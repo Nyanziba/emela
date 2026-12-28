@@ -304,4 +304,266 @@ fn main() -> ExitCode {
             }
         }
     }
+
+    const OPT_WORKLOADS_SRC: &str = r##"
+import Std.Array.{Array}
+
+enum Tree {
+  Leaf(Int)
+  Node(Int, Tree, Tree)
+}
+
+enum TxOutcome {
+  Committed(Int, Int)
+  Rejected(Int)
+}
+
+fn fib(n: Int) -> Int {
+  if n <= 1 { n } else { fib(n - 1) + fib(n - 2) }
+}
+
+fn build_tree(depth: Int, seed: Int) -> Tree {
+  if depth <= 0 {
+    Leaf(seed)
+  } else {
+    next = seed * 1664525 + 1013904223
+    Node(seed % 97, build_tree(depth - 1, next), build_tree(depth - 1, next + 1))
+  }
+}
+
+fn sum_tree(t: Tree) -> Int {
+  t match {
+    Leaf(v) -> v
+    Node(v, l, r) -> v + sum_tree(l) + sum_tree(r)
+  }
+}
+
+fn gen_coord(n: Int, seed0: Int) -> List[Float] {
+  loop go(i: 0, s: seed0, acc: []) {
+    if i < n {
+      ns = s * 1664525 + 1013904223
+      v = Float.from_int((ns % 2000) - 1000) * 0.05
+      go(i + 1, ns, [v, ..acc])
+    } else {
+      acc
+    }
+  }
+}
+
+fn pc_transform_crop(xs: Array[Float], ys: Array[Float], zs: Array[Float], n: Int) -> Float {
+  loop go(i: 0, sx: 0.0, sy: 0.0, sz: 0.0, cnt: 0) {
+    if i < n {
+      x = Array.get(xs, i).or(0.0)
+      y = Array.get(ys, i).or(0.0)
+      z = Array.get(zs, i).or(0.0)
+      tx = 0.8660254 * x - 0.5 * y + 1.25
+      ty = 0.5 * x + 0.8660254 * y - 0.75
+      tz = z + 0.4
+      d2 = tx * tx + ty * ty + tz * tz
+      if d2 < 1225.0 {
+        go(i + 1, sx + tx, sy + ty, sz + tz, cnt + 1)
+      } else {
+        go(i + 1, sx, sy, sz, cnt)
+      }
+    } else {
+      sx + sy + sz + Float.from_int(cnt)
+    }
+  }
+}
+
+fn pc_voxel_hash(xs: Array[Float], ys: Array[Float], zs: Array[Float], n: Int) -> Int {
+  loop go(i: 0, h: 0) {
+    if i < n {
+      x = Array.get(xs, i).or(0.0)
+      y = Array.get(ys, i).or(0.0)
+      z = Array.get(zs, i).or(0.0)
+      vx = Float.floor(x * 4.0)
+      vy = Float.floor(y * 4.0)
+      vz = Float.floor(z * 4.0)
+      key = vx * 73856093 + vy * 19349663 + vz * 83492791
+      go(i + 1, Int.bit_xor(h * 31 + key, key))
+    } else {
+      h
+    }
+  }
+}
+
+fn eval_tx(balance: Int, amount: Int, risk_tier: Int) -> TxOutcome {
+  if amount <= 0 {
+    Rejected(1)
+  } else {
+    fee = if risk_tier == 0 {
+      amount / 100
+    } else if risk_tier == 1 {
+      (amount * 2) / 100 + 5
+    } else {
+      (amount * 3) / 100 + 15
+    }
+    total = amount + fee
+    if total > balance {
+      Rejected(2)
+    } else if total > 50000 {
+      Rejected(3)
+    } else {
+      Committed(balance - total, fee)
+    }
+  }
+}
+
+fn gen_ints(n: Int, seed0: Int, modulus: Int) -> List[Int] {
+  loop go(i: 0, s: seed0, acc: []) {
+    if i < n {
+      ns = s * 1664525 + 1013904223
+      raw = ns % modulus
+      v = if raw < 0 { 0 - raw } else { raw }
+      go(i + 1, ns, [v, ..acc])
+    } else {
+      acc
+    }
+  }
+}
+
+fn process_batch(
+  balances: Array[Int],
+  from_ids: Array[Int],
+  amounts: Array[Int],
+  tiers: Array[Int],
+  n_tx: Int,
+) -> Int {
+  loop go(i: 0, ok_cnt: 0, rej_cnt: 0, fee_sum: 0, audit: 0) {
+    if i < n_tx {
+      acct = Array.get(from_ids, i).or(0)
+      bal = Array.get(balances, acct).or(0)
+      amt = Array.get(amounts, i).or(0)
+      tier = Array.get(tiers, i).or(0)
+      eval_tx(bal, amt, tier) match {
+        Committed(rem, fee) -> go(
+          i + 1,
+          ok_cnt + 1,
+          rej_cnt,
+          fee_sum + fee,
+          Int.bit_xor(audit * 33 + rem, fee),
+        )
+        Rejected(code) -> go(
+          i + 1,
+          ok_cnt,
+          rej_cnt + 1,
+          fee_sum,
+          Int.bit_xor(audit * 31 + code, i),
+        )
+      }
+    } else {
+      ok_cnt * 1000003 + rej_cnt * 9176 + fee_sum + audit
+    }
+  }
+}
+
+fn main() {
+  k = String.byte_size(String.join(["a", "b"], ""))
+  f = fib(18 + k)
+  t = sum_tree(build_tree(8 + k, 1))
+  xs = Array.from_list(gen_coord(256, 11))
+  ys = Array.from_list(gen_coord(256, 29))
+  zs = Array.from_list(gen_coord(256, 47))
+  pc = Float.round(pc_transform_crop(xs, ys, zs, 256))
+  vh = pc_voxel_hash(xs, ys, zs, 256)
+  bals = Array.from_list(gen_ints(64, 13, 80000))
+  froms = Array.from_list(gen_ints(512, 31, 64))
+  amts = Array.from_list(gen_ints(512, 53, 60000))
+  tiers = Array.from_list(gen_ints(512, 71, 3))
+  tx = process_batch(bals, froms, amts, tiers, 512)
+  _ = dbg("opt: fib=#{f} tree=#{t} pc=#{pc}:#{vh} tx=#{tx}")
+  ()
+}
+"##;
+
+    #[test]
+    fn cross_compiles_optimized_workloads_to_all_four_platforms() {
+        let fs = MemoryFiles::new([
+            (
+                "/proj/Pome.toml",
+                "[pome]\nname = \"opt_workloads\"\nversion = \"0.1.0\"\nemela = \"0.29.2\"\n",
+            ),
+            ("/proj/src/main.emel", OPT_WORKLOADS_SRC),
+        ]);
+        let input = Input::resolve(&fs, Path::new("/proj")).expect("input");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut host_out: Option<String> = None;
+
+        for (plat, expected_magic) in [
+            (Platform::MacOsArm64, &[0xCFu8, 0xFA, 0xED, 0xFE][..]),
+            (Platform::LinuxAarch64, b"\x7FELF"),
+            (Platform::LinuxX86_64, b"\x7FELF"),
+            (Platform::WindowsX86_64, b"MZ"),
+        ] {
+            let out_dir = tmp.path().join(plat.name());
+            let mut frontend = Lower::default()
+                .with_target(Target::Asm)
+                .with_optimize(true);
+            let mut backend = CoreAsm::default().with_optimize(true).with_platform(plat);
+            let (analysis, entry) = build(&fs, &input, &mut frontend, &mut backend, &out_dir);
+            assert!(
+                !analysis.has_errors(),
+                "errors for {}: {:?}",
+                plat.name(),
+                analysis.diagnostics
+            );
+            let exe_path = entry.expect("executable written");
+            let bytes = std::fs::read(&exe_path).expect("read exe");
+            assert!(
+                bytes.starts_with(expected_magic),
+                "{} unexpected magic",
+                plat.name()
+            );
+
+            if Some(plat) == Platform::host() {
+                let out = std::process::Command::new(&exe_path)
+                    .output()
+                    .expect("run host exe");
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                assert!(out.status.success(), "host failed: {stderr}");
+                assert!(
+                    stderr.contains("fib=6765"),
+                    "unexpected host output: {stderr}"
+                );
+                host_out = Some(stderr);
+            }
+
+            if std::env::var_os("EMELA_ASM_DOCKER_TEST").is_some()
+                && matches!(plat, Platform::LinuxX86_64 | Platform::LinuxAarch64)
+            {
+                let docker_plat = if plat == Platform::LinuxX86_64 {
+                    "linux/amd64"
+                } else {
+                    "linux/arm64"
+                };
+                let mount = format!("{}:/work:ro", out_dir.display());
+                let out = std::process::Command::new("docker")
+                    .args([
+                        "run",
+                        "--rm",
+                        "--platform",
+                        docker_plat,
+                        "-v",
+                        &mount,
+                        "alpine:latest",
+                        "/work/main",
+                    ])
+                    .output()
+                    .expect("run docker");
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                assert!(
+                    out.status.success(),
+                    "docker {docker_plat} failed (code {:?}): {stderr}",
+                    out.status.code()
+                );
+                if let Some(ref expected) = host_out {
+                    assert_eq!(
+                        &stderr, expected,
+                        "cross-architecture parity mismatch on {docker_plat}!"
+                    );
+                }
+            }
+        }
+    }
 }
