@@ -21,6 +21,17 @@ enum TxOutcome {
   Rejected(Int)
 }
 
+type Pt(x: Float, y: Float)
+
+fn wrap_point(x: Float, y: Float) -> Option[Pt] {
+  if x >= -1000.0 && x < 1000.0 {
+    ix = Float.floor(x)
+    Some(Pt(x: Float.from_int(ix), y: y))
+  } else {
+    None
+  }
+}
+
 fn gen_ints(n: Int, seed0: Int, modulus: Int) -> List[Int] {
   loop go(i: 0, s: seed0, acc: []) {
     if i < n {
@@ -99,7 +110,11 @@ fn main() {
   amounts = Array.from_list(gen_ints(n_tx, 35 + k, 60000))
   tiers = Array.from_list(gen_ints(n_tx, 69 + k, 3))
   r = process_batch(balances, from_ids, amounts, tiers, n_tx)
-  _ = dbg("tx=#{r}")
+  p_chk = wrap_point(Float.from_int(k) + 1.5, 2.5) match {
+    None -> -1
+    Some(p) -> Float.round(p.x + p.y)
+  }
+  _ = dbg("tx=#{r}:#{p_chk}")
   ()
 }
 "#;
