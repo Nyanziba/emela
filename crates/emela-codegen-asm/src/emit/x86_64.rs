@@ -2613,6 +2613,13 @@ impl<'a> X86Emitter<'a> {
         plan: &super::IfConvRecurPlan,
         loop_vars: &[VarId],
     ) -> bool {
+        // Without AVX `vblendvpd`, SSE2-v1 F64 blending (`cmpsd` + `andpd`/`andnpd`/`orpd` +
+        // `movq` mask reloads) costs ~6 ops per F64 accumulator and increases XMM spill pressure,
+        // whereas integer `CMOV` is 1 single-cycle instruction. Keep `IfConvRecur` integer-focused
+        // on x86_64 (AArch64 uses single-cycle `FCSEL` for F64 accumulators!).
+        if loop_vars.iter().any(|&lv| f.vars[lv].repr == Repr::F64) {
+            return false;
+        }
         if let super::IfConvRecur::Branch { then, else_, .. } = &plan.tree
             && matches!(then.as_ref(), super::IfConvRecur::Leaf { .. })
             && matches!(else_.as_ref(), super::IfConvRecur::Leaf { .. })
@@ -2631,7 +2638,7 @@ impl<'a> X86Emitter<'a> {
                 } => *cmp_ty != PrimTy::F64 && all_int_cmps(then) && all_int_cmps(else_),
             }
         }
-        all_int_cmps(&plan.tree) && loop_vars.iter().all(|&lv| f.vars[lv].repr != Repr::F64)
+        all_int_cmps(&plan.tree)
     }
 
     fn emit_if_conv_recur_eval_stmts(
