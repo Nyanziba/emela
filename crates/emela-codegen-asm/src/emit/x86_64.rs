@@ -2022,6 +2022,8 @@ impl<'a> X86Emitter<'a> {
                 &use_counts,
                 &coalesced,
                 &if_conv_prot.protected_vars,
+                &if_conv_prot.skipped_vars,
+                false,
                 &[Reg::R8, Reg::R9, Reg::R10],
                 &mut local_scratch_gprs,
             );
@@ -2032,6 +2034,8 @@ impl<'a> X86Emitter<'a> {
                 &use_counts,
                 &coalesced,
                 &if_conv_prot.protected_vars,
+                &if_conv_prot.skipped_vars,
+                false,
                 &[Reg::R9, Reg::R10],
                 &mut local_scratch_gprs,
             );

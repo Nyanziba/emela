@@ -25,6 +25,472 @@ pub(crate) fn optimize_for_asm(m: &mut Module) {
     specialize_const_divisors(m);
     for (_, f) in m.functions.iter_mut() {
         deforest_function(f);
+        sink_common_const_div_in_function(f);
+    }
+}
+
+// ============================================================================
+// Pass 3: Sink common constant I32 division out of pure value-producing `If`s
+// (e.g. `if t==0 { a/100 } else if t==1 { (a*2)/100 + 5 } else { (a*3)/100 + 15 }`
+//  -> single `/ 100` instead of 3 separate 64-bit magic multiplies!)
+// ============================================================================
+
+struct DivArmInfo {
+    /// Prefix statements before the `div` (excluding `div`, optional `+ bias`, and any hoisted bias stmts).
+    prefix_stmts: Vec<StmtId>,
+    /// Optional pure `(cmp, If)` statements inside `prefix_stmts` that define `bias` (hoistable out).
+    hoisted_bias_stmts: Vec<StmtId>,
+    num: Operand,
+    divisor: i32,
+    bias: Operand,
+}
+
+fn stmt_reads_any_in(f: &Function, sid: StmtId, defined: &FxHashSet<VarId>) -> bool {
+    let op_hit = |o: &Operand| matches!(o, Operand::Var(v) if defined.contains(v));
+    match &f.stmts[sid] {
+        Stmt::Let { value, .. } => match value {
+            Value::Const(_) | Value::FnRef(_) | Value::Closure(_) => false,
+            Value::Prim { args, .. }
+            | Value::Builtin { args, .. }
+            | Value::Runtime { args, .. }
+            | Value::Make { args, .. }
+            | Value::Tuple(args)
+            | Value::Fiber { args, .. } => args.iter().any(op_hit),
+            Value::Call { callee, args, .. } => {
+                let c = match callee {
+                    Callee::Direct(_) => false,
+                    Callee::Indirect(v) => defined.contains(v),
+                    Callee::Op { handler, .. } => defined.contains(handler),
+                };
+                c || args.iter().any(op_hit)
+            }
+            Value::Field { base, .. }
+            | Value::TupleGet { base, .. }
+            | Value::EnvGet { env: base, .. }
+            | Value::EvLookup { ev: base, .. }
+            | Value::Tag(base)
+            | Value::Coerce(base)
+            | Value::ListIsEmpty(base)
+            | Value::ListHead(base)
+            | Value::ListTail(base)
+            | Value::IsError { error: base, .. }
+            | Value::AsError { error: base, .. } => defined.contains(base),
+            Value::List { elems, tail } => {
+                elems.iter().any(op_hit) || tail.as_ref().is_some_and(op_hit)
+            }
+            Value::MakeClosure { captures, .. } => captures.iter().any(|c| defined.contains(c)),
+            Value::EvExtend { base, bindings } => {
+                base.is_some_and(|b| defined.contains(&b))
+                    || bindings.iter().any(|(_, h)| defined.contains(h))
+            }
+            Value::Handler { ops, .. } => ops.iter().any(|o| defined.contains(o)),
+        },
+        Stmt::If {
+            cond, then, else_, ..
+        } => {
+            op_hit(cond)
+                || seq_reads_any_in(f, *then, defined)
+                || seq_reads_any_in(f, *else_, defined)
+        }
+        Stmt::Switch {
+            on, cases, default, ..
+        } => {
+            let s = match *on {
+                SwitchOn::Tag(v) | SwitchOn::Lit(v) => defined.contains(&v),
+            };
+            s || cases.iter().any(|c| seq_reads_any_in(f, c.body, defined))
+                || default.is_some_and(|d| seq_reads_any_in(f, d, defined))
+        }
+        Stmt::Loop { inits, body, .. } => {
+            inits.iter().any(op_hit) || seq_reads_any_in(f, *body, defined)
+        }
+        Stmt::Block { body, .. } => seq_reads_any_in(f, *body, defined),
+        Stmt::Protect { body, cleanup, .. } => {
+            seq_reads_any_in(f, *body, defined) || seq_reads_any_in(f, *cleanup, defined)
+        }
+        Stmt::Dup(v) | Stmt::Drop(v) => defined.contains(v),
+    }
+}
+
+fn seq_reads_any_in(f: &Function, seq_id: SeqId, defined: &FxHashSet<VarId>) -> bool {
+    let seq = &f.seqs[seq_id];
+    let op_hit = |o: &Operand| matches!(o, Operand::Var(v) if defined.contains(v));
+    if seq.stmts.iter().any(|&s| stmt_reads_any_in(f, s, defined)) {
+        return true;
+    }
+    match &seq.term {
+        Term::Yield(Some(o))
+        | Term::Return(Some(o))
+        | Term::Break { value: Some(o), .. }
+        | Term::Defect(o, _)
+        | Term::Fail(o) => op_hit(o),
+        Term::Recur(args) => args.iter().any(op_hit),
+        Term::Yield(None)
+        | Term::Return(None)
+        | Term::Break { value: None, .. }
+        | Term::Unwind
+        | Term::Unreachable => false,
+    }
+}
+
+fn is_pure_const_if_stmt(f: &Function, sid: StmtId) -> bool {
+    let Stmt::If {
+        dst: Some(_),
+        then,
+        else_,
+        ..
+    } = &f.stmts[sid]
+    else {
+        return false;
+    };
+    let arm_ok = |seq_id: SeqId| {
+        let seq = &f.seqs[seq_id];
+        seq.stmts
+            .iter()
+            .all(|&s| matches!(f.stmts[s], Stmt::Dup(_) | Stmt::Drop(_)))
+            && matches!(seq.term, Term::Yield(Some(_)))
+    };
+    arm_ok(*then) && arm_ok(*else_)
+}
+
+fn match_div_arm(f: &Function, seq_id: SeqId, uses: &FxHashMap<VarId, u32>) -> Option<DivArmInfo> {
+    let seq = &f.seqs[seq_id];
+    let Term::Yield(Some(Operand::Var(res_v))) = &seq.term else {
+        return None;
+    };
+    let eff: Vec<usize> = seq
+        .stmts
+        .iter()
+        .enumerate()
+        .filter(|&(_, &s)| !matches!(f.stmts[s], Stmt::Dup(_) | Stmt::Drop(_)))
+        .map(|(i, _)| i)
+        .collect();
+    if eff.is_empty() {
+        return None;
+    }
+    let last_pos = *eff.last()?;
+    // Pattern A: `res_v = num / d`
+    if let Stmt::Let {
+        dst: Some(d_v),
+        value:
+            Value::Prim {
+                op: PrimOp::Div,
+                ty: PrimTy::I32,
+                args,
+            },
+        on_suspend: None,
+        ..
+    } = &f.stmts[seq.stmts[last_pos]]
+        && d_v == res_v
+        && let Operand::Const(Const::Int(div_k)) = args[1]
+        && div_k >= 2
+    {
+        return Some(DivArmInfo {
+            prefix_stmts: seq.stmts[..last_pos].to_vec(),
+            hoisted_bias_stmts: Vec::new(),
+            num: args[0].clone(),
+            divisor: div_k,
+            bias: Operand::Const(Const::Int(0)),
+        });
+    }
+    // Pattern B: `q = num / d; res_v = q + bias`
+    if eff.len() >= 2 {
+        let div_pos = eff[eff.len() - 2];
+        if let Stmt::Let {
+            dst: Some(add_v),
+            value:
+                Value::Prim {
+                    op: PrimOp::Add,
+                    ty: PrimTy::I32,
+                    args: add_args,
+                },
+            on_suspend: None,
+            ..
+        } = &f.stmts[seq.stmts[last_pos]]
+            && add_v == res_v
+            && let Stmt::Let {
+                dst: Some(q_v),
+                value:
+                    Value::Prim {
+                        op: PrimOp::Div,
+                        ty: PrimTy::I32,
+                        args: div_args,
+                    },
+                on_suspend: None,
+                ..
+            } = &f.stmts[seq.stmts[div_pos]]
+            && uses.get(q_v).copied().unwrap_or(0) == 1
+            && let Operand::Const(Const::Int(div_k)) = div_args[1]
+            && div_k >= 2
+        {
+            let bias_op = if add_args[0] == Operand::Var(*q_v) {
+                Some(add_args[1].clone())
+            } else if add_args[1] == Operand::Var(*q_v) {
+                Some(add_args[0].clone())
+            } else {
+                None
+            }?;
+            let prefix = &seq.stmts[..div_pos];
+            // Check whether `bias_op` is constant / defined outside `prefix`, OR defined by a
+            // single hoistable pure `If` stmt inside `prefix` (from an inner sunk `If`!).
+            let mut prefix_defs = FxHashSet::default();
+            for &ps in prefix {
+                if let Some(pd) = f.stmts[ps].dst() {
+                    prefix_defs.insert(pd);
+                }
+            }
+            if let Operand::Var(bv) = &bias_op
+                && prefix_defs.contains(bv)
+            {
+                let bpos = prefix.iter().position(|&s| f.stmts[s].dst() == Some(*bv))?;
+                let bsid = prefix[bpos];
+                if !is_pure_const_if_stmt(f, bsid) {
+                    return None;
+                }
+                // Check if `bsid`'s condition var is defined by a pure `Prim` right before `bsid`.
+                let mut hoist_indices = vec![bpos];
+                let mut hoist_defs = FxHashSet::from_iter([*bv]);
+                if let Stmt::If {
+                    cond: Operand::Var(cv),
+                    ..
+                } = &f.stmts[bsid]
+                    && prefix_defs.contains(cv)
+                {
+                    let cpos = prefix.iter().position(|&s| f.stmts[s].dst() == Some(*cv))?;
+                    if !matches!(
+                        &f.stmts[prefix[cpos]],
+                        Stmt::Let {
+                            value: Value::Prim { .. },
+                            on_suspend: None,
+                            ..
+                        }
+                    ) {
+                        return None;
+                    }
+                    hoist_indices.push(cpos);
+                    hoist_defs.insert(*cv);
+                }
+                hoist_indices.sort_unstable();
+                let mut other_defs = prefix_defs.clone();
+                for v in &hoist_defs {
+                    other_defs.remove(v);
+                }
+                for &hi in &hoist_indices {
+                    if stmt_reads_any_in(f, prefix[hi], &other_defs) {
+                        return None;
+                    }
+                }
+                if prefix.iter().enumerate().any(|(idx, &s)| {
+                    !hoist_indices.contains(&idx) && stmt_reads_any_in(f, s, &hoist_defs)
+                }) {
+                    return None;
+                }
+                let hoisted_bias_stmts: Vec<StmtId> =
+                    hoist_indices.iter().map(|&i| prefix[i]).collect();
+                let rem_prefix: Vec<StmtId> = prefix
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, _)| !hoist_indices.contains(idx))
+                    .map(|(_, &s)| s)
+                    .collect();
+                return Some(DivArmInfo {
+                    prefix_stmts: rem_prefix,
+                    hoisted_bias_stmts,
+                    num: div_args[0].clone(),
+                    divisor: div_k,
+                    bias: bias_op,
+                });
+            }
+            return Some(DivArmInfo {
+                prefix_stmts: prefix.to_vec(),
+                hoisted_bias_stmts: Vec::new(),
+                num: div_args[0].clone(),
+                divisor: div_k,
+                bias: bias_op,
+            });
+        }
+    }
+    None
+}
+
+fn sink_common_const_div_in_seq(
+    f: &mut Function,
+    seq_id: SeqId,
+    uses: &FxHashMap<VarId, u32>,
+) -> bool {
+    let orig_stmts = f.seqs[seq_id].stmts.clone();
+    let mut changed = false;
+    let mut new_stmts = Vec::with_capacity(orig_stmts.len());
+
+    for sid in orig_stmts {
+        // Recurse bottom-up first so nested `else if` chains sink inner-to-outer!
+        let children: Vec<SeqId> = match &f.stmts[sid] {
+            Stmt::If { then, else_, .. } => vec![*then, *else_],
+            Stmt::Switch { cases, default, .. } => {
+                let mut v: Vec<SeqId> = cases.iter().map(|c| c.body).collect();
+                if let Some(d) = default {
+                    v.push(*d);
+                }
+                v
+            }
+            Stmt::Loop { body, .. } | Stmt::Block { body, .. } => vec![*body],
+            Stmt::Protect { body, cleanup, .. } => vec![*body, *cleanup],
+            Stmt::Let { .. } | Stmt::Dup(_) | Stmt::Drop(_) => Vec::new(),
+        };
+        for c in children {
+            if sink_common_const_div_in_seq(f, c, uses) {
+                changed = true;
+            }
+        }
+
+        if let Stmt::If {
+            dst: Some(if_dst),
+            cond,
+            then,
+            else_,
+        } = f.stmts[sid].clone()
+            && f.vars[if_dst].repr == Repr::I32
+            && let (Some(ta), Some(ea)) =
+                (match_div_arm(f, then, uses), match_div_arm(f, else_, uses))
+            && ta.divisor == ea.divisor
+        {
+            // Push any hoisted pure bias `(cmp, If)` before the new `If`s!
+            // Keep `cond` immediately adjacent to `num_if_sid` so `(cmp, If)` stays fused!
+            let cond_def_pos = if let Operand::Var(cv) = &cond {
+                new_stmts
+                    .iter()
+                    .rposition(|&s: &StmtId| f.stmts[s].dst() == Some(*cv))
+            } else {
+                None
+            };
+            let insert_at = cond_def_pos.unwrap_or(new_stmts.len());
+            let mut hoisted = Vec::new();
+            hoisted.extend(ta.hoisted_bias_stmts);
+            hoisted.extend(ea.hoisted_bias_stmts);
+            if !hoisted.is_empty() {
+                new_stmts.splice(insert_at..insert_at, hoisted);
+            }
+            let num_v = f.vars.alloc(f.vars[if_dst].clone());
+            let new_then = f.seqs.alloc(Seq {
+                stmts: ta.prefix_stmts,
+                term: Term::Yield(Some(ta.num)),
+            });
+            let new_else = f.seqs.alloc(Seq {
+                stmts: ea.prefix_stmts,
+                term: Term::Yield(Some(ea.num)),
+            });
+            let num_if_sid = f.stmts.alloc(Stmt::If {
+                dst: Some(num_v),
+                cond: cond.clone(),
+                then: new_then,
+                else_: new_else,
+            });
+            new_stmts.push(num_if_sid);
+
+            let zero_bias = ta.bias == Operand::Const(Const::Int(0))
+                && ea.bias == Operand::Const(Const::Int(0));
+            if zero_bias {
+                let div_sid = f.stmts.alloc(Stmt::Let {
+                    dst: Some(if_dst),
+                    value: Value::Prim {
+                        op: PrimOp::Div,
+                        ty: PrimTy::I32,
+                        args: vec![Operand::Var(num_v), Operand::Const(Const::Int(ta.divisor))],
+                    },
+                    on_defect: None,
+                    on_suspend: None,
+                });
+                new_stmts.push(div_sid);
+            } else {
+                // Clone the condition comparison so BOTH `num_if` and `bias_if` keep single-use
+                // fused `(cmp, If)` pairs eligible for branchless `CSEL`/`CMOV`!
+                let bias_cond = if let Operand::Var(cv) = &cond
+                    && let Some(&csid) = new_stmts
+                        .iter()
+                        .rev()
+                        .find(|&&s| f.stmts[s].dst() == Some(*cv))
+                    && let Stmt::Let {
+                        value: Value::Prim { op, ty, args },
+                        on_suspend: None,
+                        ..
+                    } = f.stmts[csid].clone()
+                {
+                    let cv2 = f.vars.alloc(f.vars[*cv].clone());
+                    let csid2 = f.stmts.alloc(Stmt::Let {
+                        dst: Some(cv2),
+                        value: Value::Prim { op, ty, args },
+                        on_defect: None,
+                        on_suspend: None,
+                    });
+                    new_stmts.push(csid2);
+                    Operand::Var(cv2)
+                } else {
+                    cond
+                };
+                let bias_v = f.vars.alloc(f.vars[if_dst].clone());
+                let bt_seq = f.seqs.alloc(Seq {
+                    stmts: Vec::new(),
+                    term: Term::Yield(Some(ta.bias)),
+                });
+                let be_seq = f.seqs.alloc(Seq {
+                    stmts: Vec::new(),
+                    term: Term::Yield(Some(ea.bias)),
+                });
+                let bias_if_sid = f.stmts.alloc(Stmt::If {
+                    dst: Some(bias_v),
+                    cond: bias_cond,
+                    then: bt_seq,
+                    else_: be_seq,
+                });
+                let q_v = f.vars.alloc(f.vars[if_dst].clone());
+                let div_sid = f.stmts.alloc(Stmt::Let {
+                    dst: Some(q_v),
+                    value: Value::Prim {
+                        op: PrimOp::Div,
+                        ty: PrimTy::I32,
+                        args: vec![Operand::Var(num_v), Operand::Const(Const::Int(ta.divisor))],
+                    },
+                    on_defect: None,
+                    on_suspend: None,
+                });
+                let add_sid = f.stmts.alloc(Stmt::Let {
+                    dst: Some(if_dst),
+                    value: Value::Prim {
+                        op: PrimOp::Add,
+                        ty: PrimTy::I32,
+                        args: vec![Operand::Var(q_v), Operand::Var(bias_v)],
+                    },
+                    on_defect: None,
+                    on_suspend: None,
+                });
+                new_stmts.push(bias_if_sid);
+                new_stmts.push(div_sid);
+                new_stmts.push(add_sid);
+            }
+            changed = true;
+            continue;
+        }
+
+        new_stmts.push(sid);
+    }
+
+    f.seqs[seq_id].stmts = new_stmts;
+    changed
+}
+
+fn sink_common_const_div_in_function(f: &mut Function) {
+    let Some(body) = f.body else {
+        return;
+    };
+    if f.suspends {
+        return;
+    }
+    for _ in 0..3 {
+        let mut uses = FxHashMap::default();
+        count_non_rc_uses(f, body, &mut uses);
+        if !sink_common_const_div_in_seq(f, body, &uses) {
+            break;
+        }
     }
 }
 
