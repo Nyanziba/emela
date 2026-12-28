@@ -486,6 +486,7 @@ dependencies = [
  "la-arena",
  "libtest-mimic",
  "line-index",
+ "proptest",
  "pulldown-cmark",
  "serde",
  "serde_json",
