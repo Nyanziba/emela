@@ -458,7 +458,11 @@ fn process_batch(
   }
 }
 
+fn id_int(x: Int) -> Int { x }
+
 fn main() {
+  cold_arr = Array.from_list([id_int(1), id_int(2)])
+  cold_sum = Array.get(cold_arr, 0).or(0) + Array.get(cold_arr, 1).or(0)
   k = String.byte_size(String.join(["a", "b"], ""))
   f = fib(18 + k)
   t = sum_tree(build_tree(8 + k, 1))
@@ -472,7 +476,7 @@ fn main() {
   amts = Array.from_list(gen_ints(512, 53, 60000))
   tiers = Array.from_list(gen_ints(512, 71, 3))
   tx = process_batch(bals, froms, amts, tiers, 512)
-  _ = dbg("opt: fib=#{f} tree=#{t} pc=#{pc}:#{vh} tx=#{tx}")
+  _ = dbg("opt: cold=#{cold_sum} fib=#{f} tree=#{t} pc=#{pc}:#{vh} tx=#{tx}")
   ()
 }
 "##;

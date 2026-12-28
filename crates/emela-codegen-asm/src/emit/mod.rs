@@ -1481,6 +1481,7 @@ pub(super) fn assign_call_free_seq_locals<R: Copy + PartialEq>(
     for (def_idx, &sid) in seq.stmts.iter().enumerate() {
         if let Stmt::Let {
             dst: Some(v),
+            value,
             on_suspend: None,
             ..
         } = &f.stmts[sid]
@@ -1488,6 +1489,10 @@ pub(super) fn assign_call_free_seq_locals<R: Copy + PartialEq>(
             if coalesced.contains_key(v)
                 || out.contains_key(v)
                 || matches!(f.vars[*v].repr, Repr::Void | Repr::F64)
+                // `Value::List` and `Value::Runtime(Concat)` store into `dst` and then call
+                // `alloc_helper` / `concat2_helper` across loop iterations, so `dst` must live
+                // in a callee-saved register or stack slot, never caller-saved scratch!
+                || matches!(value, Value::List { .. } | Value::Runtime { .. })
             {
                 continue;
             }
