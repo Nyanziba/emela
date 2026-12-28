@@ -46,6 +46,11 @@ struct AArch64Emitter<'a> {
     write_stdout_helper: Label,
     exit_helper: Label,
     alloc_helper: Label,
+    alloc_array_helper: Label,
+    recycle_array_helper: Label,
+    drop_list_helper: Label,
+    drop_list_block_helper: Label,
+    drop_list_of_list_helper: Label,
     int_to_str_helper: Label,
     uint_to_str_helper: Label,
     concat2_helper: Label,
@@ -1598,16 +1603,132 @@ fn match_f64_dot_loop(
     Some((xs, ys, acc))
 }
 
-/// Returns the 0..8 free-list size class (`words - 1`, covering 8B..=64B payloads) for heap
-/// `Make`/`Tuple` types statically proven reference-free and finalizer-free by `drop_spec`.
-pub(super) fn block_rc_size_class(
+/// How `Drop` on a `Type::List(elem_ty)` releases its cons cells and elements.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ListDropMode {
+    /// Recycle cons cells only (elements are scalars or sticky-pinned on `Value::List`).
+    Plain,
+    /// `List[T]` where `T` is a `DropKind::Block` with free-list slot `class`:
+    /// `Value::List` does NOT pin `T`; dropping the list drops each `T` onto slot `class`!
+    BlockElem(usize),
+    /// `List[List[T]]` where inner list is `Plain` (`None`) or `BlockElem(c)` (`Some(c)`):
+    /// `Value::List` does NOT pin the inner `List[T]`; dropping the outer list drops every inner list!
+    ListOfList(Option<usize>),
+}
+
+pub(super) fn list_drop_mode(
+    core: &emela_core::Module,
+    list_ty: emela_core::TypeId,
+) -> ListDropMode {
+    let emela_core::Type::List(elem_ty) = core.ty(list_ty) else {
+        return ListDropMode::Plain;
+    };
+    if let Some(c) = block_rc_size_class(core, *elem_ty) {
+        return ListDropMode::BlockElem(c);
+    }
+    if let emela_core::Type::List(inner_ty) = core.ty(*elem_ty) {
+        if let Some(c) = block_rc_size_class(core, *inner_ty) {
+            return ListDropMode::ListOfList(Some(c));
+        }
+        if !matches!(core.ty(*inner_ty), emela_core::Type::List(_)) {
+            return ListDropMode::ListOfList(None);
+        }
+    }
+    ListDropMode::Plain
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ShallowDropField {
+    List(ListDropMode),
+    Array,
+    Block(usize),
+}
+
+/// For a `Type::Tuple` or non-generic single-variant non-error non-external `Type::Enum` with
+/// `rc_block_size_class == Some(_)`, returns `Some(fields)` if every RC-tracked field can be
+/// dropped directly (1-level: `List`, `Array`, or `Block`) without sticky-pinning!
+pub(super) fn shallow_rc_fields(
+    core: &emela_core::Module,
+    ty: emela_core::TypeId,
+) -> Option<Vec<(u32, ShallowDropField)>> {
+    rc_block_size_class(core, ty)?;
+    let (field_tys, base_word_offset): (&[emela_core::TypeId], u32) = match core.ty(ty) {
+        emela_core::Type::Tuple(fields) => (fields.as_slice(), 0),
+        emela_core::Type::Enum(id, _) => {
+            let def = &core.enums[*id];
+            if def.external || def.error || def.params != 0 || def.variants.len() != 1 {
+                return None;
+            }
+            (def.variants[0].tys.as_slice(), 1)
+        }
+        emela_core::Type::Int
+        | emela_core::Type::Int64
+        | emela_core::Type::UInt8
+        | emela_core::Type::UInt
+        | emela_core::Type::UInt64
+        | emela_core::Type::Float
+        | emela_core::Type::Bool
+        | emela_core::Type::Unit
+        | emela_core::Type::Never
+        | emela_core::Type::String
+        | emela_core::Type::Bytes
+        | emela_core::Type::Array(_)
+        | emela_core::Type::List(_)
+        | emela_core::Type::Fn(_)
+        | emela_core::Type::Handler(_)
+        | emela_core::Type::Evidence
+        | emela_core::Type::Cell(_)
+        | emela_core::Type::FiberScope
+        | emela_core::Type::Any
+        | emela_core::Type::Param(_)
+        | emela_core::Type::Set(_) => return None,
+    };
+    let mut out = Vec::new();
+    for (i, &ft) in field_tys.iter().enumerate() {
+        let off = (base_word_offset + i as u32) * 8;
+        match core.ty(ft) {
+            emela_core::Type::Array(_) => out.push((off, ShallowDropField::Array)),
+            emela_core::Type::List(_) => {
+                out.push((off, ShallowDropField::List(list_drop_mode(core, ft))));
+            }
+            emela_core::Type::Tuple(_) | emela_core::Type::Enum(_, _) => {
+                if let Some(c) = block_rc_size_class(core, ft) {
+                    out.push((off, ShallowDropField::Block(c)));
+                } else if rc_block_size_class(core, ft).is_some() {
+                    return None;
+                }
+            }
+            emela_core::Type::Int
+            | emela_core::Type::Int64
+            | emela_core::Type::UInt8
+            | emela_core::Type::UInt
+            | emela_core::Type::UInt64
+            | emela_core::Type::Float
+            | emela_core::Type::Bool
+            | emela_core::Type::Unit
+            | emela_core::Type::Never
+            | emela_core::Type::String
+            | emela_core::Type::Bytes
+            | emela_core::Type::Fn(_)
+            | emela_core::Type::Handler(_)
+            | emela_core::Type::Evidence
+            | emela_core::Type::Cell(_)
+            | emela_core::Type::FiberScope
+            | emela_core::Type::Any
+            | emela_core::Type::Param(_)
+            | emela_core::Type::Set(_) => {}
+        }
+    }
+    Some(out)
+}
+
+/// Returns the `0..12` free-list size class (`words - 1`, covering 8B..=96B payloads) for ALL
+/// non-external, non-error heap `Make` enums and `Tuple`s (both scalar-only and ref-bearing).
+pub(super) fn rc_block_size_class(
     core: &emela_core::Module,
     ty: emela_core::TypeId,
 ) -> Option<usize> {
-    if emela_lir::repr_of(core, ty) != Repr::Ref
-        || emela_lir::opt::drop_spec::classify(core, ty)
-            != emela_lir::opt::drop_spec::DropKind::Block
-    {
+    if emela_lir::repr_of(core, ty) != Repr::Ref {
         return None;
     }
     let words = match core.ty(ty) {
@@ -1641,11 +1762,23 @@ pub(super) fn block_rc_size_class(
         | emela_core::Type::Param(_)
         | emela_core::Type::Set(_) => return None,
     };
-    if (1..=8).contains(&words) {
+    if (1..=12).contains(&words) {
         Some(words - 1)
     } else {
         None
     }
+}
+
+/// Returns the `0..12` free-list size class for heap `Make`/`Tuple` types statically proven
+/// reference-free and finalizer-free by `drop_spec` (safe for dynamic Perceus in-place reuse).
+pub(super) fn block_rc_size_class(
+    core: &emela_core::Module,
+    ty: emela_core::TypeId,
+) -> Option<usize> {
+    if emela_lir::opt::drop_spec::classify(core, ty) != emela_lir::opt::drop_spec::DropKind::Block {
+        return None;
+    }
+    rc_block_size_class(core, ty)
 }
 
 /// Checks if a loop is a counted `0 <= iv < limit` (+1) loop accessing loop-invariant arrays via
@@ -4639,6 +4772,11 @@ impl<'a> AArch64Emitter<'a> {
         let write_stdout_helper = buf.new_label();
         let exit_helper = buf.new_label();
         let alloc_helper = buf.new_label();
+        let alloc_array_helper = buf.new_label();
+        let recycle_array_helper = buf.new_label();
+        let drop_list_helper = buf.new_label();
+        let drop_list_block_helper = buf.new_label();
+        let drop_list_of_list_helper = buf.new_label();
         let int_to_str_helper = buf.new_label();
         let uint_to_str_helper = buf.new_label();
         let concat2_helper = buf.new_label();
@@ -4667,6 +4805,11 @@ impl<'a> AArch64Emitter<'a> {
             write_stdout_helper,
             exit_helper,
             alloc_helper,
+            alloc_array_helper,
+            recycle_array_helper,
+            drop_list_helper,
+            drop_list_block_helper,
+            drop_list_of_list_helper,
             int_to_str_helper,
             uint_to_str_helper,
             concat2_helper,
@@ -4860,15 +5003,16 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.ret();
 
         // Slow path: refill 2 MiB (or larger) chunk via OS mmap syscall.
-        // Reserves the final 64 bytes of the chunk at `[x28 + 0..56]` as the 8-class LIFO
-        // free-list head table (copied across refills so recycled blocks stay live!).
+        // Reserves the final 256 bytes of the chunk at `[x28 + 0..248]` as the 32-slot LIFO
+        // free-list table: slots 0..12 = 1..=12-word objects & List cons (slot 1),
+        // slots 12..32 = 20 power-of-2 Array slab classes (cap = 2^1..2^20 words).
         self.buf.bind(alloc_slow);
         self.buf.stp_pre(19, 20, 31, -16);
         self.buf.mov_reg(19, 9); // x19 = aligned_size
-        self.buf.add_imm64(9, 19, 64); // need room for 64-byte free-list table at chunk tail
+        self.buf.add_imm64(9, 19, 256); // need room for 256-byte free-list table at chunk tail
         self.buf.movz(20, 0x0020, 1); // x20 = 0x20_0000 (2 MiB)
         self.buf.cmp_reg(true, 9, 20);
-        self.buf.csel(true, 20, 9, 20, Cond::Hi); // x20 = max(aligned_size + 64, 2 MiB)
+        self.buf.csel(true, 20, 9, 20, Cond::Hi); // x20 = max(aligned_size + 256, 2 MiB)
         // mmap(addr=0, len=x20, prot=3 (R|W), flags=MAP_PRIVATE|MAP_ANON, fd=-1, offset=0)
         self.buf.mov_reg(1, 20); // x1 = chunk_size
         self.buf.movz(0, 0, 0); // x0 = NULL
@@ -4894,10 +5038,10 @@ impl<'a> AArch64Emitter<'a> {
         }
         self.buf.add_reg(true, 27, 0, 19); // arena_cur = base + aligned_size
         self.buf.add_reg(true, 9, 0, 20); // raw_end = base + chunk_size
-        self.buf.sub_imm64(9, 9, 64); // new_end = raw_end - 64 (OS-zeroed free-list table!)
+        self.buf.sub_imm64(9, 9, 256); // new_end = raw_end - 256 (OS-zeroed free-list table!)
         let fl_copy_done = self.buf.new_label();
         self.buf.cbz(true, 28, fl_copy_done);
-        for slot in 0..8u32 {
+        for slot in 0..32u32 {
             self.buf.ldr_uoff64(10, 28, slot * 8);
             self.buf.str_uoff64(10, 9, slot * 8);
         }
@@ -5307,6 +5451,203 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.ldp_post(29, 30, 31, 16);
         self.buf.ret();
 
+        // _em_alloc_array(x0 = u64 len) -> x0 = Array[A] ([rc=1@-8, u64 len@0, elem_0@8..])
+        // Pops from power-of-2 slab free-list `[x28 + (12 + k)*8]` when available; else bumps!
+        self.buf.bind(self.alloc_array_helper);
+        self.buf.stp_pre(29, 30, 31, -16);
+        self.buf.stp_pre(19, 20, 31, -16);
+        self.buf.mov_reg(19, 0); // x19 = len
+        self.buf.add_imm64(9, 19, 1); // x9 = need = len + 1
+        self.buf.movz(10, 2, 0); // x10 = cap = 2 words
+        self.buf.movz(11, 12, 0); // x11 = slot_idx (12..32)
+        let aa_lp = self.buf.new_label();
+        let aa_found = self.buf.new_label();
+        let aa_bump = self.buf.new_label();
+        self.buf.bind(aa_lp);
+        self.buf.cmp_reg(true, 10, 9);
+        self.buf.b_cond(Cond::Cs, aa_found); // cap >= need
+        self.buf.lsl_imm64(10, 10, 1);
+        self.buf.add_imm64(11, 11, 1);
+        self.buf.cmp_imm(true, 11, 32);
+        self.buf.b_cond(Cond::Lt, aa_lp);
+        // Huge array (> 2^20 words): not pooled, allocate exact `(need + 1) * 8`.
+        self.buf.mov_reg(10, 9);
+        self.buf.b(aa_bump);
+
+        self.buf.bind(aa_found);
+        self.buf.cbz(true, 28, aa_bump);
+        self.buf.ldr_reg_lsl3(0, 28, 11);
+        self.buf.cbz(true, 0, aa_bump);
+        self.buf.ldr_uoff64(9, 0, 0); // next_free
+        self.buf.str_reg_lsl3(9, 28, 11);
+        self.buf.movz(9, 1, 0);
+        self.buf.stur64(9, 0, -8); // rc = 1
+        self.buf.str_uoff64(19, 0, 0); // len
+        self.buf.ldp_post(19, 20, 31, 16);
+        self.buf.ldp_post(29, 30, 31, 16);
+        self.buf.ret();
+
+        self.buf.bind(aa_bump);
+        self.buf.add_imm64(0, 10, 1); // [rc, cap words...]
+        self.buf.lsl_imm64(0, 0, 3);
+        self.buf.bl(self.alloc_helper);
+        self.buf.movz(9, 1, 0);
+        self.buf.str_uoff64(9, 0, 0); // rc = 1
+        self.buf.add_imm64(0, 0, 8); // arr_ptr
+        self.buf.str_uoff64(19, 0, 0); // len
+        self.buf.ldp_post(19, 20, 31, 16);
+        self.buf.ldp_post(29, 30, 31, 16);
+        self.buf.ret();
+
+        // _em_recycle_array(x9 = arr_ptr with rc == 1) — SCRATCH-ONLY (x9, x10, x11, x17), leaf-safe!
+        self.buf.bind(self.recycle_array_helper);
+        let ra_done = self.buf.new_label();
+        let ra_lp = self.buf.new_label();
+        let ra_found = self.buf.new_label();
+        self.buf.cbz(true, 28, ra_done);
+        self.buf.ldr_uoff64(10, 9, 0); // len
+        self.buf.add_imm64(10, 10, 1); // need = len + 1
+        self.buf.movz(11, 2, 0); // cap = 2
+        self.buf.movz(17, 12, 0); // slot = 12
+        self.buf.bind(ra_lp);
+        self.buf.cmp_reg(true, 11, 10);
+        self.buf.b_cond(Cond::Cs, ra_found);
+        self.buf.lsl_imm64(11, 11, 1);
+        self.buf.add_imm64(17, 17, 1);
+        self.buf.cmp_imm(true, 17, 32);
+        self.buf.b_cond(Cond::Lt, ra_lp);
+        self.buf.ret();
+        self.buf.bind(ra_found);
+        self.buf.ldr_reg_lsl3(10, 28, 17);
+        self.buf.str_uoff64(10, 9, 0);
+        self.buf.str_reg_lsl3(9, 28, 17);
+        self.buf.bind(ra_done);
+        self.buf.ret();
+
+        // _em_drop_list(x9 = list_ptr) — SCRATCH-ONLY (x9, x10, x11), iterative O(1) stack, leaf-safe!
+        self.buf.bind(self.drop_list_helper);
+        let dl_done = self.buf.new_label();
+        let dl_dec = self.buf.new_label();
+        let dl_next_only = self.buf.new_label();
+        self.buf.cbz(true, 9, dl_done);
+        self.buf.ldur64(10, 9, -8); // rc
+        self.buf.cmp_imm(true, 10, 0);
+        self.buf.b_cond(Cond::Le, dl_done); // rc == 0 (immortal) or rc < 0 (sticky-pinned)
+        self.buf.cmp_imm(true, 10, 1);
+        self.buf.b_cond(Cond::Ne, dl_dec);
+        self.buf.ldr_uoff64(11, 9, 8); // tail
+        self.buf.cbz(true, 28, dl_next_only);
+        self.buf.ldr_uoff64(10, 28, 8); // slot 1 (2-word cons cell)
+        self.buf.str_uoff64(10, 9, 0);
+        self.buf.str_uoff64(9, 28, 8);
+        self.buf.bind(dl_next_only);
+        self.buf.mov_reg(9, 11);
+        self.buf.b(self.drop_list_helper);
+        self.buf.bind(dl_dec);
+        self.buf.sub_imm64(10, 10, 1);
+        self.buf.stur64(10, 9, -8);
+        self.buf.bind(dl_done);
+        self.buf.ret();
+
+        // _em_drop_list_block(x9 = list_ptr, x17 = elem_slot_idx) — leaf-safe (preserves x12/x13)!
+        // Drops each `Block` element onto `[x28 + x17*8]` when rc==1 and recycles every cons cell.
+        self.buf.bind(self.drop_list_block_helper);
+        let dlb_done = self.buf.new_label();
+        let dlb_lp = self.buf.new_label();
+        let dlb_dec = self.buf.new_label();
+        let dlb_ret = self.buf.new_label();
+        let dlb_elem_done = self.buf.new_label();
+        let dlb_elem_dec = self.buf.new_label();
+        let dlb_next_only = self.buf.new_label();
+        self.buf.cbz(true, 9, dlb_done);
+        self.buf.stp_pre(12, 13, 31, -16);
+        self.buf.mov_reg(12, 9);
+        self.buf.bind(dlb_lp);
+        self.buf.cbz(true, 12, dlb_ret);
+        self.buf.ldur64(10, 12, -8);
+        self.buf.cmp_imm(true, 10, 0);
+        self.buf.b_cond(Cond::Le, dlb_ret);
+        self.buf.cmp_imm(true, 10, 1);
+        self.buf.b_cond(Cond::Ne, dlb_dec);
+        self.buf.ldr_uoff64(9, 12, 0); // head = Block elem
+        self.buf.ldr_uoff64(13, 12, 8); // tail
+        // Drop head block onto `[x28 + x17*8]`
+        self.buf.cbz(true, 9, dlb_elem_done);
+        self.buf.ldur64(10, 9, -8);
+        self.buf.cmp_imm(true, 10, 0);
+        self.buf.b_cond(Cond::Le, dlb_elem_done);
+        self.buf.cmp_imm(true, 10, 1);
+        self.buf.b_cond(Cond::Ne, dlb_elem_dec);
+        self.buf.cbz(true, 28, dlb_elem_done);
+        self.buf.ldr_reg_lsl3(11, 28, 17);
+        self.buf.str_uoff64(11, 9, 0);
+        self.buf.str_reg_lsl3(9, 28, 17);
+        self.buf.b(dlb_elem_done);
+        self.buf.bind(dlb_elem_dec);
+        self.buf.sub_imm64(10, 10, 1);
+        self.buf.stur64(10, 9, -8);
+        self.buf.bind(dlb_elem_done);
+        // Recycle cons cell x12 onto slot 1
+        self.buf.cbz(true, 28, dlb_next_only);
+        self.buf.ldr_uoff64(10, 28, 8);
+        self.buf.str_uoff64(10, 12, 0);
+        self.buf.str_uoff64(12, 28, 8);
+        self.buf.bind(dlb_next_only);
+        self.buf.mov_reg(12, 13);
+        self.buf.b(dlb_lp);
+        self.buf.bind(dlb_dec);
+        self.buf.sub_imm64(10, 10, 1);
+        self.buf.stur64(10, 12, -8);
+        self.buf.bind(dlb_ret);
+        self.buf.ldp_post(12, 13, 31, 16);
+        self.buf.bind(dlb_done);
+        self.buf.ret();
+
+        // _em_drop_list_of_list(x9 = outer_list, x17 = inner_block_slot or -1) — leaf-safe!
+        self.buf.bind(self.drop_list_of_list_helper);
+        let dll_done = self.buf.new_label();
+        let dll_lp = self.buf.new_label();
+        let dll_dec = self.buf.new_label();
+        let dll_ret = self.buf.new_label();
+        let dll_plain = self.buf.new_label();
+        let dll_after_inner = self.buf.new_label();
+        let dll_next_only = self.buf.new_label();
+        self.buf.cbz(true, 9, dll_done);
+        self.buf.stp_pre(29, 30, 31, -16);
+        self.buf.stp_pre(12, 13, 31, -16);
+        self.buf.mov_reg(12, 9);
+        self.buf.bind(dll_lp);
+        self.buf.cbz(true, 12, dll_ret);
+        self.buf.ldur64(10, 12, -8);
+        self.buf.cmp_imm(true, 10, 0);
+        self.buf.b_cond(Cond::Le, dll_ret);
+        self.buf.cmp_imm(true, 10, 1);
+        self.buf.b_cond(Cond::Ne, dll_dec);
+        self.buf.ldr_uoff64(9, 12, 0); // head = inner list
+        self.buf.ldr_uoff64(13, 12, 8); // tail
+        self.buf.cmp_imm(true, 17, 32);
+        self.buf.b_cond(Cond::Cs, dll_plain); // unsigned >= 32 (e.g. u64::MAX) -> plain inner list
+        self.buf.bl(self.drop_list_block_helper);
+        self.buf.b(dll_after_inner);
+        self.buf.bind(dll_plain);
+        self.buf.bl(self.drop_list_helper);
+        self.buf.bind(dll_after_inner);
+        self.buf.cbz(true, 28, dll_next_only);
+        self.buf.ldr_uoff64(10, 28, 8);
+        self.buf.str_uoff64(10, 12, 0);
+        self.buf.str_uoff64(12, 28, 8);
+        self.buf.bind(dll_next_only);
+        self.buf.mov_reg(12, 13);
+        self.buf.b(dll_lp);
+        self.buf.bind(dll_dec);
+        self.buf.sub_imm64(10, 10, 1);
+        self.buf.stur64(10, 12, -8);
+        self.buf.bind(dll_ret);
+        self.buf.ldp_post(12, 13, 31, 16);
+        self.buf.ldp_post(29, 30, 31, 16);
+        self.buf.bind(dll_done);
+        self.buf.ret();
+
         // _em_array_from_list(x0 = List[A]) -> x0 = Array[A] ([rc@-8, u64 len@0, elem_0@8..])
         self.buf.bind(self.array_from_list_helper);
         self.buf.stp_pre(29, 30, 31, -16);
@@ -5322,13 +5663,8 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.ldr_uoff64(9, 9, 8);
         self.buf.b(afl_cnt);
         self.buf.bind(afl_cnt_done);
-        self.buf.add_imm64(0, 20, 2); // [rc, len, elems...]
-        self.buf.lsl_imm64(0, 0, 3);
-        self.buf.bl(self.alloc_helper);
-        self.buf.movz(9, 1, 0);
-        self.buf.str_uoff64(9, 0, 0); // rc = 1
-        self.buf.add_imm64(0, 0, 8); // arr_ptr -> [len, elems...]
-        self.buf.str_uoff64(20, 0, 0);
+        self.buf.mov_reg(0, 20);
+        self.buf.bl(self.alloc_array_helper);
         self.buf.mov_reg(9, 19);
         self.buf.movz(10, 1, 0);
         let afl_cp = self.buf.new_label();
@@ -5345,7 +5681,7 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.ldp_post(29, 30, 31, 16);
         self.buf.ret();
 
-        // _em_array_to_list(x0 = Array[A]) -> x0 = List[A]
+        // _em_array_to_list(x0 = Array[A]) -> x0 = List[A] (RC-tracked class-1 cons cells!)
         self.buf.bind(self.array_to_list_helper);
         self.buf.stp_pre(29, 30, 31, -16);
         self.buf.stp_pre(19, 20, 31, -16);
@@ -5357,8 +5693,7 @@ impl<'a> AArch64Emitter<'a> {
         let atl_done = self.buf.new_label();
         self.buf.bind(atl_lp);
         self.buf.cbz(true, 20, atl_done);
-        self.buf.movz(0, 16, 0);
-        self.buf.bl(self.alloc_helper);
+        self.emit_inline_alloc_block_rc(1, 0);
         self.buf.ldr_reg_lsl3(9, 19, 20);
         self.buf.str_uoff64(9, 0, 0);
         self.buf.str_uoff64(21, 0, 8);
@@ -5383,13 +5718,8 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.stp_pre(19, 20, 31, -16);
         self.buf.add_imm64(10, 1, 1);
         self.buf.ldr_reg_lsl3(19, 0, 10);
-        self.buf.movz(0, 24, 0); // [rc=1, tag=0, elem]
-        self.buf.bl(self.alloc_helper);
-        self.buf.movz(9, 1, 0);
-        self.buf.str_uoff64(9, 0, 0); // rc = 1
-        self.buf.add_imm64(0, 0, 8); // obj_ptr
-        self.buf.movz(9, 0, 0); // Some tag = 0
-        self.buf.str_uoff64(9, 0, 0);
+        self.emit_inline_alloc_block_rc(1, 0); // [rc=1, tag=0, elem] (recycled via slot 1!)
+        self.buf.str_uoff64(31, 0, 0); // Some tag = 0
         self.buf.str_uoff64(19, 0, 8);
         self.buf.ldp_post(19, 20, 31, 16);
         self.buf.ldp_post(29, 30, 31, 16);
@@ -5416,7 +5746,8 @@ impl<'a> AArch64Emitter<'a> {
 
         self.buf.bind(aset_slow);
         let aset_dec_skip = self.buf.new_label();
-        self.buf.cbz(true, 10, aset_dec_skip);
+        self.buf.cmp_imm(true, 10, 0);
+        self.buf.b_cond(Cond::Le, aset_dec_skip);
         self.buf.sub_imm64(10, 10, 1);
         self.buf.stur64(10, 0, -8);
         self.buf.bind(aset_dec_skip);
@@ -5427,13 +5758,9 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.mov_reg(20, 1); // index
         self.buf.mov_reg(21, 2); // value
         self.buf.ldr_uoff64(22, 19, 0); // len
-        self.buf.add_imm64(0, 22, 2); // [rc, len, elems...]
-        self.buf.lsl_imm64(0, 0, 3);
-        self.buf.bl(self.alloc_helper);
-        self.buf.movz(9, 1, 0);
-        self.buf.str_uoff64(9, 0, 0); // rc = 1
-        self.buf.add_imm64(0, 0, 8); // arr_ptr
-        self.buf.movz(10, 0, 0);
+        self.buf.mov_reg(0, 22);
+        self.buf.bl(self.alloc_array_helper);
+        self.buf.movz(10, 1, 0);
         let aset_cp = self.buf.new_label();
         let aset_cp_done = self.buf.new_label();
         self.buf.bind(aset_cp);
@@ -5486,13 +5813,8 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.b_cond(Cond::Ge, cnt_ok);
         self.buf.movz(22, 0, 0);
         self.buf.bind(cnt_ok);
-        self.buf.add_imm64(0, 22, 2);
-        self.buf.lsl_imm64(0, 0, 3);
-        self.buf.bl(self.alloc_helper);
-        self.buf.movz(9, 1, 0);
-        self.buf.str_uoff64(9, 0, 0);
-        self.buf.add_imm64(0, 0, 8);
-        self.buf.str_uoff64(22, 0, 0);
+        self.buf.mov_reg(0, 22);
+        self.buf.bl(self.alloc_array_helper);
         self.buf.movz(10, 0, 0);
         let sl_cp = self.buf.new_label();
         let sl_done = self.buf.new_label();
@@ -5529,13 +5851,8 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.ldr_uoff64(9, 9, 8);
         self.buf.b(ac_p1);
         self.buf.bind(ac_p1_done);
-        self.buf.add_imm64(0, 20, 2);
-        self.buf.lsl_imm64(0, 0, 3);
-        self.buf.bl(self.alloc_helper);
-        self.buf.movz(9, 1, 0);
-        self.buf.str_uoff64(9, 0, 0);
-        self.buf.add_imm64(0, 0, 8);
-        self.buf.str_uoff64(20, 0, 0);
+        self.buf.mov_reg(0, 20);
+        self.buf.bl(self.alloc_array_helper);
         self.buf.mov_reg(9, 19);
         self.buf.movz(10, 1, 0); // dst word idx
         let ac_outer = self.buf.new_label();
@@ -5578,13 +5895,9 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.b_cond(Cond::Ge, mr_ok);
         self.buf.movz(21, 0, 0);
         self.buf.bind(mr_ok);
-        self.buf.add_imm64(0, 21, 2);
-        self.buf.lsl_imm64(0, 0, 3);
-        self.buf.bl(self.alloc_helper);
-        self.buf.movz(9, 1, 0);
-        self.buf.str_uoff64(9, 0, 0);
-        self.buf.add_imm64(22, 0, 8); // out arr
-        self.buf.str_uoff64(21, 22, 0);
+        self.buf.mov_reg(0, 21);
+        self.buf.bl(self.alloc_array_helper);
+        self.buf.mov_reg(22, 0); // out arr
         self.buf.movz(23, 0, 0); // i = 0
         let mr_lp = self.buf.new_label();
         let mr_done = self.buf.new_label();
@@ -5613,8 +5926,19 @@ impl<'a> AArch64Emitter<'a> {
         matches!(self.m.core.ty(f.vars[v].ty), emela_core::Type::Array(_))
     }
 
+    fn is_list_var(&self, f: &Function, v: VarId) -> bool {
+        matches!(self.m.core.ty(f.vars[v].ty), emela_core::Type::List(_))
+    }
+
+    fn is_rc_tracked_type(&self, ty: emela_core::TypeId) -> bool {
+        matches!(
+            self.m.core.ty(ty),
+            emela_core::Type::Array(_) | emela_core::Type::List(_)
+        ) || rc_block_size_class(&self.m.core, ty).is_some()
+    }
+
     fn is_rc_tracked_var(&self, f: &Function, v: VarId) -> bool {
-        self.is_array_var(f, v) || block_rc_size_class(&self.m.core, f.vars[v].ty).is_some()
+        self.is_rc_tracked_type(f.vars[v].ty)
     }
 
     fn is_rc_tracked_operand(&self, f: &Function, op: &Operand) -> bool {
@@ -5629,40 +5953,81 @@ impl<'a> AArch64Emitter<'a> {
         let skip = self.buf.new_label();
         self.buf.cbz(true, r, skip);
         self.buf.ldur64(10, r, -8);
-        self.buf.cbz(true, 10, skip); // rc == 0 -> immortal static .rodata object
+        self.buf.cmp_imm(true, 10, 0);
+        self.buf.b_cond(Cond::Le, skip); // rc == 0 (immortal .rodata) or rc < 0 (sticky-pinned)
         self.buf.add_imm64(10, 10, 1);
         self.buf.stur64(10, r, -8);
         self.buf.bind(skip);
     }
 
     fn emit_rc_drop(&mut self, f: &Function, ctx: &FnCtx, v: VarId) {
+        if self.is_list_var(f, v) {
+            self.load_var(ctx, v, 9);
+            match list_drop_mode(&self.m.core, f.vars[v].ty) {
+                ListDropMode::Plain => self.buf.bl(self.drop_list_helper),
+                ListDropMode::BlockElem(class) => {
+                    self.buf.movz(17, class as u16, 0);
+                    self.buf.bl(self.drop_list_block_helper);
+                }
+                ListDropMode::ListOfList(None) => {
+                    self.buf.movn(17, 0, 0); // x17 = u64::MAX -> plain inner list
+                    self.buf.bl(self.drop_list_of_list_helper);
+                }
+                ListDropMode::ListOfList(Some(class)) => {
+                    self.buf.movz(17, class as u16, 0);
+                    self.buf.bl(self.drop_list_of_list_helper);
+                }
+            }
+            return;
+        }
         if self.is_array_var(f, v) {
             let r = self.gpr_operand(ctx, &Operand::Var(v), 9);
             let skip = self.buf.new_label();
+            let dec_only = self.buf.new_label();
             self.buf.cbz(true, r, skip);
             self.buf.ldur64(10, r, -8);
-            self.buf.cbz(true, 10, skip);
+            self.buf.cmp_imm(true, 10, 0);
+            self.buf.b_cond(Cond::Le, skip);
+            self.buf.cmp_imm(true, 10, 1);
+            self.buf.b_cond(Cond::Ne, dec_only);
+            if r != 9 {
+                self.buf.mov_reg(9, r);
+            }
+            self.buf.bl(self.recycle_array_helper);
+            self.buf.b(skip);
+            self.buf.bind(dec_only);
             self.buf.sub_imm64(10, 10, 1);
             self.buf.stur64(10, r, -8);
             self.buf.bind(skip);
             return;
         }
-        let Some(class) = block_rc_size_class(&self.m.core, f.vars[v].ty) else {
+        let Some(class) = rc_block_size_class(&self.m.core, f.vars[v].ty) else {
             return;
         };
+        let shallow_fields = shallow_rc_fields(&self.m.core, f.vars[v].ty);
         let r = self.gpr_operand(ctx, &Operand::Var(v), 9);
         let skip = self.buf.new_label();
         let dec_only = self.buf.new_label();
         self.buf.cbz(true, r, skip);
         self.buf.ldur64(10, r, -8);
-        self.buf.cbz(true, 10, skip); // rc == 0 -> immortal static .rodata object
+        self.buf.cmp_imm(true, 10, 0);
+        self.buf.b_cond(Cond::Le, skip); // rc == 0 (immortal .rodata) or rc < 0 (sticky-pinned)
         self.buf.cmp_imm(true, 10, 1);
         self.buf.b_cond(Cond::Ne, dec_only);
-        // Last reference (rc == 1): recycle block onto L1-hot LIFO free-list `[x28 + class*8]`!
+        // Last reference (rc == 1): drop any shallow RC fields first, then recycle block!
+        let mut obj_r = r;
+        if let Some(fields) = &shallow_fields
+            && !fields.is_empty()
+        {
+            // Stash object pointer in x16 (preserved across all scratch-only drop helpers!).
+            self.buf.mov_reg(16, r);
+            obj_r = 16;
+            self.emit_drop_shallow_fields_x16(fields);
+        }
         self.buf.cbz(true, 28, skip);
         self.buf.ldr_uoff64(10, 28, (class * 8) as u32);
-        self.buf.str_uoff64(10, r, 0);
-        self.buf.str_uoff64(r, 28, (class * 8) as u32);
+        self.buf.str_uoff64(10, obj_r, 0);
+        self.buf.str_uoff64(obj_r, 28, (class * 8) as u32);
         self.buf.b(skip);
         self.buf.bind(dec_only);
         self.buf.sub_imm64(10, 10, 1);
@@ -5670,14 +6035,75 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.bind(skip);
     }
 
-    /// Marks an RC-tracked pointer (Array or Block-RC record/tuple) stored inside an untracked
-    /// container/closure as sticky-shared (`0x4000_0000`) so it is never mutated or freed early.
+    /// Drops 1-level RC fields of the object in `x16` (preserving `x16` and all non-scratch regs).
+    fn emit_drop_shallow_fields_x16(&mut self, fields: &[(u32, ShallowDropField)]) {
+        for &(off, kind) in fields {
+            self.buf.ldr_uoff64(9, 16, off);
+            match kind {
+                ShallowDropField::List(ListDropMode::Plain) => {
+                    self.buf.bl(self.drop_list_helper);
+                }
+                ShallowDropField::List(ListDropMode::BlockElem(c)) => {
+                    self.buf.movz(17, c as u16, 0);
+                    self.buf.bl(self.drop_list_block_helper);
+                }
+                ShallowDropField::List(ListDropMode::ListOfList(None)) => {
+                    self.buf.movn(17, 0, 0);
+                    self.buf.bl(self.drop_list_of_list_helper);
+                }
+                ShallowDropField::List(ListDropMode::ListOfList(Some(c))) => {
+                    self.buf.movz(17, c as u16, 0);
+                    self.buf.bl(self.drop_list_of_list_helper);
+                }
+                ShallowDropField::Array => {
+                    let f_skip = self.buf.new_label();
+                    let f_dec = self.buf.new_label();
+                    self.buf.cbz(true, 9, f_skip);
+                    self.buf.ldur64(10, 9, -8);
+                    self.buf.cmp_imm(true, 10, 0);
+                    self.buf.b_cond(Cond::Le, f_skip);
+                    self.buf.cmp_imm(true, 10, 1);
+                    self.buf.b_cond(Cond::Ne, f_dec);
+                    self.buf.bl(self.recycle_array_helper);
+                    self.buf.b(f_skip);
+                    self.buf.bind(f_dec);
+                    self.buf.sub_imm64(10, 10, 1);
+                    self.buf.stur64(10, 9, -8);
+                    self.buf.bind(f_skip);
+                }
+                ShallowDropField::Block(c) => {
+                    let f_skip = self.buf.new_label();
+                    let f_dec = self.buf.new_label();
+                    self.buf.cbz(true, 9, f_skip);
+                    self.buf.ldur64(10, 9, -8);
+                    self.buf.cmp_imm(true, 10, 0);
+                    self.buf.b_cond(Cond::Le, f_skip);
+                    self.buf.cmp_imm(true, 10, 1);
+                    self.buf.b_cond(Cond::Ne, f_dec);
+                    self.buf.cbz(true, 28, f_skip);
+                    self.buf.ldr_uoff64(10, 28, (c * 8) as u32);
+                    self.buf.str_uoff64(10, 9, 0);
+                    self.buf.str_uoff64(9, 28, (c * 8) as u32);
+                    self.buf.b(f_skip);
+                    self.buf.bind(f_dec);
+                    self.buf.sub_imm64(10, 10, 1);
+                    self.buf.stur64(10, 9, -8);
+                    self.buf.bind(f_skip);
+                }
+            }
+        }
+    }
+
+    /// Marks an RC-tracked pointer stored inside an untracked container/closure as immortal
+    /// sticky-shared (`i64::MIN = 0x8000_0000_0000_0000`, `< 0` signed) so it is never mutated,
+    /// decremented, eroded, or freed early even across billions of long-running server requests!
     fn emit_pin_rc_shared_reg(&mut self, reg: u32) {
         let skip = self.buf.new_label();
         self.buf.cbz(true, reg, skip);
         self.buf.ldur64(10, reg, -8);
-        self.buf.cbz(true, 10, skip); // rc == 0 -> static .rodata (already immortal, read-only!)
-        self.buf.load_imm64(10, 0x4000_0000);
+        self.buf.cmp_imm(true, 10, 0);
+        self.buf.b_cond(Cond::Le, skip); // rc == 0 (.rodata) or already sticky-pinned (< 0)
+        self.buf.movz(10, 0x8000, 3); // x10 = 0x8000_0000_0000_0000 (i64::MIN, single insn!)
         self.buf.stur64(10, reg, -8);
         self.buf.bind(skip);
     }
@@ -7049,7 +7475,8 @@ impl<'a> AArch64Emitter<'a> {
                 self.buf.ldur64(10, 11, -8);
                 self.buf.cmp_imm(true, 10, 1);
                 self.buf.b_cond(Cond::Eq, init_fields);
-                self.buf.cbz(true, 10, slow_alloc);
+                self.buf.cmp_imm(true, 10, 0);
+                self.buf.b_cond(Cond::Le, slow_alloc);
                 self.buf.sub_imm64(10, 10, 1);
                 self.buf.stur64(10, 11, -8);
                 self.buf.bind(slow_alloc);
@@ -7894,22 +8321,12 @@ impl<'a> AArch64Emitter<'a> {
                 if let Some(fb) = ctx.fused_builder.clone()
                     && fb.loop_body == *body
                 {
-                    // Allocate `(max(0, limit) + 2) * 8` array once (`[rc=1, len=n, elems...]`)!
-                    self.load_operand(ctx, &fb.limit, 9);
-                    self.buf.sxtw(9, 9);
-                    self.buf.cmp_imm(true, 9, 0);
-                    self.buf.csel(true, 9, 31, 9, Cond::Lt); // x9 = max(0, limit) (x31=XZR!)
-                    self.buf.add_imm64(0, 9, 2);
-                    self.buf.lsl_imm64(0, 0, 3);
-                    self.buf.bl(self.alloc_helper);
-                    self.buf.movz(9, 1, 0);
-                    self.buf.str_uoff64(9, 0, 0); // rc = 1
-                    self.buf.add_imm64(0, 0, 8); // arr_ptr
-                    self.load_operand(ctx, &fb.limit, 9);
-                    self.buf.sxtw(9, 9);
-                    self.buf.cmp_imm(true, 9, 0);
-                    self.buf.csel(true, 9, 31, 9, Cond::Lt);
-                    self.buf.str_uoff64(9, 0, 0); // arr.len = max(0, limit)
+                    // Allocate power-of-2 pooled array once (`[rc=1, len=n, elems...]`)!
+                    self.load_operand(ctx, &fb.limit, 0);
+                    self.buf.sxtw(0, 0);
+                    self.buf.cmp_imm(true, 0, 0);
+                    self.buf.csel(true, 0, 31, 0, Cond::Lt); // x0 = max(0, limit)
+                    self.buf.bl(self.alloc_array_helper);
                     self.store_var(ctx, fb.acc, 0);
                 }
                 if let Some(gl) = match_guarded_array_loop(f, vars, *body, &ctx.use_counts) {
@@ -8620,11 +9037,21 @@ impl<'a> AArch64Emitter<'a> {
                         self.store_var(ctx, d, 9);
                     } else {
                         // Heap enum/record object: [u64 tag, field_0, field_1, ...]
+                        let shallow = shallow_rc_fields(&self.m.core, f.vars[d].ty);
                         if let Some(old_v) = reuse_var {
-                            // Perceus static constructor reuse (`LirRules::reuse`): overwrite old
-                            // uniquely-owned block in place (zero allocation, zero free-list touch!).
+                            // Perceus static constructor reuse (`LirRules::reuse`): release old
+                            // shallow RC fields using `old_v`'s exact type before overwriting!
+                            debug_assert_eq!(f.vars[old_v].ty, f.vars[d].ty);
                             self.load_var(ctx, old_v, 11);
-                        } else if let Some(class) = block_rc_size_class(&self.m.core, f.vars[d].ty)
+                            if let Some(old_fields) =
+                                shallow_rc_fields(&self.m.core, f.vars[old_v].ty)
+                                && !old_fields.is_empty()
+                            {
+                                self.buf.mov_reg(16, 11);
+                                self.emit_drop_shallow_fields_x16(&old_fields);
+                                self.buf.mov_reg(11, 16);
+                            }
+                        } else if let Some(class) = rc_block_size_class(&self.m.core, f.vars[d].ty)
                         {
                             self.emit_inline_alloc_block_rc(class, 11);
                         } else {
@@ -8638,8 +9065,9 @@ impl<'a> AArch64Emitter<'a> {
                             self.buf.load_imm64(9, ctor.variant as u64);
                             self.buf.str_uoff64(9, 11, 0);
                         }
+                        let pin_fields = shallow.is_none();
                         for (i, arg) in args.iter().enumerate() {
-                            if self.is_rc_tracked_operand(f, arg) {
+                            if pin_fields && self.is_rc_tracked_operand(f, arg) {
                                 self.load_operand(ctx, arg, 9);
                                 self.emit_pin_rc_shared_reg(9);
                                 let obj_r = self.gpr_operand(ctx, &Operand::Var(d), 10);
@@ -8688,16 +9116,17 @@ impl<'a> AArch64Emitter<'a> {
                         self.buf.movz(9, 0, 0);
                         self.store_var(ctx, d, 9);
                     } else {
-                        if let Some(class) = block_rc_size_class(&self.m.core, f.vars[d].ty) {
+                        if let Some(class) = rc_block_size_class(&self.m.core, f.vars[d].ty) {
                             self.emit_inline_alloc_block_rc(class, 11);
                         } else {
                             let bytes = (elems.len() * 8) as u32;
                             self.emit_inline_alloc(bytes, 11);
                         }
                         self.store_var(ctx, d, 11);
+                        let pin_fields = shallow_rc_fields(&self.m.core, f.vars[d].ty).is_none();
                         for (i, elem) in elems.iter().enumerate() {
                             self.load_operand(ctx, elem, 9);
-                            if self.is_rc_tracked_operand(f, elem) {
+                            if pin_fields && self.is_rc_tracked_operand(f, elem) {
                                 self.emit_pin_rc_shared_reg(9);
                             }
                             let obj_r = self.gpr_operand(ctx, &Operand::Var(d), 10);
@@ -8739,10 +9168,14 @@ impl<'a> AArch64Emitter<'a> {
                         self.buf.movz(9, 0, 0);
                     }
                     self.store_var(ctx, d, 9);
+                    let pin_elems = matches!(
+                        list_drop_mode(&self.m.core, f.vars[d].ty),
+                        ListDropMode::Plain
+                    );
                     for elem in elems.iter().rev() {
-                        self.emit_inline_alloc(16, 11);
+                        self.emit_inline_alloc_block_rc(1, 11);
                         self.load_operand(ctx, elem, 9);
-                        if self.is_rc_tracked_operand(f, elem) {
+                        if pin_elems && self.is_rc_tracked_operand(f, elem) {
                             self.emit_pin_rc_shared_reg(9);
                         }
                         self.load_var(ctx, d, 10);
@@ -9412,6 +9845,24 @@ impl<'a> AArch64Emitter<'a> {
                 self.load_operand(ctx, &args[0], 0);
                 self.buf.bl(self.array_from_list_helper);
                 if let Some(d) = dst {
+                    if let emela_core::Type::Array(inner) = self.m.core.ty(f.vars[d].ty)
+                        && self.is_rc_tracked_type(*inner)
+                    {
+                        // Pin RC-tracked elements copied from List so dropping the List never frees them!
+                        // Uses scratch-only regs (x9, x10, x11, x16) so x12..=x15 locals stay intact!
+                        self.buf.ldr_uoff64(11, 0, 0); // len
+                        self.buf.movz(16, 1, 0);
+                        let pin_lp = self.buf.new_label();
+                        let pin_done = self.buf.new_label();
+                        self.buf.bind(pin_lp);
+                        self.buf.cmp_reg(true, 16, 11);
+                        self.buf.b_cond(Cond::Gt, pin_done);
+                        self.buf.ldr_reg_lsl3(9, 0, 16);
+                        self.emit_pin_rc_shared_reg(9);
+                        self.buf.add_imm64(16, 16, 1);
+                        self.buf.b(pin_lp);
+                        self.buf.bind(pin_done);
+                    }
                     self.store_var(ctx, d, 0);
                 }
             }
@@ -9567,21 +10018,20 @@ impl<'a> AArch64Emitter<'a> {
                 self.buf.bl(self.array_map_range_helper);
                 if let Some(d) = dst {
                     if let emela_core::Type::Array(inner) = self.m.core.ty(f.vars[d].ty)
-                        && (matches!(self.m.core.ty(*inner), emela_core::Type::Array(_))
-                            || block_rc_size_class(&self.m.core, *inner).is_some())
+                        && self.is_rc_tracked_type(*inner)
                     {
                         // Array of tracked RC elements (`Array[Array[_]]` / `Array[Point]`):
-                        // pin each element as sticky-shared so Array never dangles!
+                        // pin each element as sticky-shared using scratch-only regs (x9, x10, x11, x16)!
                         self.buf.ldr_uoff64(11, 0, 0); // len
-                        self.buf.movz(12, 1, 0);
+                        self.buf.movz(16, 1, 0);
                         let pin_lp = self.buf.new_label();
                         let pin_done = self.buf.new_label();
                         self.buf.bind(pin_lp);
-                        self.buf.cmp_reg(true, 12, 11);
+                        self.buf.cmp_reg(true, 16, 11);
                         self.buf.b_cond(Cond::Gt, pin_done);
-                        self.buf.ldr_reg_lsl3(9, 0, 12);
+                        self.buf.ldr_reg_lsl3(9, 0, 16);
                         self.emit_pin_rc_shared_reg(9);
-                        self.buf.add_imm64(12, 12, 1);
+                        self.buf.add_imm64(16, 16, 1);
                         self.buf.b(pin_lp);
                         self.buf.bind(pin_done);
                     }
