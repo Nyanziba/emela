@@ -551,7 +551,7 @@ impl X86_64Buf {
             .push(0xC0 | (((dst as u8) & 7) << 3) | ((dst as u8) & 7));
     }
 
-    // ---- SSE2 Scalar Float64 (xmm0..xmm7) ----
+    // ---- SSE2 Scalar Float64 (xmm0..xmm15) ----
 
     /// `movq xmm, r64` (`66 REX.W 0F 6E /r`).
     pub fn movq_xmm_r64(&mut self, xmm: u8, src: Reg) {
@@ -569,17 +569,21 @@ impl X86_64Buf {
         self.bytes.push(0xC0 | ((xmm & 7) << 3) | ((dst as u8) & 7));
     }
 
-    /// `movapd dst_xmm, src_xmm` (`66 0F 28 /r`, `xmm0..xmm7`): 128-bit move avoids SSE2
+    /// `movapd dst_xmm, src_xmm` (`66 [REX] 0F 28 /r`, `xmm0..xmm15`): 128-bit move avoids SSE2
     /// `movsd reg, reg` partial-register false dependency stalls on Intel & AMD CPUs!
     pub fn movapd_rr(&mut self, dst: u8, src: u8) {
+        self.bytes.push(0x66);
+        self.emit_rex_if_needed(false, dst, 0, src);
         self.bytes
-            .extend_from_slice(&[0x66, 0x0F, 0x28, 0xC0 | ((dst & 7) << 3) | (src & 7)]);
+            .extend_from_slice(&[0x0F, 0x28, 0xC0 | ((dst & 7) << 3) | (src & 7)]);
     }
 
-    /// `movsd dst_xmm, qword ptr [rip + rel32]` targeting a `.rodata` f64 literal (`xmm0..xmm7`).
+    /// `movsd dst_xmm, qword ptr [rip + rel32]` targeting a `.rodata` f64 literal (`xmm0..xmm15`).
     pub fn movsd_rip_label(&mut self, dst: u8, target: Label) {
+        self.bytes.push(0xF2);
+        self.emit_rex_if_needed(false, dst, 0, 0);
         self.bytes
-            .extend_from_slice(&[0xF2, 0x0F, 0x10, ((dst & 7) << 3) | 0x05]);
+            .extend_from_slice(&[0x0F, 0x10, ((dst & 7) << 3) | 0x05]);
         let patch_off = self.bytes.len();
         self.bytes.extend_from_slice(&0i32.to_le_bytes());
         let next_ip = self.bytes.len();
@@ -590,7 +594,7 @@ impl X86_64Buf {
         });
     }
 
-    /// `movsd dst_xmm, qword ptr [base + disp32]` (`xmm0..xmm7`).
+    /// `movsd dst_xmm, qword ptr [base + disp32]` (`xmm0..xmm15`).
     pub fn movsd_rm_disp32(&mut self, dst: u8, base: Reg, disp32: i32) {
         self.bytes.push(0xF2);
         self.emit_rex_if_needed(false, dst, 0, base as u8);
@@ -598,7 +602,7 @@ impl X86_64Buf {
         self.emit_modrm_disp32(dst, base, disp32);
     }
 
-    /// `movsd qword ptr [base + disp32], src_xmm` (`xmm0..xmm7`).
+    /// `movsd qword ptr [base + disp32], src_xmm` (`xmm0..xmm15`).
     pub fn movsd_mr_disp32(&mut self, base: Reg, disp32: i32, src: u8) {
         self.bytes.push(0xF2);
         self.emit_rex_if_needed(false, src, 0, base as u8);
@@ -606,7 +610,7 @@ impl X86_64Buf {
         self.emit_modrm_disp32(src, base, disp32);
     }
 
-    /// `movsd dst_xmm, qword ptr [base + idx*8 + disp8]` (`idx != Rsp`, `xmm0..xmm7`, any base).
+    /// `movsd dst_xmm, qword ptr [base + idx*8 + disp8]` (`idx != Rsp`, `xmm0..xmm15`, any base).
     pub fn movsd_rm_indexed8_disp8(&mut self, dst: u8, base: Reg, idx: Reg, disp8: i8) {
         debug_assert!(idx != Reg::Rsp);
         self.bytes.push(0xF2);
@@ -619,28 +623,38 @@ impl X86_64Buf {
     }
 
     pub fn addsd(&mut self, dst: u8, src: u8) {
+        self.bytes.push(0xF2);
+        self.emit_rex_if_needed(false, dst, 0, src);
         self.bytes
-            .extend_from_slice(&[0xF2, 0x0F, 0x58, 0xC0 | ((dst & 7) << 3) | (src & 7)]);
+            .extend_from_slice(&[0x0F, 0x58, 0xC0 | ((dst & 7) << 3) | (src & 7)]);
     }
 
     pub fn subsd(&mut self, dst: u8, src: u8) {
+        self.bytes.push(0xF2);
+        self.emit_rex_if_needed(false, dst, 0, src);
         self.bytes
-            .extend_from_slice(&[0xF2, 0x0F, 0x5C, 0xC0 | ((dst & 7) << 3) | (src & 7)]);
+            .extend_from_slice(&[0x0F, 0x5C, 0xC0 | ((dst & 7) << 3) | (src & 7)]);
     }
 
     pub fn mulsd(&mut self, dst: u8, src: u8) {
+        self.bytes.push(0xF2);
+        self.emit_rex_if_needed(false, dst, 0, src);
         self.bytes
-            .extend_from_slice(&[0xF2, 0x0F, 0x59, 0xC0 | ((dst & 7) << 3) | (src & 7)]);
+            .extend_from_slice(&[0x0F, 0x59, 0xC0 | ((dst & 7) << 3) | (src & 7)]);
     }
 
     pub fn divsd(&mut self, dst: u8, src: u8) {
+        self.bytes.push(0xF2);
+        self.emit_rex_if_needed(false, dst, 0, src);
         self.bytes
-            .extend_from_slice(&[0xF2, 0x0F, 0x5E, 0xC0 | ((dst & 7) << 3) | (src & 7)]);
+            .extend_from_slice(&[0x0F, 0x5E, 0xC0 | ((dst & 7) << 3) | (src & 7)]);
     }
 
     pub fn ucomisd(&mut self, a: u8, b: u8) {
+        self.bytes.push(0x66);
+        self.emit_rex_if_needed(false, a, 0, b);
         self.bytes
-            .extend_from_slice(&[0x66, 0x0F, 0x2E, 0xC0 | ((a & 7) << 3) | (b & 7)]);
+            .extend_from_slice(&[0x0F, 0x2E, 0xC0 | ((a & 7) << 3) | (b & 7)]);
     }
 
     /// `cvtsi2sd xmm, r64` (if `is64`) or `r32`.

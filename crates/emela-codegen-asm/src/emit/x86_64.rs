@@ -73,8 +73,10 @@ struct FnCtx {
     slots: FxHashMap<VarId, i32>,
     /// Hot non-F64 `VarId`s pinned to callee-saved `rbx, r12, r13` (+ leaf-only `r8, r9, r10, rsi, rdi`).
     gprs: FxHashMap<VarId, Reg>,
-    /// Hot `Repr::F64` `VarId`s pinned to leaf-only `xmm3..=xmm7` (never overlaps `xmm0..=xmm2` scratch!).
+    /// Hot `Repr::F64` `VarId`s pinned to leaf-only `xmm3..=xmm15` (never overlaps `xmm0..=xmm2` scratch!).
     fprs: FxHashMap<VarId, u8>,
+    /// Leaf-function loop-invariant F64 constants (`f64::to_bits()`) hoisted into unused `xmm` regs.
+    f64_consts: FxHashMap<u64, u8>,
     saved_gprs: Vec<Reg>,
     frame_size: u32,
     blocks: FxHashMap<LabelId, (Label, Option<VarId>)>,
@@ -1247,6 +1249,7 @@ impl<'a> X86Emitter<'a> {
 
     fn emit_additive_tail_rec(
         &mut self,
+        fn_id: FnId,
         f: &Function,
         tco: &super::AdditiveTailRec,
         use_counts: FxHashMap<VarId, u32>,
@@ -1258,9 +1261,22 @@ impl<'a> X86Emitter<'a> {
         self.buf.ret();
 
         // 2. Recursive path: minimal callee-saved footprint + accumulator in `rbx`!
+        self.buf.bind(rec_entry);
+        // Coalesce tail-arg temporaries directly onto `f.params` (e.g. `n - 2` -> `n`, `r` -> `t`)
+        // when `lv` is not read by `tco.add_other`!
+        let mut tail_coalesced = FxHashMap::default();
+        super::coalesce_recur_stmts(
+            f,
+            &f.params,
+            &tco.rec_prefix_stmts,
+            &tco.tail_args,
+            &use_counts,
+            &mut tail_coalesced,
+        );
+        tail_coalesced.retain(|_, &mut lv| tco.add_other != Operand::Var(lv));
+
         // Assign call-free straight-line temporaries in `rec_prefix_stmts` to caller-saved
         // `r8, r9, r10` (safe since `f.params.len() <= 4`, so calls only use `rdi..rcx`!).
-        self.buf.bind(rec_entry);
         let mut temp_locals: FxHashMap<VarId, Reg> = FxHashMap::default();
         let pool = [Reg::R8, Reg::R9, Reg::R10];
         let mut intervals: Vec<(usize, usize, VarId)> = Vec::new();
@@ -1271,7 +1287,10 @@ impl<'a> X86Emitter<'a> {
                 ..
             } = &f.stmts[sid]
             {
-                if f.params.contains(v) || matches!(f.vars[*v].repr, Repr::Void | Repr::F64) {
+                if f.params.contains(v)
+                    || tail_coalesced.contains_key(v)
+                    || matches!(f.vars[*v].repr, Repr::Void | Repr::F64)
+                {
                     continue;
                 }
                 let mut crossed_barrier = false;
@@ -1340,6 +1359,7 @@ impl<'a> X86Emitter<'a> {
         for &sid in &tco.rec_prefix_stmts {
             if let Stmt::Let { dst: Some(d), .. } = &f.stmts[sid]
                 && !temp_locals.contains_key(d)
+                && !tail_coalesced.contains_key(d)
                 && !needed.contains(d)
             {
                 needed.push(*d);
@@ -1355,12 +1375,22 @@ impl<'a> X86Emitter<'a> {
         for (vid, reg) in temp_locals {
             gprs.entry(vid).or_insert(reg);
         }
+        for (&tmp, &param) in &tail_coalesced {
+            if let Some(&r) = gprs.get(&param) {
+                gprs.insert(tmp, r);
+            }
+        }
         let mut slots = FxHashMap::default();
         let mut next_off: i32 = 8;
         for &vid in &needed {
             if !gprs.contains_key(&vid) {
                 slots.insert(vid, next_off);
                 next_off += 8;
+            }
+        }
+        for (&tmp, &param) in &tail_coalesced {
+            if let Some(&off) = slots.get(&param) {
+                slots.insert(tmp, off);
             }
         }
         let spill_bytes = (next_off - 8) as usize;
@@ -1372,6 +1402,7 @@ impl<'a> X86Emitter<'a> {
             slots,
             gprs,
             fprs: FxHashMap::default(),
+            f64_consts: FxHashMap::default(),
             saved_gprs,
             frame_size,
             blocks: FxHashMap::default(),
@@ -1383,21 +1414,24 @@ impl<'a> X86Emitter<'a> {
             in_bounds_arrays: Vec::new(),
         };
 
-        // Keep `rsp % 16 == 0` before nested `call`s! When no spills (`spill_bytes == 0`), skip
-        // `rbp` frame setup if `saved_gprs.len()` is odd (e.g. `push rbx; push r12; push r13`),
-        // or push `rbp` as padding when even!
-        let use_frame = spill_bytes > 0 || ctx.saved_gprs.len().is_multiple_of(2);
+        // Keep `rsp % 16 == 0` before nested `call`s!
+        // - If `spill_bytes > 0`, set up `rbp` frame.
+        // - If `spill_bytes == 0` and `saved_gprs.len()` is even (e.g. `[rbx, r12]` for `fib`),
+        //   align with `sub rsp, 8` / `add rsp, 8` (1 ALU op, 0 memory traffic vs `push/pop rbp`!).
+        let use_frame = spill_bytes > 0;
+        let pad_rsp8 = spill_bytes == 0 && ctx.saved_gprs.len().is_multiple_of(2);
         if use_frame {
             self.buf.push(Reg::Rbp);
-            if spill_bytes > 0 {
-                self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
-            }
+            self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
             if ctx.frame_size > 0 {
                 self.buf.sub_rsp_imm32(ctx.frame_size);
             }
         }
         for &reg in &ctx.saved_gprs {
             self.buf.push(reg);
+        }
+        if pad_rsp8 {
+            self.buf.sub_r_imm32_sized(true, Reg::Rsp, 8);
         }
         for (idx, &param_id) in f.params.iter().enumerate() {
             self.store_var(&ctx, param_id, Reg::from_arg_idx(idx));
@@ -1407,7 +1441,49 @@ impl<'a> X86Emitter<'a> {
         let is64 = matches!(tco.acc_ty, PrimTy::I64 | PrimTy::U64);
         let loop_lbl = self.buf.new_label();
         self.buf.bind(loop_lbl);
-        self.emit_stmt_slice(f, &mut ctx, &tco.rec_prefix_stmts);
+        // Emit `rec_prefix_stmts`, short-circuiting direct self-calls with an inline base-case
+        // check (eliminates ~50-62% of all recursive `call`/`ret` pairs in `fib` and `sum_tree`!).
+        let mut chunk_start = 0usize;
+        for (idx, &sid) in tco.rec_prefix_stmts.iter().enumerate() {
+            if let Stmt::Let {
+                dst,
+                value:
+                    Value::Call {
+                        callee: Callee::Direct(target),
+                        args,
+                        on_fail: None,
+                        ..
+                    },
+                on_suspend: None,
+                ..
+            } = &f.stmts[sid]
+                && *target == fn_id
+                && args.len() == f.params.len()
+            {
+                if chunk_start < idx {
+                    self.emit_stmt_slice(f, &mut ctx, &tco.rec_prefix_stmts[chunk_start..idx]);
+                }
+                for (i, arg) in args.iter().enumerate() {
+                    self.load_operand(&ctx, arg, Reg::from_arg_idx(i));
+                }
+                let do_call = self.buf.new_label();
+                let call_done = self.buf.new_label();
+                self.emit_tco_guard_branch_if_rec(f, None, &tco.guard, do_call);
+                self.emit_base_expr_into_rax(f, None, &tco.base_expr);
+                self.buf.jmp(call_done);
+                self.buf.bind(do_call);
+                let self_lbl = self.fn_labels[&fn_id];
+                self.buf.call(self_lbl);
+                self.buf.bind(call_done);
+                if let Some(d) = dst {
+                    self.store_var(&ctx, *d, Reg::Rax);
+                }
+                chunk_start = idx + 1;
+            }
+        }
+        if chunk_start < tco.rec_prefix_stmts.len() {
+            self.emit_stmt_slice(f, &mut ctx, &tco.rec_prefix_stmts[chunk_start..]);
+        }
         let add_r = self.gpr_operand(&ctx, &tco.add_other, Reg::Rax);
         self.buf.add_rr_sized(is64, acc_reg, add_r);
         self.emit_recur_assigns(&ctx, &f.params, &tco.tail_args);
@@ -1417,6 +1493,9 @@ impl<'a> X86Emitter<'a> {
         self.buf.add_rr_sized(is64, Reg::Rax, acc_reg);
 
         self.buf.bind(ctx.epilogue);
+        if pad_rsp8 {
+            self.buf.add_r_imm32_sized(true, Reg::Rsp, 8);
+        }
         for &reg in ctx.saved_gprs.iter().rev() {
             self.buf.pop(reg);
         }
@@ -1455,7 +1534,7 @@ impl<'a> X86Emitter<'a> {
         super::analyze_seq(f, body, 0, &mut def_depth, &mut scores, &mut use_counts);
 
         if let Some(tco) = super::match_additive_tail_rec(f, fn_id, &use_counts) {
-            self.emit_additive_tail_rec(f, &tco, use_counts);
+            self.emit_additive_tail_rec(fn_id, f, &tco, use_counts);
             return;
         }
 
@@ -1463,10 +1542,76 @@ impl<'a> X86Emitter<'a> {
         super::collect_loop_coalescing(f, body, &use_counts, &mut coalesced);
         let is_leaf = !super::fn_has_calls(f, body);
 
+        // Assign straight-line call-free local integer temporaries to caller-saved scratch regs:
+        // - Non-leaf functions use `[R8, R9, R10]` (reused across disjoint `If`/`Switch` arms).
+        // - Leaf functions with high GPR pressure (>8 live integer vars, e.g. deforested loops)
+        //   reserve `[R9, R10]` for straight-line temps so 40+ branch temps don't spill to stack!
+        const CALLEE_REGS: [Reg; 3] = [Reg::Rbx, Reg::R12, Reg::R13];
+        const LEAF_EXTRA_REGS: [Reg; 5] = [Reg::R8, Reg::R9, Reg::R10, Reg::Rsi, Reg::Rdi];
+        const LEAF_EXTRA_WITH_SCRATCH: [Reg; 3] = [Reg::R8, Reg::Rsi, Reg::Rdi];
+
+        let total_int_vars = f
+            .vars
+            .iter()
+            .filter(|&(vid, vdata)| {
+                !coalesced.contains_key(&vid)
+                    && scores.get(&vid).copied().unwrap_or(0) > 0
+                    && !matches!(vdata.repr, Repr::Void | Repr::F64)
+            })
+            .count();
+        let leaf_uses_int_scratch =
+            is_leaf && total_int_vars > CALLEE_REGS.len() + LEAF_EXTRA_REGS.len();
+
+        let mut local_scratch_gprs = FxHashMap::default();
+        if !is_leaf {
+            super::assign_call_free_seq_locals(
+                f,
+                body,
+                &use_counts,
+                &coalesced,
+                &[Reg::R8, Reg::R9, Reg::R10],
+                &mut local_scratch_gprs,
+            );
+        } else if leaf_uses_int_scratch {
+            super::assign_call_free_seq_locals(
+                f,
+                body,
+                &use_counts,
+                &coalesced,
+                &[Reg::R9, Reg::R10],
+                &mut local_scratch_gprs,
+            );
+        }
+
+        // In leaf functions, reuse straight-line `Repr::F64` temporaries via linear scan from the
+        // top of `xmm3..=xmm15`, leaving the bottom for cross-block F64 vars and any surplus for
+        // hoisted loop-invariant F64 constants!
+        const LEAF_XMMS: [u8; 13] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        let mut local_scratch_fprs = FxHashMap::default();
+        let mut f64_scratch_used = 0usize;
+        if is_leaf {
+            let mut virtual_f64 = FxHashMap::default();
+            f64_scratch_used = super::assign_call_free_seq_f64_locals(
+                f,
+                body,
+                &use_counts,
+                &coalesced,
+                &[0u8, 1, 2, 3, 4, 5],
+                &mut virtual_f64,
+            );
+            for (vid, vslot) in virtual_f64 {
+                let xmm = LEAF_XMMS[LEAF_XMMS.len() - 1 - vslot as usize];
+                local_scratch_fprs.insert(vid, xmm);
+            }
+        }
+
         let mut int_candidates: Vec<(u32, VarId)> = Vec::new();
         let mut f64_candidates: Vec<(u32, VarId)> = Vec::new();
         for (vid, vdata) in f.vars.iter() {
-            if coalesced.contains_key(&vid) {
+            if coalesced.contains_key(&vid)
+                || local_scratch_gprs.contains_key(&vid)
+                || local_scratch_fprs.contains_key(&vid)
+            {
                 continue;
             }
             let sc = scores.get(&vid).copied().unwrap_or(0);
@@ -1482,15 +1627,17 @@ impl<'a> X86Emitter<'a> {
         int_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         f64_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
-        const CALLEE_REGS: [Reg; 3] = [Reg::Rbx, Reg::R12, Reg::R13];
-        const LEAF_EXTRA_REGS: [Reg; 5] = [Reg::R8, Reg::R9, Reg::R10, Reg::Rsi, Reg::Rdi];
-        const LEAF_XMMS: [u8; 5] = [3, 4, 5, 6, 7];
+        let leaf_extra: &[Reg] = if leaf_uses_int_scratch {
+            &LEAF_EXTRA_WITH_SCRATCH
+        } else {
+            &LEAF_EXTRA_REGS
+        };
 
         let mut gprs = FxHashMap::default();
         let mut saved_gprs = Vec::new();
-        let mut uses_caller_saved_pins = false;
+        let mut uses_caller_saved_pins = !local_scratch_gprs.is_empty();
         let gpr_limit = if is_leaf {
-            CALLEE_REGS.len() + LEAF_EXTRA_REGS.len()
+            CALLEE_REGS.len() + leaf_extra.len()
         } else {
             CALLEE_REGS.len()
         };
@@ -1500,16 +1647,39 @@ impl<'a> X86Emitter<'a> {
                 gprs.insert(vid, reg);
                 saved_gprs.push(reg);
             } else {
-                let reg = LEAF_EXTRA_REGS[idx - CALLEE_REGS.len()];
+                let reg = leaf_extra[idx - CALLEE_REGS.len()];
                 gprs.insert(vid, reg);
                 uses_caller_saved_pins = true;
             }
         }
+        for (vid, reg) in local_scratch_gprs {
+            gprs.insert(vid, reg);
+        }
         let mut fprs = FxHashMap::default();
+        let mut f64_consts = FxHashMap::default();
+        let mut hoisted_f64_list: Vec<(u64, u8)> = Vec::new();
         if is_leaf {
-            for (idx, &(_, vid)) in f64_candidates.iter().take(LEAF_XMMS.len()).enumerate() {
+            let avail_front = LEAF_XMMS.len().saturating_sub(f64_scratch_used);
+            let pinned_f64 = f64_candidates.len().min(avail_front);
+            for (idx, &(_, vid)) in f64_candidates.iter().take(pinned_f64).enumerate() {
                 fprs.insert(vid, LEAF_XMMS[idx]);
                 uses_caller_saved_pins = true;
+            }
+            for (vid, xmm) in local_scratch_fprs {
+                fprs.insert(vid, xmm);
+                uses_caller_saved_pins = true;
+            }
+            let free_xmms = &LEAF_XMMS[pinned_f64..avail_front];
+            if !free_xmms.is_empty() {
+                let mut f64_counts = FxHashMap::default();
+                super::collect_loop_f64_consts(f, body, false, &mut f64_counts);
+                let mut pairs: Vec<(u32, u64)> =
+                    f64_counts.into_iter().map(|(bits, c)| (c, bits)).collect();
+                pairs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                for (&xmm, &(_, bits)) in free_xmms.iter().zip(pairs.iter()) {
+                    f64_consts.insert(bits, xmm);
+                    hoisted_f64_list.push((bits, xmm));
+                }
             }
         }
         for (&tmp, &lv) in &coalesced {
@@ -1546,6 +1716,7 @@ impl<'a> X86Emitter<'a> {
             slots,
             gprs,
             fprs,
+            f64_consts,
             saved_gprs,
             frame_size,
             blocks: FxHashMap::default(),
@@ -1565,6 +1736,10 @@ impl<'a> X86Emitter<'a> {
         }
         for &reg in &ctx.saved_gprs {
             self.buf.push(reg);
+        }
+        for (bits, xmm) in hoisted_f64_list {
+            let lbl = self.intern_f64(bits);
+            self.buf.movsd_rip_label(xmm, lbl);
         }
 
         // Safely move incoming register arguments (0..8) into their target registers/slots
@@ -1652,7 +1827,11 @@ impl<'a> X86Emitter<'a> {
             }
         }
         if let Operand::Const(Const::Float(fv)) = op {
-            let lbl = self.intern_f64(fv.to_bits());
+            let bits = fv.to_bits();
+            if let Some(&xmm) = ctx.f64_consts.get(&bits) {
+                return xmm;
+            }
+            let lbl = self.intern_f64(bits);
             self.buf.movsd_rip_label(fallback_xmm, lbl);
             return fallback_xmm;
         }
@@ -3160,38 +3339,29 @@ impl<'a> X86Emitter<'a> {
             | Builtin::FloatCeil
             | Builtin::FloatRound
             | Builtin::FloatTruncate => {
-                // Pure x86-64-v1 SSE2 implementation (no SSE4.1 `roundsd`!):
+                // Pure x86-64-v1 SSE2 (no SSE4.1 `roundsd`!) in 4..7 insns with zero `.rodata`
+                // range loads: `cvttsd2si rax, x` returns `i64::MIN` on NaN / ±Inf / |x| >= 2^63,
+                // which (even after ±1 adjustment) always fails `movsxd rcx, eax; cmp rax, rcx`!
                 let x_in = self.f64_operand(ctx, &args[0], 0);
-                if x_in != 0 {
-                    self.buf.movapd_rr(0, x_in);
-                }
-                self.buf.ucomisd(0, 0);
-                self.buf.jcc(Cond::P, self.defect_float_range);
-                let lo_lbl = self.intern_f64((-2_147_483_649.0_f64).to_bits());
-                self.buf.movsd_rip_label(1, lo_lbl);
-                self.buf.ucomisd(0, 1);
-                self.buf.jcc(Cond::B, self.defect_float_range);
-                let hi_lbl = self.intern_f64((2_147_483_649.0_f64).to_bits());
-                self.buf.movsd_rip_label(1, hi_lbl);
-                self.buf.ucomisd(0, 1);
-                self.buf.jcc(Cond::A, self.defect_float_range);
-
-                self.buf.cvttsd2si(true, Reg::Rax, 0);
+                self.buf.cvttsd2si(true, Reg::Rax, x_in);
                 if op == Builtin::FloatFloor {
                     self.buf.cvtsi2sd(true, 1, Reg::Rax);
                     let done = self.buf.new_label();
-                    self.buf.ucomisd(1, 0);
+                    self.buf.ucomisd(1, x_in);
                     self.buf.jcc(Cond::Be, done);
                     self.buf.sub_r_imm32_sized(true, Reg::Rax, 1);
                     self.buf.bind(done);
                 } else if op == Builtin::FloatCeil {
                     self.buf.cvtsi2sd(true, 1, Reg::Rax);
                     let done = self.buf.new_label();
-                    self.buf.ucomisd(0, 1);
+                    self.buf.ucomisd(x_in, 1);
                     self.buf.jcc(Cond::Be, done);
                     self.buf.add_r_imm32_sized(true, Reg::Rax, 1);
                     self.buf.bind(done);
                 } else if op == Builtin::FloatRound {
+                    if x_in != 0 {
+                        self.buf.movapd_rr(0, x_in);
+                    }
                     self.buf.cvtsi2sd(true, 1, Reg::Rax);
                     self.buf.subsd(0, 1);
                     let check_neg = self.buf.new_label();

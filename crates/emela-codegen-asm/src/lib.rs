@@ -17,6 +17,7 @@
 pub mod container;
 mod emit;
 pub mod isa;
+mod opt;
 pub mod platform;
 
 use emela_core::FnId;
@@ -157,6 +158,9 @@ pub fn compile_for_platform(
         && let Err(errors) = emela_lir::verify(&lir)
     {
         return Err(internal("the Heap IR verifier", errors));
+    }
+    if optimize {
+        opt::optimize_for_asm(&mut lir);
     }
 
     match platform {

@@ -857,19 +857,28 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
     x64.movq_xmm_r64(0, Reg::Rax);
     x64.movq_r64_xmm(Reg::R8, 1);
     x64.movapd_rr(3, 4);
+    x64.movapd_rr(12, 9);
     x64.movsd_rip_label(5, x64_target);
+    x64.movsd_rip_label(11, x64_target);
     x64.movsd_rm_disp32(5, Reg::Rbp, -0x120);
     x64.movsd_mr_disp32(Reg::Rbp, -0x120, 6);
     x64.movsd_rm_indexed8_disp8(3, Reg::R13, Reg::Rbx, 8);
+    x64.movsd_rm_indexed8_disp8(14, Reg::R13, Reg::Rbx, 8);
     x64.addsd(0, 1);
+    x64.addsd(10, 15);
     x64.subsd(0, 1);
+    x64.subsd(11, 13);
     x64.mulsd(0, 1);
+    x64.mulsd(14, 8);
     x64.divsd(0, 1);
+    x64.divsd(9, 12);
     x64.ucomisd(0, 1);
+    x64.ucomisd(15, 8);
     x64.cvtsi2sd(false, 0, Reg::Rax);
     x64.cvtsi2sd(true, 1, Reg::R8);
     x64.cvttsd2si(false, Reg::Rax, 0);
     x64.cvttsd2si(true, Reg::R9, 1);
+    x64.cvttsd2si(true, Reg::Rax, 12);
     x64.bind(x64_target);
     x64.call_r(Reg::Rax);
     x64.call_r(Reg::R12);
@@ -942,19 +951,28 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
   movq xmm0, rax
   movq r8, xmm1
   movapd xmm3, xmm4
+  movapd xmm12, xmm9
   movsd xmm5, qword ptr [rip + 1f]
+  movsd xmm11, qword ptr [rip + 1f]
   movsd xmm5, qword ptr [rbp - 0x120]
   movsd qword ptr [rbp - 0x120], xmm6
   movsd xmm3, qword ptr [r13 + rbx*8 + 8]
+  movsd xmm14, qword ptr [r13 + rbx*8 + 8]
   addsd xmm0, xmm1
+  addsd xmm10, xmm15
   subsd xmm0, xmm1
+  subsd xmm11, xmm13
   mulsd xmm0, xmm1
+  mulsd xmm14, xmm8
   divsd xmm0, xmm1
+  divsd xmm9, xmm12
   ucomisd xmm0, xmm1
+  ucomisd xmm15, xmm8
   cvtsi2sd xmm0, eax
   cvtsi2sd xmm1, r8
   cvttsd2si eax, xmm0
   cvttsd2si r9, xmm1
+  cvttsd2si rax, xmm12
 1:
   call rax
   call r12

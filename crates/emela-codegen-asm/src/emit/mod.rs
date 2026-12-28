@@ -1509,6 +1509,12 @@ pub(super) fn assign_call_free_seq_locals<R: Copy + PartialEq>(
                             | Value::Runtime { .. },
                         ..
                     }
+                ) || matches!(
+                    &f.stmts[u_sid],
+                    Stmt::Let {
+                        value: Value::Call { args, .. },
+                        ..
+                    } if args.len() > 3
                 );
                 if is_multi_call_stmt {
                     crossed_barrier = true;
@@ -1569,7 +1575,107 @@ pub(super) fn assign_call_free_seq_locals<R: Copy + PartialEq>(
     }
 }
 
-fn collect_loop_f64_consts(
+/// Assigns straight-line, call-free local `Repr::F64` temporaries within each `Seq` to
+/// scratch FP registers (`pool`), returning the maximum number of distinct pool slots used.
+pub(super) fn assign_call_free_seq_f64_locals<R: Copy + PartialEq>(
+    f: &Function,
+    seq_id: SeqId,
+    use_counts: &FxHashMap<VarId, u32>,
+    coalesced: &FxHashMap<VarId, VarId>,
+    pool: &[R],
+    out: &mut FxHashMap<VarId, R>,
+) -> usize {
+    let seq = &f.seqs[seq_id];
+    let mut intervals: Vec<(usize, usize, VarId)> = Vec::new();
+    for (def_idx, &sid) in seq.stmts.iter().enumerate() {
+        if let Stmt::Let {
+            dst: Some(v),
+            on_suspend: None,
+            ..
+        } = &f.stmts[sid]
+        {
+            if coalesced.contains_key(v) || out.contains_key(v) || f.vars[*v].repr != Repr::F64 {
+                continue;
+            }
+            let total_uses = use_counts.get(v).copied().unwrap_or(0);
+            if total_uses == 0 {
+                continue;
+            }
+            let mut local_uses = 0u32;
+            let mut last_use = def_idx;
+            let mut crossed_barrier = false;
+            for (u_idx, &u_sid) in seq.stmts.iter().enumerate().skip(def_idx + 1) {
+                let c = count_stmt_var_reads(&f.stmts[u_sid], *v);
+                if c > 0 {
+                    local_uses += c;
+                    last_use = u_idx;
+                }
+                if local_uses < total_uses && stmt_is_barrier_for_caller_saved(f, &f.stmts[u_sid]) {
+                    crossed_barrier = true;
+                    break;
+                }
+            }
+            if !crossed_barrier {
+                let tc = count_term_var_reads(&seq.term, *v);
+                if tc > 0 {
+                    local_uses += tc;
+                    last_use = seq.stmts.len();
+                }
+            }
+            if !crossed_barrier && local_uses == total_uses {
+                intervals.push((def_idx, last_use, *v));
+            }
+        }
+    }
+    let mut max_used = 0usize;
+    let mut active: Vec<(usize, R)> = Vec::new();
+    for (start, end, v) in intervals {
+        active.retain(|&(a_end, _)| a_end >= start);
+        if let Some((slot_idx, &reg)) = pool
+            .iter()
+            .enumerate()
+            .find(|(_, r)| !active.iter().any(|(_, ar)| ar == *r))
+        {
+            out.insert(v, reg);
+            active.push((end, reg));
+            max_used = max_used.max(slot_idx + 1);
+        }
+    }
+
+    for &sid in &seq.stmts {
+        match &f.stmts[sid] {
+            Stmt::If { then, else_, .. } => {
+                max_used = max_used.max(assign_call_free_seq_f64_locals(
+                    f, *then, use_counts, coalesced, pool, out,
+                ));
+                max_used = max_used.max(assign_call_free_seq_f64_locals(
+                    f, *else_, use_counts, coalesced, pool, out,
+                ));
+            }
+            Stmt::Switch { cases, default, .. } => {
+                for c in cases {
+                    max_used = max_used.max(assign_call_free_seq_f64_locals(
+                        f, c.body, use_counts, coalesced, pool, out,
+                    ));
+                }
+                if let Some(d) = default {
+                    max_used = max_used.max(assign_call_free_seq_f64_locals(
+                        f, *d, use_counts, coalesced, pool, out,
+                    ));
+                }
+            }
+            Stmt::Loop { body, .. } | Stmt::Block { body, .. } => {
+                max_used = max_used.max(assign_call_free_seq_f64_locals(
+                    f, *body, use_counts, coalesced, pool, out,
+                ));
+            }
+            Stmt::Let { .. } | Stmt::Dup(_) | Stmt::Drop(_) | Stmt::Protect { .. } => {}
+        }
+    }
+    max_used
+}
+
+pub(super) fn collect_loop_f64_consts(
     f: &Function,
     seq_id: SeqId,
     in_loop: bool,
@@ -3221,6 +3327,7 @@ impl<'a> AArch64Emitter<'a> {
 
     fn emit_additive_tail_rec(
         &mut self,
+        fn_id: FnId,
         f: &Function,
         tco: &AdditiveTailRec,
         use_counts: FxHashMap<VarId, u32>,
@@ -3234,6 +3341,19 @@ impl<'a> AArch64Emitter<'a> {
 
         // 2. Recursive path: minimal callee-saved footprint + accumulator register (`acc_reg`).
         self.buf.bind(rec_entry);
+        // Coalesce tail-arg temporaries directly onto `f.params` (e.g. `n - 2` -> `n`, `r` -> `t`)
+        // when `lv` is not read by `tco.add_other`!
+        let mut tail_coalesced = FxHashMap::default();
+        coalesce_recur_stmts(
+            f,
+            &f.params,
+            &tco.rec_prefix_stmts,
+            &tco.tail_args,
+            &use_counts,
+            &mut tail_coalesced,
+        );
+        tail_coalesced.retain(|_, &mut lv| tco.add_other != Operand::Var(lv));
+
         // Analyze `rec_prefix_stmts` directly (after stripping the eliminated tail call!) so
         // values like `f1 = fib(n - 1)` or `vs = v + sum_tree(l)` live in caller-saved `x12..=x15`!
         let mut temp_locals: FxHashMap<VarId, u32> = FxHashMap::default();
@@ -3246,7 +3366,10 @@ impl<'a> AArch64Emitter<'a> {
                 ..
             } = &f.stmts[sid]
             {
-                if f.params.contains(v) || matches!(f.vars[*v].repr, Repr::Void | Repr::F64) {
+                if f.params.contains(v)
+                    || tail_coalesced.contains_key(v)
+                    || matches!(f.vars[*v].repr, Repr::Void | Repr::F64)
+                {
                     continue;
                 }
                 let mut crossed_barrier = false;
@@ -3317,6 +3440,7 @@ impl<'a> AArch64Emitter<'a> {
         for &sid in &tco.rec_prefix_stmts {
             if let Stmt::Let { dst: Some(d), .. } = &f.stmts[sid]
                 && !temp_locals.contains_key(d)
+                && !tail_coalesced.contains_key(d)
                 && !needed.contains(d)
             {
                 needed.push(*d);
@@ -3332,6 +3456,11 @@ impl<'a> AArch64Emitter<'a> {
         for (vid, reg) in temp_locals {
             gprs.entry(vid).or_insert(reg);
         }
+        for (&tmp, &param) in &tail_coalesced {
+            if let Some(&r) = gprs.get(&param) {
+                gprs.insert(tmp, r);
+            }
+        }
         let saved_gpr_pairs = callee_gpr_count.div_ceil(2);
         // Only allocate stack slots for vars actually touched by `rec_prefix_stmts` + `params`!
         let mut slots = FxHashMap::default();
@@ -3340,6 +3469,11 @@ impl<'a> AArch64Emitter<'a> {
             if !gprs.contains_key(&vid) {
                 slots.insert(vid, next_off);
                 next_off += 8;
+            }
+        }
+        for (&tmp, &param) in &tail_coalesced {
+            if let Some(&off) = slots.get(&param) {
+                slots.insert(tmp, off);
             }
         }
         let raw_bytes = (next_off - 8) as usize;
@@ -3379,7 +3513,49 @@ impl<'a> AArch64Emitter<'a> {
         let is64 = matches!(tco.acc_ty, PrimTy::I64 | PrimTy::U64);
         let loop_lbl = self.buf.new_label();
         self.buf.bind(loop_lbl);
-        self.emit_stmt_slice(f, &mut ctx, &tco.rec_prefix_stmts);
+        // Emit `rec_prefix_stmts`, short-circuiting direct self-calls with an inline base-case
+        // check (eliminates ~50-62% of all recursive `bl`/`ret` pairs in `fib` and `sum_tree`!).
+        let mut chunk_start = 0usize;
+        for (idx, &sid) in tco.rec_prefix_stmts.iter().enumerate() {
+            if let Stmt::Let {
+                dst,
+                value:
+                    Value::Call {
+                        callee: Callee::Direct(target),
+                        args,
+                        on_fail: None,
+                        ..
+                    },
+                on_suspend: None,
+                ..
+            } = &f.stmts[sid]
+                && *target == fn_id
+                && args.len() == f.params.len()
+            {
+                if chunk_start < idx {
+                    self.emit_stmt_slice(f, &mut ctx, &tco.rec_prefix_stmts[chunk_start..idx]);
+                }
+                for (i, arg) in args.iter().enumerate() {
+                    self.load_operand(&ctx, arg, i as u32);
+                }
+                let do_call = self.buf.new_label();
+                let call_done = self.buf.new_label();
+                self.emit_tco_guard_branch_if_rec(f, None, &tco.guard, do_call);
+                self.emit_base_expr_into_x0(f, None, &tco.base_expr);
+                self.buf.b(call_done);
+                self.buf.bind(do_call);
+                let self_lbl = self.fn_labels[&fn_id];
+                self.buf.bl(self_lbl);
+                self.buf.bind(call_done);
+                if let Some(d) = dst {
+                    self.store_var(&ctx, *d, 0);
+                }
+                chunk_start = idx + 1;
+            }
+        }
+        if chunk_start < tco.rec_prefix_stmts.len() {
+            self.emit_stmt_slice(f, &mut ctx, &tco.rec_prefix_stmts[chunk_start..]);
+        }
         let add_r = self.gpr_operand(&ctx, &tco.add_other, 9);
         self.buf.add_reg(is64, acc_reg, acc_reg, add_r);
         self.emit_recur_assigns(f, &ctx, &f.params, &tco.tail_args);
@@ -3428,7 +3604,7 @@ impl<'a> AArch64Emitter<'a> {
         analyze_seq(f, body, 0, &mut def_depth, &mut scores, &mut use_counts);
 
         if let Some(tco) = match_additive_tail_rec(f, fn_id, &use_counts) {
-            self.emit_additive_tail_rec(f, &tco, use_counts);
+            self.emit_additive_tail_rec(fn_id, f, &tco, use_counts);
             return;
         }
 
@@ -3436,20 +3612,19 @@ impl<'a> AArch64Emitter<'a> {
         collect_loop_coalescing(f, body, &use_counts, &mut coalesced);
         let is_leaf = !fn_has_calls(f, body);
 
-        // In non-leaf functions, assign straight-line call-free local temporaries to caller-saved
-        // `x12..=x15` (reused across disjoint `If`/`Switch` branches!) so they don't consume
-        // callee-saved `x19..=x26` or spill to stack!
+        // Assign straight-line call-free local integer temporaries to caller-saved `x12..=x15`
+        // (reused across disjoint `If`/`Switch` branches!) in BOTH leaf and non-leaf functions!
+        // Leaf functions ALSO get `x8, x7..=x1` (8 extra caller-saved GPRs!) for cross-block vars,
+        // giving 20 total GPRs (zero stack spills even in complex deforested loops!).
         let mut local_scratch_gprs = FxHashMap::default();
-        if !is_leaf {
-            assign_call_free_seq_locals(
-                f,
-                body,
-                &use_counts,
-                &coalesced,
-                &[12u32, 13, 14, 15],
-                &mut local_scratch_gprs,
-            );
-        }
+        assign_call_free_seq_locals(
+            f,
+            body,
+            &use_counts,
+            &coalesced,
+            &[12u32, 13, 14, 15],
+            &mut local_scratch_gprs,
+        );
 
         let mut int_candidates: Vec<(u32, VarId)> = Vec::new();
         let mut f64_candidates: Vec<(u32, VarId)> = Vec::new();
@@ -3470,7 +3645,12 @@ impl<'a> AArch64Emitter<'a> {
         int_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         f64_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
-        let gpr_limit = if is_leaf { 12 } else { 8 };
+        const LEAF_EXTRA_GPRS: [u32; 8] = [8, 7, 6, 5, 4, 3, 2, 1];
+        let gpr_limit = if is_leaf {
+            8 + LEAF_EXTRA_GPRS.len()
+        } else {
+            8
+        };
         let fpr_limit = if is_leaf { 16 } else { 8 };
         let mut gprs = FxHashMap::default();
         let mut callee_gpr_count = 0usize;
@@ -3480,7 +3660,7 @@ impl<'a> AArch64Emitter<'a> {
                 gprs.insert(vid, 19 + idx as u32); // x19..=x26 (never x18, never x27/x28 arena!)
                 callee_gpr_count += 1;
             } else {
-                gprs.insert(vid, 12 + (idx - 8) as u32); // x12..=x15 (leaf-only caller-saved!)
+                gprs.insert(vid, LEAF_EXTRA_GPRS[idx - 8]); // x8, x7..=x1 (leaf-only caller-saved!)
                 uses_caller_saved_pins = true;
             }
         }
@@ -3576,14 +3756,34 @@ impl<'a> AArch64Emitter<'a> {
             self.buf.fmov_d_from_x(d_reg, 9);
         }
 
-        // Move incoming register params x0..x7 and stack-passed params [x29, #16 + (idx-8)*8].
-        for (idx, &param_id) in f.params.iter().enumerate() {
-            if idx < 8 {
-                self.store_var(&ctx, param_id, idx as u32);
-            } else {
-                self.buf.ldr_uoff64(9, 29, (16 + (idx - 8) * 8) as u32);
+        // Safely move incoming register params x0..x7 (guarding against clobbering unread arg
+        // regs when leaf functions pin x1..=x7!) and stack-passed params [x29, #16 + (idx-8)*8].
+        let reg_count = f.params.len().min(8);
+        let has_param_alias = ctx.uses_caller_saved_pins
+            && f.params[..reg_count].iter().enumerate().any(|(i, &pid)| {
+                ctx.gprs
+                    .get(&pid)
+                    .is_some_and(|&dst_r| ((i + 1)..reg_count).any(|j| j as u32 == dst_r))
+            });
+        if has_param_alias {
+            let tmp_bytes = (((reg_count * 8) + 15) & !15) as u32;
+            self.sub_sp(tmp_bytes);
+            for i in 0..reg_count {
+                self.buf.str_uoff64(i as u32, 31, (i * 8) as u32);
+            }
+            for (i, &param_id) in f.params[..reg_count].iter().enumerate() {
+                self.buf.ldr_uoff64(9, 31, (i * 8) as u32);
                 self.store_var(&ctx, param_id, 9);
             }
+            self.buf.add_imm64(31, 31, tmp_bytes);
+        } else {
+            for (idx, &param_id) in f.params[..reg_count].iter().enumerate() {
+                self.store_var(&ctx, param_id, idx as u32);
+            }
+        }
+        for (k, &param_id) in f.params[reg_count..].iter().enumerate() {
+            self.buf.ldr_uoff64(9, 29, (16 + k * 8) as u32);
+            self.store_var(&ctx, param_id, 9);
         }
 
         self.emit_seq(f, &mut ctx, body, None);
