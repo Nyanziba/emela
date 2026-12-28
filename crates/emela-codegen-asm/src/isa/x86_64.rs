@@ -538,6 +538,16 @@ impl X86_64Buf {
             .push(0xC0 | (((rhs as u8) & 7) << 3) | ((lhs as u8) & 7));
     }
 
+    /// `cmov<cond> dst, src` (64-bit if `is64`, else 32-bit zero-extending).
+    pub fn cmov_rr(&mut self, is64: bool, cond: Cond, dst: Reg, src: Reg) {
+        self.emit_rex_if_needed(is64, dst as u8, 0, src as u8);
+        self.bytes.extend_from_slice(&[
+            0x0F,
+            0x40 | (cond as u8),
+            0xC0 | (((dst as u8) & 7) << 3) | ((src as u8) & 7),
+        ]);
+    }
+
     /// Sets `dst` to `0` or `1` based on `cond` (`setcc dst8; movzx dst, dst8`).
     pub fn setcc_bool(&mut self, cond: Cond, dst: Reg) {
         // Always emit REX so low byte of any register 0..15 is addressable cleanly.
@@ -655,6 +665,38 @@ impl X86_64Buf {
         self.emit_rex_if_needed(false, a, 0, b);
         self.bytes
             .extend_from_slice(&[0x0F, 0x2E, 0xC0 | ((a & 7) << 3) | (b & 7)]);
+    }
+
+    /// `cmpsd dst, src, imm8` (`F2 [REX] 0F C2 /r ib`): writes all-1s/all-0s mask into low 64 bits of `dst`.
+    pub fn cmpsd(&mut self, dst: u8, src: u8, imm8: u8) {
+        self.bytes.push(0xF2);
+        self.emit_rex_if_needed(false, dst, 0, src);
+        self.bytes
+            .extend_from_slice(&[0x0F, 0xC2, 0xC0 | ((dst & 7) << 3) | (src & 7), imm8]);
+    }
+
+    /// `andpd dst, src` (`66 [REX] 0F 54 /r`).
+    pub fn andpd(&mut self, dst: u8, src: u8) {
+        self.bytes.push(0x66);
+        self.emit_rex_if_needed(false, dst, 0, src);
+        self.bytes
+            .extend_from_slice(&[0x0F, 0x54, 0xC0 | ((dst & 7) << 3) | (src & 7)]);
+    }
+
+    /// `andnpd dst, src` (`66 [REX] 0F 55 /r`): `dst = (~dst) & src`.
+    pub fn andnpd(&mut self, dst: u8, src: u8) {
+        self.bytes.push(0x66);
+        self.emit_rex_if_needed(false, dst, 0, src);
+        self.bytes
+            .extend_from_slice(&[0x0F, 0x55, 0xC0 | ((dst & 7) << 3) | (src & 7)]);
+    }
+
+    /// `orpd dst, src` (`66 [REX] 0F 56 /r`).
+    pub fn orpd(&mut self, dst: u8, src: u8) {
+        self.bytes.push(0x66);
+        self.emit_rex_if_needed(false, dst, 0, src);
+        self.bytes
+            .extend_from_slice(&[0x0F, 0x56, 0xC0 | ((dst & 7) << 3) | (src & 7)]);
     }
 
     /// `cvtsi2sd xmm, r64` (if `is64`) or `r32`.

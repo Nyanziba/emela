@@ -16,7 +16,7 @@ use emela_lir::{
     Callee, CaseKey, Const, FnId, Function, LabelId, Module, Operand, PrimOp, PrimTy, Repr,
     RuntimeOp, SeqId, Stmt, SwitchOn, Term, Value, VarId,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::container::{elf64, macho};
 use crate::isa::aarch64::{AArch64Buf, Cond, Label};
@@ -34,6 +34,8 @@ struct AArch64Emitter<'a> {
     platform: Platform,
     buf: AArch64Buf,
     fn_labels: FxHashMap<FnId, Label>,
+    /// Optional fused `Array`-building companion entry points for counted cons-list builders.
+    fused_array_labels: FxHashMap<FnId, (Label, ConsListBuilder)>,
     strings: FxHashMap<String, Label>,
     defect_div0: Label,
     defect_shift: Label,
@@ -86,8 +88,29 @@ struct FnCtx {
     in_bounds_iv: Option<VarId>,
     /// Array variables whose lengths are proven `>= limit` on entry to the current fast loop.
     in_bounds_arrays: Vec<VarId>,
+    /// Subset of `in_bounds_arrays` whose pinned GPR is biased by `+8` (data ptr) inside the fast loop.
+    biased_arrays: Vec<VarId>,
     /// Leaf-function loop-invariant F64 constants (`f64::to_bits()`) hoisted into `d24..=d31`.
     f64_consts: FxHashMap<u64, u32>,
+    /// Leaf-function loop-invariant integer constants (incl. Warren magic divisors) hoisted into spare GPRs.
+    int_consts: FxHashMap<u64, u32>,
+    /// When emitting a fused `ArrayFromList(cons_builder)` companion function, redirects cons to direct array store!
+    fused_builder: Option<ConsListBuilder>,
+}
+
+/// Describes a pure function whose body is a counted `0..limit` loop prepending `[elem, ..acc]`
+/// onto `acc = []` and returning `acc`, eligible for zero-list `Array.from_list` stream fusion!
+#[derive(Clone)]
+pub(super) struct ConsListBuilder {
+    pub(super) loop_body: SeqId,
+    pub(super) iv: VarId,
+    pub(super) acc: VarId,
+    pub(super) limit: Operand,
+    pub(super) cons_dst: VarId,
+    /// If `iv` is initialized from a function parameter (lifted `loop go(i: 0, ...)`), its param index.
+    pub(super) iv_init_param: Option<usize>,
+    /// If `acc` is initialized from a function parameter (lifted `loop go(..., acc: [])`), its param index.
+    pub(super) acc_init_param: Option<usize>,
 }
 
 /// Computes Warren's exact unsigned 32-bit magic multiplier `(m_u32, shift)` for signed 32-bit
@@ -598,19 +621,38 @@ fn seq_contains_recur(f: &Function, seq_id: SeqId) -> bool {
     false
 }
 
-fn is_flat_recur_seq(f: &Function, seq_id: SeqId) -> bool {
+fn is_flat_recur_seq(f: &Function, seq_id: SeqId, use_counts: &FxHashMap<VarId, u32>) -> bool {
     let seq = &f.seqs[seq_id];
-    matches!(seq.term, Term::Recur(_))
-        && seq.stmts.iter().all(|&sid| {
-            matches!(
-                f.stmts[sid],
-                Stmt::Let {
-                    on_suspend: None,
-                    ..
-                } | Stmt::Dup(_)
-                    | Stmt::Drop(_)
-            )
-        })
+    if !matches!(seq.term, Term::Recur(_)) {
+        return false;
+    }
+    let mut i = 0;
+    while i < seq.stmts.len() {
+        match &f.stmts[seq.stmts[i]] {
+            Stmt::Let {
+                on_suspend: None, ..
+            } => {
+                if i + 1 < seq.stmts.len()
+                    && match_if_conv_value(f, &seq.stmts, i, use_counts).is_some()
+                {
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+            }
+            Stmt::Dup(_) | Stmt::Drop(_) => i += 1,
+            Stmt::Let {
+                on_suspend: Some(_),
+                ..
+            }
+            | Stmt::If { .. }
+            | Stmt::Switch { .. }
+            | Stmt::Loop { .. }
+            | Stmt::Block { .. }
+            | Stmt::Protect { .. } => return false,
+        }
+    }
+    true
 }
 
 pub(super) fn match_canonical_loop(
@@ -653,7 +695,7 @@ pub(super) fn match_canonical_loop(
     if if_var != cond_var {
         return None;
     }
-    if is_flat_recur_seq(f, *else_) && !seq_contains_recur(f, *then) {
+    if is_flat_recur_seq(f, *else_, use_counts) && !seq_contains_recur(f, *then) {
         let Term::Recur(recur_args) = &f.seqs[*else_].term else {
             return None;
         };
@@ -667,7 +709,7 @@ pub(super) fn match_canonical_loop(
             recur_args: recur_args.clone(),
             continue_on_true: false,
         })
-    } else if is_flat_recur_seq(f, *then) && !seq_contains_recur(f, *else_) {
+    } else if is_flat_recur_seq(f, *then, use_counts) && !seq_contains_recur(f, *else_) {
         let Term::Recur(recur_args) = &f.seqs[*then].term else {
             return None;
         };
@@ -847,8 +889,12 @@ fn coalesce_nested_loop_arms(
     vars: &[VarId],
     seq_id: SeqId,
     use_counts: &FxHashMap<VarId, u32>,
+    no_coalesce_seqs: &FxHashSet<SeqId>,
     coalesced: &mut FxHashMap<VarId, VarId>,
 ) {
+    if no_coalesce_seqs.contains(&seq_id) {
+        return;
+    }
     let seq = &f.seqs[seq_id];
     if let Term::Recur(recur_args) = &seq.term {
         coalesce_recur_stmts(f, vars, &seq.stmts, recur_args, use_counts, coalesced);
@@ -856,19 +902,26 @@ fn coalesce_nested_loop_arms(
     for &sid in &seq.stmts {
         match &f.stmts[sid] {
             Stmt::If { then, else_, .. } => {
-                coalesce_nested_loop_arms(f, vars, *then, use_counts, coalesced);
-                coalesce_nested_loop_arms(f, vars, *else_, use_counts, coalesced);
+                coalesce_nested_loop_arms(f, vars, *then, use_counts, no_coalesce_seqs, coalesced);
+                coalesce_nested_loop_arms(f, vars, *else_, use_counts, no_coalesce_seqs, coalesced);
             }
             Stmt::Switch { cases, default, .. } => {
                 for c in cases {
-                    coalesce_nested_loop_arms(f, vars, c.body, use_counts, coalesced);
+                    coalesce_nested_loop_arms(
+                        f,
+                        vars,
+                        c.body,
+                        use_counts,
+                        no_coalesce_seqs,
+                        coalesced,
+                    );
                 }
                 if let Some(d) = default {
-                    coalesce_nested_loop_arms(f, vars, *d, use_counts, coalesced);
+                    coalesce_nested_loop_arms(f, vars, *d, use_counts, no_coalesce_seqs, coalesced);
                 }
             }
             Stmt::Block { body, .. } => {
-                coalesce_nested_loop_arms(f, vars, *body, use_counts, coalesced);
+                coalesce_nested_loop_arms(f, vars, *body, use_counts, no_coalesce_seqs, coalesced);
             }
             Stmt::Let { .. }
             | Stmt::Loop { .. }
@@ -883,6 +936,7 @@ pub(super) fn collect_loop_coalescing(
     f: &Function,
     seq_id: SeqId,
     use_counts: &FxHashMap<VarId, u32>,
+    no_coalesce_seqs: &FxHashSet<SeqId>,
     coalesced: &mut FxHashMap<VarId, VarId>,
 ) {
     let seq = &f.seqs[seq_id];
@@ -908,24 +962,31 @@ pub(super) fn collect_loop_coalescing(
                         coalesced,
                     );
                 } else {
-                    coalesce_nested_loop_arms(f, vars, *body, use_counts, coalesced);
+                    coalesce_nested_loop_arms(
+                        f,
+                        vars,
+                        *body,
+                        use_counts,
+                        no_coalesce_seqs,
+                        coalesced,
+                    );
                 }
-                collect_loop_coalescing(f, *body, use_counts, coalesced);
+                collect_loop_coalescing(f, *body, use_counts, no_coalesce_seqs, coalesced);
             }
             Stmt::If { then, else_, .. } => {
-                collect_loop_coalescing(f, *then, use_counts, coalesced);
-                collect_loop_coalescing(f, *else_, use_counts, coalesced);
+                collect_loop_coalescing(f, *then, use_counts, no_coalesce_seqs, coalesced);
+                collect_loop_coalescing(f, *else_, use_counts, no_coalesce_seqs, coalesced);
             }
             Stmt::Switch { cases, default, .. } => {
                 for c in cases {
-                    collect_loop_coalescing(f, c.body, use_counts, coalesced);
+                    collect_loop_coalescing(f, c.body, use_counts, no_coalesce_seqs, coalesced);
                 }
                 if let Some(d) = default {
-                    collect_loop_coalescing(f, *d, use_counts, coalesced);
+                    collect_loop_coalescing(f, *d, use_counts, no_coalesce_seqs, coalesced);
                 }
             }
             Stmt::Block { body, .. } => {
-                collect_loop_coalescing(f, *body, use_counts, coalesced);
+                collect_loop_coalescing(f, *body, use_counts, no_coalesce_seqs, coalesced);
             }
             Stmt::Let { .. } | Stmt::Dup(_) | Stmt::Drop(_) | Stmt::Protect { .. } => {}
         }
@@ -1626,6 +1687,1163 @@ pub(super) fn match_branching_array_loop(
     })
 }
 
+fn stmts_only_index_array(
+    f: &Function,
+    stmts: &[emela_lir::StmtId],
+    arr: VarId,
+    iv: VarId,
+) -> bool {
+    for &sid in stmts {
+        match &f.stmts[sid] {
+            Stmt::Let {
+                value:
+                    Value::Builtin {
+                        op: Builtin::ArrayGetOr | Builtin::ArrayLoadUnchecked,
+                        args,
+                    },
+                on_suspend: None,
+                ..
+            } if args.first() == Some(&Operand::Var(arr))
+                && args.get(1) == Some(&Operand::Var(iv))
+                && args.get(2) != Some(&Operand::Var(arr)) => {}
+            stmt if stmt_reads_var(stmt, arr) => return false,
+            Stmt::If { then, else_, .. } => {
+                if !seq_only_index_array_no_escape(f, *then, arr, iv)
+                    || !seq_only_index_array_no_escape(f, *else_, arr, iv)
+                {
+                    return false;
+                }
+            }
+            Stmt::Switch { cases, default, .. } => {
+                if cases
+                    .iter()
+                    .any(|c| !seq_only_index_array_no_escape(f, c.body, arr, iv))
+                    || default.is_some_and(|d| !seq_only_index_array_no_escape(f, d, arr, iv))
+                {
+                    return false;
+                }
+            }
+            Stmt::Block { body, .. } => {
+                if !seq_only_index_array_no_escape(f, *body, arr, iv) {
+                    return false;
+                }
+            }
+            Stmt::Loop { .. } | Stmt::Protect { .. } => return false,
+            Stmt::Let { .. } | Stmt::Dup(_) | Stmt::Drop(_) => {}
+        }
+    }
+    true
+}
+
+fn seq_only_index_array_no_escape(f: &Function, seq_id: SeqId, arr: VarId, iv: VarId) -> bool {
+    let seq = &f.seqs[seq_id];
+    if !stmts_only_index_array(f, &seq.stmts, arr, iv) {
+        return false;
+    }
+    match &seq.term {
+        Term::Recur(args) => !args.contains(&Operand::Var(arr)),
+        Term::Yield(op) => op.as_ref() != Some(&Operand::Var(arr)),
+        Term::Defect(_, _) | Term::Unwind | Term::Unreachable => true,
+        Term::Return(_) | Term::Break { .. } | Term::Fail(_) => false,
+    }
+}
+
+// ============================================================================
+// Branchless If-Conversion (shared analysis for AArch64 CSEL/FCSEL & x86_64 CMOV/SSE2)
+// ============================================================================
+
+/// Value-producing pure `if (a <cmp> b) { then -> yield t } else { else_ -> yield e }`
+/// eligible for speculative branchless selection (`CSEL`/`FCSEL` or `CMOV`/SSE2 blend).
+pub(super) struct IfConvValue {
+    pub(super) cmp_op: PrimOp,
+    pub(super) cmp_ty: PrimTy,
+    pub(super) cmp_args: Vec<Operand>,
+    pub(super) dst: VarId,
+    pub(super) then: SeqId,
+    pub(super) else_: SeqId,
+    pub(super) else_yield: Operand,
+}
+
+/// Pure, trap-free `If` tree whose leaves all execute `Term::Recur` on the enclosing loop.
+pub(super) enum IfConvRecur {
+    Leaf {
+        seq_id: SeqId,
+        stmts: Vec<emela_lir::StmtId>,
+        args: Vec<Operand>,
+    },
+    Branch {
+        prefix_stmts: Vec<emela_lir::StmtId>,
+        cmp_op: PrimOp,
+        cmp_ty: PrimTy,
+        cmp_args: Vec<Operand>,
+        then_seq: SeqId,
+        else_seq: SeqId,
+        then: Box<IfConvRecur>,
+        else_: Box<IfConvRecur>,
+    },
+}
+
+pub(super) struct IfConvRecurPlan {
+    pub(super) tree: IfConvRecur,
+    /// Indices `k` into `loop_vars` where every leaf computes `lv[k] + 1` (single-use I32).
+    pub(super) common_inc_vars: Vec<usize>,
+    /// Exact `StmtId`s skipped inside leaf emission because `common_inc_vars` or `deferred_ops` handle them.
+    pub(super) skipped_inc_stmts: FxHashSet<emela_lir::StmtId>,
+    /// Single-use `I32` `Add`/`Sub` leaf outputs deferred right to the `CSEL` site (eliminates spills!).
+    pub(super) deferred_ops: FxHashMap<VarId, (PrimOp, Operand, Operand)>,
+}
+
+/// Alias-safety information gathered before register allocation so speculative arms never
+/// clobber live loop variables, sibling leaf outputs, or outer comparison operands.
+pub(super) struct IfConvProtection {
+    pub(super) no_coalesce_seqs: FxHashSet<SeqId>,
+    pub(super) protected_vars: FxHashSet<VarId>,
+    /// Variables skipped by `common_inc_vars` / `deferred_ops` (need no pinned GPR!).
+    pub(super) skipped_vars: FxHashSet<VarId>,
+}
+
+fn value_is_speculatively_safe(f: &Function, value: &Value) -> bool {
+    match value {
+        Value::Const(_) | Value::Coerce(_) | Value::ListIsEmpty(_) => true,
+        Value::Tag(v) => f.vars[*v].repr != Repr::Ref,
+        Value::Prim { op, ty, args } => {
+            if *ty == PrimTy::String {
+                return false;
+            }
+            match op {
+                PrimOp::Div | PrimOp::Rem => {
+                    *ty == PrimTy::I32
+                        && matches!(args.get(1), Some(Operand::Const(Const::Int(d))) if *d >= 2)
+                }
+                PrimOp::Add
+                | PrimOp::Sub
+                | PrimOp::Mul
+                | PrimOp::Neg
+                | PrimOp::Not
+                | PrimOp::Eq
+                | PrimOp::Ne
+                | PrimOp::Lt
+                | PrimOp::Le
+                | PrimOp::Gt
+                | PrimOp::Ge => true,
+            }
+        }
+        Value::Builtin { op, args } => match op {
+            Builtin::Int64FromInt
+            | Builtin::Int64ToInt
+            | Builtin::UIntFromIntBits
+            | Builtin::UIntToIntBits
+            | Builtin::UInt8ToInt
+            | Builtin::UInt8FromIntBits
+            | Builtin::UIntToInt64
+            | Builtin::UInt64FromUInt
+            | Builtin::UInt64FromInt64Bits
+            | Builtin::UInt64ToInt64Bits
+            | Builtin::IntBitAnd
+            | Builtin::UIntBitAnd
+            | Builtin::UInt8BitAnd
+            | Builtin::IntBitOr
+            | Builtin::UIntBitOr
+            | Builtin::UInt8BitOr
+            | Builtin::IntBitXor
+            | Builtin::UIntBitXor
+            | Builtin::UInt8BitXor
+            | Builtin::IntBitNot
+            | Builtin::UIntBitNot
+            | Builtin::UInt8BitNot
+            | Builtin::Int64BitAnd
+            | Builtin::UInt64BitAnd
+            | Builtin::Int64BitOr
+            | Builtin::UInt64BitOr
+            | Builtin::Int64BitXor
+            | Builtin::UInt64BitXor
+            | Builtin::Int64BitNot
+            | Builtin::UInt64BitNot
+            | Builtin::FloatFromInt => true,
+            Builtin::IntShiftLeft
+            | Builtin::IntShiftRight
+            | Builtin::IntShiftRightUnsigned
+            | Builtin::Int64ShiftLeft
+            | Builtin::Int64ShiftRight
+            | Builtin::Int64ShiftRightUnsigned
+            | Builtin::UInt8ShiftLeft
+            | Builtin::UInt8ShiftRight
+            | Builtin::UIntShiftLeft
+            | Builtin::UIntShiftRight
+            | Builtin::UInt64ShiftLeft
+            | Builtin::UInt64ShiftRight => {
+                matches!(args.get(1), Some(Operand::Const(Const::Int(s))) if *s >= 0)
+            }
+            Builtin::StringLength
+            | Builtin::StringByteSize
+            | Builtin::StringAppend
+            | Builtin::StringContains
+            | Builtin::StringStartsWith
+            | Builtin::StringEndsWith
+            | Builtin::StringSplit
+            | Builtin::StringChars
+            | Builtin::StringJoin
+            | Builtin::StringTrim
+            | Builtin::StringCodePoints
+            | Builtin::StringFromCodePoint
+            | Builtin::StringAsciiLower
+            | Builtin::StringAsciiUpper
+            | Builtin::ShowNested
+            | Builtin::IntToString
+            | Builtin::IntParse
+            | Builtin::IntCheckedAdd
+            | Builtin::IntCheckedSub
+            | Builtin::Int64ToString
+            | Builtin::Int64CheckedAdd
+            | Builtin::Int64CheckedSub
+            | Builtin::UInt8FromInt
+            | Builtin::UInt8ToString
+            | Builtin::UInt8Parse
+            | Builtin::UInt8CheckedAdd
+            | Builtin::UInt8CheckedSub
+            | Builtin::UIntFromInt64
+            | Builtin::UIntToString
+            | Builtin::UIntParse
+            | Builtin::UIntCheckedAdd
+            | Builtin::UIntCheckedSub
+            | Builtin::UInt64ToUInt
+            | Builtin::UInt64FromInt64
+            | Builtin::UInt64ToInt64
+            | Builtin::UInt64ToString
+            | Builtin::UInt64Parse
+            | Builtin::UInt64CheckedAdd
+            | Builtin::UInt64CheckedSub
+            | Builtin::FloatToString
+            | Builtin::FloatParse
+            | Builtin::FloatFloor
+            | Builtin::FloatCeil
+            | Builtin::FloatRound
+            | Builtin::FloatTruncate
+            | Builtin::BytesFromList
+            | Builtin::BytesToList
+            | Builtin::BytesSize
+            | Builtin::BytesGet
+            | Builtin::BytesSlice
+            | Builtin::BytesConcat
+            | Builtin::BytesEncodeUtf8
+            | Builtin::BytesDecodeValidUtf8
+            | Builtin::ArrayFromList
+            | Builtin::ArrayToList
+            | Builtin::ArraySize
+            | Builtin::ArrayGet
+            | Builtin::ArraySet
+            | Builtin::ArraySlice
+            | Builtin::ArrayConcat
+            | Builtin::Panic
+            | Builtin::Todo
+            | Builtin::Dbg
+            | Builtin::Inspect
+            | Builtin::CellNew
+            | Builtin::CellGet
+            | Builtin::CellSet
+            | Builtin::ShowString
+            | Builtin::DebugPrint
+            | Builtin::AssertFail
+            | Builtin::ArrayGetOr
+            | Builtin::ArrayLoadUnchecked
+            | Builtin::ArrayMapRange => false,
+        },
+        Value::Call { .. }
+        | Value::Runtime { .. }
+        | Value::Make { .. }
+        | Value::Field { .. }
+        | Value::Tuple(_)
+        | Value::TupleGet { .. }
+        | Value::List { .. }
+        | Value::ListHead(_)
+        | Value::ListTail(_)
+        | Value::MakeClosure { .. }
+        | Value::EnvGet { .. }
+        | Value::EvLookup { .. }
+        | Value::EvExtend { .. }
+        | Value::FnRef(_)
+        | Value::Closure(_)
+        | Value::Handler { .. }
+        | Value::Fiber { .. }
+        | Value::IsError { .. }
+        | Value::AsError { .. } => false,
+    }
+}
+
+fn stmts_are_speculatively_safe(
+    f: &Function,
+    stmts: &[emela_lir::StmtId],
+    use_counts: &FxHashMap<VarId, u32>,
+    budget: &mut usize,
+) -> bool {
+    let mut i = 0;
+    while i < stmts.len() {
+        match &f.stmts[stmts[i]] {
+            Stmt::Dup(_) | Stmt::Drop(_) => {
+                i += 1;
+            }
+            Stmt::Let {
+                value,
+                on_suspend: None,
+                ..
+            } => {
+                // Allow nested if-convertible value `If` chains (e.g. `if t==0 ... else if t==1 ...`).
+                if i + 1 < stmts.len()
+                    && match_if_conv_value_with_budget(f, stmts, i, use_counts, budget).is_some()
+                {
+                    i += 2;
+                    continue;
+                }
+                if *budget == 0 || !value_is_speculatively_safe(f, value) {
+                    return false;
+                }
+                *budget -= 1;
+                i += 1;
+            }
+            Stmt::Let {
+                on_suspend: Some(_),
+                ..
+            }
+            | Stmt::If { .. }
+            | Stmt::Switch { .. }
+            | Stmt::Loop { .. }
+            | Stmt::Block { .. }
+            | Stmt::Protect { .. } => return false,
+        }
+    }
+    true
+}
+
+fn match_if_conv_value_with_budget(
+    f: &Function,
+    stmts: &[emela_lir::StmtId],
+    idx: usize,
+    use_counts: &FxHashMap<VarId, u32>,
+    budget: &mut usize,
+) -> Option<IfConvValue> {
+    if idx + 1 >= stmts.len() {
+        return None;
+    }
+    let Stmt::Let {
+        dst: Some(cond_var),
+        value: Value::Prim { op, ty, args },
+        on_suspend: None,
+        ..
+    } = &f.stmts[stmts[idx]]
+    else {
+        return None;
+    };
+    if !matches!(
+        op,
+        PrimOp::Eq | PrimOp::Ne | PrimOp::Lt | PrimOp::Le | PrimOp::Gt | PrimOp::Ge
+    ) || *ty == PrimTy::String
+        || use_counts.get(cond_var).copied().unwrap_or(0) != 1
+    {
+        return None;
+    }
+    let Stmt::If {
+        dst: Some(if_dst),
+        cond: Operand::Var(if_var),
+        then,
+        else_,
+    } = &f.stmts[stmts[idx + 1]]
+    else {
+        return None;
+    };
+    if if_var != cond_var || f.vars[*if_dst].repr == Repr::Void {
+        return None;
+    }
+    let Term::Yield(Some(_)) = &f.seqs[*then].term else {
+        return None;
+    };
+    let Term::Yield(Some(else_yield)) = &f.seqs[*else_].term else {
+        return None;
+    };
+    let mut rem = *budget;
+    if !stmts_are_speculatively_safe(f, &f.seqs[*then].stmts, use_counts, &mut rem)
+        || !stmts_are_speculatively_safe(f, &f.seqs[*else_].stmts, use_counts, &mut rem)
+    {
+        return None;
+    }
+    *budget = rem;
+    Some(IfConvValue {
+        cmp_op: *op,
+        cmp_ty: *ty,
+        cmp_args: args.clone(),
+        dst: *if_dst,
+        then: *then,
+        else_: *else_,
+        else_yield: else_yield.clone(),
+    })
+}
+
+pub(super) fn match_if_conv_value(
+    f: &Function,
+    stmts: &[emela_lir::StmtId],
+    idx: usize,
+    use_counts: &FxHashMap<VarId, u32>,
+) -> Option<IfConvValue> {
+    let mut budget = 16usize;
+    match_if_conv_value_with_budget(f, stmts, idx, use_counts, &mut budget)
+}
+
+fn match_if_conv_recur_seq(
+    f: &Function,
+    seq_id: SeqId,
+    use_counts: &FxHashMap<VarId, u32>,
+    loop_vars: &[VarId],
+    depth_left: usize,
+    budget: &mut usize,
+) -> Option<IfConvRecur> {
+    let seq = &f.seqs[seq_id];
+    if let Term::Recur(args) = &seq.term {
+        if args.len() != loop_vars.len() {
+            return None;
+        }
+        let mut rem = *budget;
+        if !stmts_are_speculatively_safe(f, &seq.stmts, use_counts, &mut rem) {
+            return None;
+        }
+        *budget = rem;
+        return Some(IfConvRecur::Leaf {
+            seq_id,
+            stmts: seq.stmts.clone(),
+            args: args.clone(),
+        });
+    }
+    if depth_left == 0 {
+        return None;
+    }
+    // Check if the last two non-Dup/Drop statements form a nested `(cmp, If)` recur branch.
+    let eff_indices: Vec<usize> = seq
+        .stmts
+        .iter()
+        .enumerate()
+        .filter(|&(_, &s)| !matches!(f.stmts[s], Stmt::Dup(_) | Stmt::Drop(_)))
+        .map(|(i, _)| i)
+        .collect();
+    if eff_indices.len() < 2 {
+        return None;
+    }
+    let cmp_pos = eff_indices[eff_indices.len() - 2];
+    let if_pos = eff_indices[eff_indices.len() - 1];
+    let Stmt::Let {
+        dst: Some(cond_var),
+        value: Value::Prim { op, ty, args },
+        on_suspend: None,
+        ..
+    } = &f.stmts[seq.stmts[cmp_pos]]
+    else {
+        return None;
+    };
+    if !matches!(
+        op,
+        PrimOp::Eq | PrimOp::Ne | PrimOp::Lt | PrimOp::Le | PrimOp::Gt | PrimOp::Ge
+    ) || *ty == PrimTy::String
+        || use_counts.get(cond_var).copied().unwrap_or(0) != 1
+    {
+        return None;
+    }
+    let Stmt::If {
+        cond: Operand::Var(if_var),
+        then,
+        else_,
+        ..
+    } = &f.stmts[seq.stmts[if_pos]]
+    else {
+        return None;
+    };
+    if if_var != cond_var {
+        return None;
+    }
+    let prefix = &seq.stmts[..cmp_pos];
+    let mut rem = *budget;
+    if !stmts_are_speculatively_safe(f, prefix, use_counts, &mut rem) {
+        return None;
+    }
+    let then_node =
+        match_if_conv_recur_seq(f, *then, use_counts, loop_vars, depth_left - 1, &mut rem)?;
+    let else_node =
+        match_if_conv_recur_seq(f, *else_, use_counts, loop_vars, depth_left - 1, &mut rem)?;
+    *budget = rem;
+    Some(IfConvRecur::Branch {
+        prefix_stmts: prefix.to_vec(),
+        cmp_op: *op,
+        cmp_ty: *ty,
+        cmp_args: args.clone(),
+        then_seq: *then,
+        else_seq: *else_,
+        then: Box::new(then_node),
+        else_: Box::new(else_node),
+    })
+}
+
+fn collect_recur_leaves<'a>(
+    node: &'a IfConvRecur,
+    out: &mut Vec<(&'a [emela_lir::StmtId], &'a [Operand])>,
+) {
+    match node {
+        IfConvRecur::Leaf { stmts, args, .. } => out.push((stmts.as_slice(), args.as_slice())),
+        IfConvRecur::Branch { then, else_, .. } => {
+            collect_recur_leaves(then, out);
+            collect_recur_leaves(else_, out);
+        }
+    }
+}
+
+pub(super) fn match_if_conv_recur(
+    f: &Function,
+    stmts: &[emela_lir::StmtId],
+    idx: usize,
+    use_counts: &FxHashMap<VarId, u32>,
+    loop_vars: &[VarId],
+) -> Option<IfConvRecurPlan> {
+    if idx + 1 >= stmts.len() || loop_vars.is_empty() {
+        return None;
+    }
+    // Only match when no effective statements follow the `If` (both arms unconditionally `Recur`).
+    if stmts[idx + 2..]
+        .iter()
+        .any(|&s| !matches!(f.stmts[s], Stmt::Dup(_) | Stmt::Drop(_)))
+    {
+        return None;
+    }
+    let Stmt::Let {
+        dst: Some(cond_var),
+        value: Value::Prim { op, ty, args },
+        on_suspend: None,
+        ..
+    } = &f.stmts[stmts[idx]]
+    else {
+        return None;
+    };
+    if !matches!(
+        op,
+        PrimOp::Eq | PrimOp::Ne | PrimOp::Lt | PrimOp::Le | PrimOp::Gt | PrimOp::Ge
+    ) || *ty == PrimTy::String
+        || use_counts.get(cond_var).copied().unwrap_or(0) != 1
+    {
+        return None;
+    }
+    let Stmt::If {
+        cond: Operand::Var(if_var),
+        then,
+        else_,
+        ..
+    } = &f.stmts[stmts[idx + 1]]
+    else {
+        return None;
+    };
+    if if_var != cond_var {
+        return None;
+    }
+
+    let mut budget = 24usize;
+    let then_node = match_if_conv_recur_seq(f, *then, use_counts, loop_vars, 1, &mut budget)?;
+    let else_node = match_if_conv_recur_seq(f, *else_, use_counts, loop_vars, 1, &mut budget)?;
+    // Keep at least one top-level child as a leaf (handles all 2-way and `if / else if / else` chains
+    // with zero extra staging registers on both AArch64 and x86_64!).
+    if !matches!(then_node, IfConvRecur::Leaf { .. })
+        && !matches!(else_node, IfConvRecur::Leaf { .. })
+    {
+        return None;
+    }
+    let tree = IfConvRecur::Branch {
+        prefix_stmts: Vec::new(),
+        cmp_op: *op,
+        cmp_ty: *ty,
+        cmp_args: args.clone(),
+        then_seq: *then,
+        else_seq: *else_,
+        then: Box::new(then_node),
+        else_: Box::new(else_node),
+    };
+
+    // Verify no cross-`loop_var` alias (e.g. `Recur(b, a)`), so each `lv[k]` can be selected in-place!
+    let mut leaves = Vec::new();
+    collect_recur_leaves(&tree, &mut leaves);
+    for &(_, leaf_args) in &leaves {
+        for (k, arg) in leaf_args.iter().enumerate() {
+            if let Operand::Var(v) = arg
+                && loop_vars.contains(v)
+                && *v != loop_vars[k]
+            {
+                return None;
+            }
+        }
+    }
+
+    // Detect `lv[k] + 1` computed identically across every leaf (e.g. loop counter `i + 1`)
+    // so we skip duplicate `add`s and emit a single `lv[k] += 1` after all leaves read old `lv[k]`.
+    let mut common_inc_vars = Vec::new();
+    let mut skipped_inc_stmts = FxHashSet::default();
+    for (k, &lv) in loop_vars.iter().enumerate() {
+        if f.vars[lv].repr != Repr::I32 {
+            continue;
+        }
+        let mut inc_sids = Vec::with_capacity(leaves.len());
+        let all_inc = leaves.iter().all(|&(leaf_stmts, leaf_args)| {
+            let Operand::Var(v) = leaf_args[k] else {
+                return false;
+            };
+            if use_counts.get(&v).copied().unwrap_or(0) != 1 {
+                return false;
+            }
+            if let Some(&sid) = leaf_stmts.iter().find(|&&s| {
+                matches!(
+                    &f.stmts[s],
+                    Stmt::Let {
+                        dst: Some(d),
+                        value: Value::Prim {
+                            op: PrimOp::Add,
+                            ty: PrimTy::I32,
+                            args,
+                        },
+                        on_suspend: None,
+                        ..
+                    } if *d == v
+                        && ((args[0] == Operand::Var(lv)
+                            && args[1] == Operand::Const(Const::Int(1)))
+                            || (args[1] == Operand::Var(lv)
+                                && args[0] == Operand::Const(Const::Int(1))))
+                )
+            }) {
+                inc_sids.push(sid);
+                true
+            } else {
+                false
+            }
+        });
+        if all_inc {
+            common_inc_vars.push(k);
+            skipped_inc_stmts.extend(inc_sids);
+        }
+    }
+
+    // Collect all `VarId`s defined inside any leaf so we know which operands are outer/loop values.
+    let mut leaf_defined = FxHashSet::default();
+    for &(leaf_stmts, _) in &leaves {
+        for &sid in leaf_stmts {
+            if let Some(d) = f.stmts[sid].dst() {
+                leaf_defined.insert(d);
+            }
+        }
+    }
+    // Defer single-use `I32` `Add`/`Sub` leaf outputs whose inputs are live outside the leaves
+    // (e.g. `ok + 1`, `rej + 1`, `fee_sum + fee`, `cnt + 1`) right to the `CSEL` site!
+    let mut deferred_ops = FxHashMap::default();
+    for &(leaf_stmts, leaf_args) in &leaves {
+        for (k, arg) in leaf_args.iter().enumerate() {
+            if common_inc_vars.contains(&k) {
+                continue;
+            }
+            let Operand::Var(v) = *arg else {
+                continue;
+            };
+            if f.vars[v].repr != Repr::I32 || use_counts.get(&v).copied().unwrap_or(0) != 1 {
+                continue;
+            }
+            if let Some(&sid) = leaf_stmts.iter().find(|&&s| {
+                matches!(
+                    &f.stmts[s],
+                    Stmt::Let {
+                        dst: Some(d),
+                        value: Value::Prim {
+                            op: PrimOp::Add | PrimOp::Sub,
+                            ty: PrimTy::I32,
+                            args,
+                        },
+                        on_suspend: None,
+                        ..
+                    } if *d == v
+                        && args.iter().all(|a| match a {
+                            Operand::Var(av) => !leaf_defined.contains(av),
+                            Operand::Const(_) => true,
+                        })
+                )
+            }) && let Stmt::Let {
+                value: Value::Prim { op, args, .. },
+                ..
+            } = &f.stmts[sid]
+            {
+                deferred_ops.insert(v, (*op, args[0].clone(), args[1].clone()));
+                skipped_inc_stmts.insert(sid);
+            }
+        }
+    }
+
+    Some(IfConvRecurPlan {
+        tree,
+        common_inc_vars,
+        skipped_inc_stmts,
+        deferred_ops,
+    })
+}
+
+fn mark_seq_tree_no_coalesce(f: &Function, seq_id: SeqId, out: &mut FxHashSet<SeqId>) {
+    out.insert(seq_id);
+    for &sid in &f.seqs[seq_id].stmts {
+        match &f.stmts[sid] {
+            Stmt::If { then, else_, .. } => {
+                mark_seq_tree_no_coalesce(f, *then, out);
+                mark_seq_tree_no_coalesce(f, *else_, out);
+            }
+            Stmt::Switch { cases, default, .. } => {
+                for c in cases {
+                    mark_seq_tree_no_coalesce(f, c.body, out);
+                }
+                if let Some(d) = default {
+                    mark_seq_tree_no_coalesce(f, *d, out);
+                }
+            }
+            Stmt::Block { body, .. } | Stmt::Loop { body, .. } => {
+                mark_seq_tree_no_coalesce(f, *body, out);
+            }
+            Stmt::Let { .. } | Stmt::Dup(_) | Stmt::Drop(_) | Stmt::Protect { .. } => {}
+        }
+    }
+}
+
+fn mark_recur_tree_protection(
+    f: &Function,
+    node: &IfConvRecur,
+    plan: &IfConvRecurPlan,
+    use_counts: &FxHashMap<VarId, u32>,
+    prot: &mut IfConvProtection,
+) {
+    match node {
+        IfConvRecur::Leaf {
+            seq_id,
+            stmts,
+            args,
+        } => {
+            prot.no_coalesce_seqs.insert(*seq_id);
+            for (k, arg) in args.iter().enumerate() {
+                if let Operand::Var(v) = arg {
+                    if plan.common_inc_vars.contains(&k) {
+                        prot.skipped_vars.insert(*v);
+                    } else if plan.deferred_ops.contains_key(v) {
+                        // AArch64 skips materializing deferred ops; x86_64 still evaluates them
+                        // in leaves, so keep them in `protected_vars` for x86_64 scratch safety!
+                        prot.skipped_vars.insert(*v);
+                        prot.protected_vars.insert(*v);
+                    } else {
+                        prot.protected_vars.insert(*v);
+                    }
+                }
+            }
+            // Protect operands of deferred ops so they aren't clobbered by local scratch.
+            for (op_a, op_b) in plan.deferred_ops.values().map(|(_, a, b)| (a, b)) {
+                if let Operand::Var(v) = op_a {
+                    prot.protected_vars.insert(*v);
+                }
+                if let Operand::Var(v) = op_b {
+                    prot.protected_vars.insert(*v);
+                }
+            }
+            // Also scan leaf stmts for nested `IfConvValue` (to protect their `cmp_args`).
+            scan_stmts_for_if_conv(f, stmts, use_counts, None, prot);
+        }
+        IfConvRecur::Branch {
+            prefix_stmts,
+            cmp_args,
+            then_seq,
+            else_seq,
+            then,
+            else_,
+            ..
+        } => {
+            prot.no_coalesce_seqs.insert(*then_seq);
+            prot.no_coalesce_seqs.insert(*else_seq);
+            for a in cmp_args {
+                if let Operand::Var(v) = a {
+                    prot.protected_vars.insert(*v);
+                }
+            }
+            scan_stmts_for_if_conv(f, prefix_stmts, use_counts, None, prot);
+            mark_recur_tree_protection(f, then, plan, use_counts, prot);
+            mark_recur_tree_protection(f, else_, plan, use_counts, prot);
+        }
+    }
+}
+
+fn scan_stmts_for_if_conv(
+    f: &Function,
+    stmts: &[emela_lir::StmtId],
+    use_counts: &FxHashMap<VarId, u32>,
+    loop_vars: Option<&[VarId]>,
+    prot: &mut IfConvProtection,
+) {
+    let mut idx = 0;
+    while idx < stmts.len() {
+        if let Some(lvs) = loop_vars
+            && let Some(plan) = match_if_conv_recur(f, stmts, idx, use_counts, lvs)
+        {
+            mark_recur_tree_protection(f, &plan.tree, &plan, use_counts, prot);
+            idx += 2;
+            continue;
+        }
+        if let Some(val_if) = match_if_conv_value(f, stmts, idx, use_counts) {
+            mark_seq_tree_no_coalesce(f, val_if.then, &mut prot.no_coalesce_seqs);
+            mark_seq_tree_no_coalesce(f, val_if.else_, &mut prot.no_coalesce_seqs);
+            prot.protected_vars.insert(val_if.dst);
+            for a in &val_if.cmp_args {
+                if let Operand::Var(v) = a {
+                    prot.protected_vars.insert(*v);
+                }
+            }
+            scan_stmts_for_if_conv(f, &f.seqs[val_if.then].stmts, use_counts, None, prot);
+            scan_stmts_for_if_conv(f, &f.seqs[val_if.else_].stmts, use_counts, None, prot);
+            idx += 2;
+            continue;
+        }
+        match &f.stmts[stmts[idx]] {
+            Stmt::If { then, else_, .. } => {
+                scan_stmts_for_if_conv(f, &f.seqs[*then].stmts, use_counts, loop_vars, prot);
+                scan_stmts_for_if_conv(f, &f.seqs[*else_].stmts, use_counts, loop_vars, prot);
+            }
+            Stmt::Switch { cases, default, .. } => {
+                for c in cases {
+                    scan_stmts_for_if_conv(f, &f.seqs[c.body].stmts, use_counts, loop_vars, prot);
+                }
+                if let Some(d) = default {
+                    scan_stmts_for_if_conv(f, &f.seqs[*d].stmts, use_counts, loop_vars, prot);
+                }
+            }
+            Stmt::Loop { vars, body, .. } => {
+                scan_stmts_for_if_conv(f, &f.seqs[*body].stmts, use_counts, Some(vars), prot);
+            }
+            Stmt::Block { body, .. } => {
+                scan_stmts_for_if_conv(f, &f.seqs[*body].stmts, use_counts, loop_vars, prot);
+            }
+            Stmt::Let { .. } | Stmt::Dup(_) | Stmt::Drop(_) | Stmt::Protect { .. } => {}
+        }
+        idx += 1;
+    }
+}
+
+pub(super) fn match_cons_list_builder(f: &Function) -> Option<ConsListBuilder> {
+    let body = f.body?;
+    if f.external.is_some() || f.suspends || f.fails || f.env.is_some() || f.params.len() > 8 {
+        return None;
+    }
+    let mut def_depth = FxHashMap::default();
+    let mut scores = FxHashMap::default();
+    let mut use_counts = FxHashMap::default();
+    for &p in &f.params {
+        def_depth.insert(p, 0);
+        *scores.entry(p).or_insert(0) += 4;
+    }
+    analyze_seq(f, body, 0, &mut def_depth, &mut scores, &mut use_counts);
+
+    let bseq = &f.seqs[body];
+    let Term::Return(Some(Operand::Var(ret_v))) = &bseq.term else {
+        return None;
+    };
+    let eff: Vec<emela_lir::StmtId> = bseq
+        .stmts
+        .iter()
+        .copied()
+        .filter(|&s| !matches!(f.stmts[s], Stmt::Dup(_) | Stmt::Drop(_)))
+        .collect();
+    let loop_sid = *eff.last()?;
+    let Stmt::Loop {
+        dst: Some(loop_dst),
+        vars,
+        inits,
+        body: loop_body,
+    } = &f.stmts[loop_sid]
+    else {
+        return None;
+    };
+    if loop_dst != ret_v {
+        return None;
+    }
+    let cl = match_canonical_loop(f, *loop_body, &use_counts)?;
+    if cl.cmp_ty != PrimTy::I32 {
+        return None;
+    }
+    let is_lt_guard = (cl.cmp_op == PrimOp::Lt && cl.continue_on_true)
+        || (cl.cmp_op == PrimOp::Ge && !cl.continue_on_true);
+    if !is_lt_guard {
+        return None;
+    }
+    let Operand::Var(iv) = cl.cmp_args[0] else {
+        return None;
+    };
+    let iv_pos = vars.iter().position(|&v| v == iv)?;
+    let iv_init_param = match &inits[iv_pos] {
+        Operand::Const(Const::Int(0)) => None,
+        Operand::Var(p) => Some(f.params.iter().position(|&fp| fp == *p)?),
+        _ => return None,
+    };
+    let limit = cl.cmp_args[1].clone();
+    if let Operand::Var(lv) = &limit {
+        // `limit` must be loop-invariant (a param or defined before the loop in `bseq`).
+        let defined_before = f.params.contains(lv)
+            || eff[..eff.len() - 1]
+                .iter()
+                .any(|&s| f.stmts[s].dst() == Some(*lv));
+        if vars.contains(lv) || !defined_before {
+            return None;
+        }
+    }
+
+    // `exit_seq` must simply yield `acc`!
+    let eseq = &f.seqs[cl.exit_seq];
+    if eseq
+        .stmts
+        .iter()
+        .any(|&s| !matches!(f.stmts[s], Stmt::Dup(_) | Stmt::Drop(_)))
+    {
+        return None;
+    }
+    let Term::Yield(Some(Operand::Var(acc))) = &eseq.term else {
+        return None;
+    };
+    let acc_pos = vars.iter().position(|&v| v == *acc)?;
+    if acc_pos == iv_pos || use_counts.get(acc).copied().unwrap_or(0) != 2 {
+        return None;
+    }
+    // `inits[acc_pos]` must be either a local `[]` or a parameter (verified `[]` at the call site).
+    let Operand::Var(init_acc_v) = inits[acc_pos] else {
+        return None;
+    };
+    let is_local_empty_list = eff[..eff.len() - 1].iter().any(|&s| {
+        matches!(
+            &f.stmts[s],
+            Stmt::Let {
+                dst: Some(d),
+                value: Value::List { elems, tail: None },
+                on_suspend: None,
+                ..
+            } if *d == init_acc_v && elems.is_empty()
+        )
+    });
+    let acc_init_param = if is_local_empty_list {
+        None
+    } else {
+        Some(f.params.iter().position(|&fp| fp == init_acc_v)?)
+    };
+
+    // `recur_seq` must increment `iv` by +1 and prepend a single element `[elem, ..acc]`!
+    let rseq = &f.seqs[cl.recur_seq];
+    let Operand::Var(iv_next) = cl.recur_args[iv_pos] else {
+        return None;
+    };
+    let iv_is_plus_one = rseq.stmts.iter().any(|&s| {
+        matches!(
+            &f.stmts[s],
+            Stmt::Let {
+                dst: Some(d),
+                value: Value::Prim {
+                    op: PrimOp::Add,
+                    ty: PrimTy::I32,
+                    args,
+                },
+                on_suspend: None,
+                ..
+            } if *d == iv_next
+                && ((args[0] == Operand::Var(iv) && args[1] == Operand::Const(Const::Int(1)))
+                    || (args[1] == Operand::Var(iv) && args[0] == Operand::Const(Const::Int(1))))
+        )
+    });
+    if !iv_is_plus_one {
+        return None;
+    }
+    let Operand::Var(acc_next) = cl.recur_args[acc_pos] else {
+        return None;
+    };
+    if use_counts.get(&acc_next).copied().unwrap_or(0) != 1 {
+        return None;
+    }
+    let has_single_cons = rseq.stmts.iter().any(|&s| {
+        matches!(
+            &f.stmts[s],
+            Stmt::Let {
+                dst: Some(d),
+                value: Value::List { elems, tail: Some(t) },
+                on_suspend: None,
+                ..
+            } if *d == acc_next && elems.len() == 1 && *t == Operand::Var(*acc)
+        )
+    });
+    if !has_single_cons {
+        return None;
+    }
+    Some(ConsListBuilder {
+        loop_body: *loop_body,
+        iv,
+        acc: *acc,
+        limit,
+        cons_dst: acc_next,
+        iv_init_param,
+        acc_init_param,
+    })
+}
+
+pub(super) fn call_args_match_fused_builder(
+    f: &Function,
+    stmts_before: &[emela_lir::StmtId],
+    call_args: &[Operand],
+    fb: &ConsListBuilder,
+) -> bool {
+    if let Some(iv_p) = fb.iv_init_param
+        && call_args.get(iv_p) != Some(&Operand::Const(Const::Int(0)))
+    {
+        return false;
+    }
+    if let Some(acc_p) = fb.acc_init_param {
+        let Some(Operand::Var(v)) = call_args.get(acc_p) else {
+            return false;
+        };
+        let is_empty = stmts_before.iter().any(|&s| {
+            matches!(
+                &f.stmts[s],
+                Stmt::Let {
+                    dst: Some(d),
+                    value: Value::List { elems, tail: None },
+                    on_suspend: None,
+                    ..
+                } if *d == *v && elems.is_empty()
+            )
+        });
+        if !is_empty {
+            return false;
+        }
+    }
+    true
+}
+
+pub(super) fn match_array_from_list_call_fusion(
+    f: &Function,
+    stmts: &[emela_lir::StmtId],
+    idx: usize,
+    use_counts: &FxHashMap<VarId, u32>,
+) -> Option<(FnId, Vec<Operand>, Option<VarId>, usize)> {
+    let Stmt::Let {
+        dst: Some(list_v),
+        value:
+            Value::Call {
+                callee: Callee::Direct(cid),
+                args,
+                on_fail: None,
+                ..
+            },
+        on_suspend: None,
+        ..
+    } = &f.stmts[stmts[idx]]
+    else {
+        return None;
+    };
+    if use_counts.get(list_v).copied().unwrap_or(0) != 1 {
+        return None;
+    }
+    let mut j = idx + 1;
+    while j < stmts.len() && matches!(f.stmts[stmts[j]], Stmt::Dup(_) | Stmt::Drop(_)) {
+        j += 1;
+    }
+    if j >= stmts.len() {
+        return None;
+    }
+    let Stmt::Let {
+        dst: arr_dst,
+        value:
+            Value::Builtin {
+                op: Builtin::ArrayFromList,
+                args: afl_args,
+            },
+        on_suspend: None,
+        ..
+    } = &f.stmts[stmts[j]]
+    else {
+        return None;
+    };
+    if afl_args.first() != Some(&Operand::Var(*list_v)) {
+        return None;
+    }
+    Some((*cid, args.clone(), *arr_dst, j + 1 - idx))
+}
+
+fn collect_needed_fused_builders_in_seq(
+    f: &Function,
+    seq_id: SeqId,
+    use_counts: &FxHashMap<VarId, u32>,
+    candidates: &FxHashMap<FnId, ConsListBuilder>,
+    needed: &mut FxHashSet<FnId>,
+) {
+    let stmts = &f.seqs[seq_id].stmts;
+    for idx in 0..stmts.len() {
+        if let Some((cid, call_args, _, _)) =
+            match_array_from_list_call_fusion(f, stmts, idx, use_counts)
+            && let Some(cb) = candidates.get(&cid)
+            && call_args_match_fused_builder(f, &stmts[..idx], &call_args, cb)
+        {
+            needed.insert(cid);
+        }
+        match &f.stmts[stmts[idx]] {
+            Stmt::If { then, else_, .. } => {
+                collect_needed_fused_builders_in_seq(f, *then, use_counts, candidates, needed);
+                collect_needed_fused_builders_in_seq(f, *else_, use_counts, candidates, needed);
+            }
+            Stmt::Switch { cases, default, .. } => {
+                for c in cases {
+                    collect_needed_fused_builders_in_seq(f, c.body, use_counts, candidates, needed);
+                }
+                if let Some(d) = default {
+                    collect_needed_fused_builders_in_seq(f, *d, use_counts, candidates, needed);
+                }
+            }
+            Stmt::Loop { body, .. } | Stmt::Block { body, .. } => {
+                collect_needed_fused_builders_in_seq(f, *body, use_counts, candidates, needed);
+            }
+            Stmt::Let { .. } | Stmt::Dup(_) | Stmt::Drop(_) | Stmt::Protect { .. } => {}
+        }
+    }
+}
+
+pub(super) fn collect_fused_array_builders(m: &Module) -> FxHashMap<FnId, ConsListBuilder> {
+    let mut candidates = FxHashMap::default();
+    for (id, f) in m.functions.iter() {
+        if let Some(cb) = match_cons_list_builder(f) {
+            candidates.insert(id, cb);
+        }
+    }
+    if candidates.is_empty() {
+        return FxHashMap::default();
+    }
+    let mut needed = FxHashSet::default();
+    for (_, f) in m.functions.iter() {
+        let Some(body) = f.body else {
+            continue;
+        };
+        let mut def_depth = FxHashMap::default();
+        let mut scores = FxHashMap::default();
+        let mut use_counts = FxHashMap::default();
+        for &p in &f.params {
+            def_depth.insert(p, 0);
+        }
+        analyze_seq(f, body, 0, &mut def_depth, &mut scores, &mut use_counts);
+        collect_needed_fused_builders_in_seq(f, body, &use_counts, &candidates, &mut needed);
+    }
+    candidates.retain(|id, _| needed.contains(id));
+    candidates
+}
+
+pub(super) fn collect_if_conv_protection(
+    f: &Function,
+    body: SeqId,
+    use_counts: &FxHashMap<VarId, u32>,
+) -> IfConvProtection {
+    let mut prot = IfConvProtection {
+        no_coalesce_seqs: FxHashSet::default(),
+        protected_vars: FxHashSet::default(),
+        skipped_vars: FxHashSet::default(),
+    };
+    scan_stmts_for_if_conv(f, &f.seqs[body].stmts, use_counts, None, &mut prot);
+    prot
+}
+
 fn stmt_is_barrier_for_caller_saved(f: &Function, stmt: &Stmt) -> bool {
     match stmt {
         Stmt::Let { dst, value, .. } => !value_is_pure_fast_step(f, *dst, value),
@@ -1657,6 +2875,7 @@ pub(super) fn assign_call_free_seq_locals<R: Copy + PartialEq>(
     seq_id: SeqId,
     use_counts: &FxHashMap<VarId, u32>,
     coalesced: &FxHashMap<VarId, VarId>,
+    protected_vars: &FxHashSet<VarId>,
     pool: &[R],
     out: &mut FxHashMap<VarId, R>,
 ) {
@@ -1672,6 +2891,7 @@ pub(super) fn assign_call_free_seq_locals<R: Copy + PartialEq>(
         } = &f.stmts[sid]
         {
             if coalesced.contains_key(v)
+                || protected_vars.contains(v)
                 || out.contains_key(v)
                 || matches!(f.vars[*v].repr, Repr::Void | Repr::F64)
                 // `Value::List` and `Value::Runtime(Concat)` store into `dst` and then call
@@ -1746,19 +2966,59 @@ pub(super) fn assign_call_free_seq_locals<R: Copy + PartialEq>(
     for &sid in &seq.stmts {
         match &f.stmts[sid] {
             Stmt::If { then, else_, .. } => {
-                assign_call_free_seq_locals(f, *then, use_counts, coalesced, pool, out);
-                assign_call_free_seq_locals(f, *else_, use_counts, coalesced, pool, out);
+                assign_call_free_seq_locals(
+                    f,
+                    *then,
+                    use_counts,
+                    coalesced,
+                    protected_vars,
+                    pool,
+                    out,
+                );
+                assign_call_free_seq_locals(
+                    f,
+                    *else_,
+                    use_counts,
+                    coalesced,
+                    protected_vars,
+                    pool,
+                    out,
+                );
             }
             Stmt::Switch { cases, default, .. } => {
                 for c in cases {
-                    assign_call_free_seq_locals(f, c.body, use_counts, coalesced, pool, out);
+                    assign_call_free_seq_locals(
+                        f,
+                        c.body,
+                        use_counts,
+                        coalesced,
+                        protected_vars,
+                        pool,
+                        out,
+                    );
                 }
                 if let Some(d) = default {
-                    assign_call_free_seq_locals(f, *d, use_counts, coalesced, pool, out);
+                    assign_call_free_seq_locals(
+                        f,
+                        *d,
+                        use_counts,
+                        coalesced,
+                        protected_vars,
+                        pool,
+                        out,
+                    );
                 }
             }
             Stmt::Loop { body, .. } | Stmt::Block { body, .. } => {
-                assign_call_free_seq_locals(f, *body, use_counts, coalesced, pool, out);
+                assign_call_free_seq_locals(
+                    f,
+                    *body,
+                    use_counts,
+                    coalesced,
+                    protected_vars,
+                    pool,
+                    out,
+                );
             }
             Stmt::Let { .. } | Stmt::Dup(_) | Stmt::Drop(_) | Stmt::Protect { .. } => {}
         }
@@ -1772,6 +3032,7 @@ pub(super) fn assign_call_free_seq_f64_locals<R: Copy + PartialEq>(
     seq_id: SeqId,
     use_counts: &FxHashMap<VarId, u32>,
     coalesced: &FxHashMap<VarId, VarId>,
+    protected_vars: &FxHashSet<VarId>,
     pool: &[R],
     out: &mut FxHashMap<VarId, R>,
 ) -> usize {
@@ -1784,7 +3045,11 @@ pub(super) fn assign_call_free_seq_f64_locals<R: Copy + PartialEq>(
             ..
         } = &f.stmts[sid]
         {
-            if coalesced.contains_key(v) || out.contains_key(v) || f.vars[*v].repr != Repr::F64 {
+            if coalesced.contains_key(v)
+                || protected_vars.contains(v)
+                || out.contains_key(v)
+                || f.vars[*v].repr != Repr::F64
+            {
                 continue;
             }
             let total_uses = use_counts.get(v).copied().unwrap_or(0);
@@ -1836,33 +3101,196 @@ pub(super) fn assign_call_free_seq_f64_locals<R: Copy + PartialEq>(
         match &f.stmts[sid] {
             Stmt::If { then, else_, .. } => {
                 max_used = max_used.max(assign_call_free_seq_f64_locals(
-                    f, *then, use_counts, coalesced, pool, out,
+                    f,
+                    *then,
+                    use_counts,
+                    coalesced,
+                    protected_vars,
+                    pool,
+                    out,
                 ));
                 max_used = max_used.max(assign_call_free_seq_f64_locals(
-                    f, *else_, use_counts, coalesced, pool, out,
+                    f,
+                    *else_,
+                    use_counts,
+                    coalesced,
+                    protected_vars,
+                    pool,
+                    out,
                 ));
             }
             Stmt::Switch { cases, default, .. } => {
                 for c in cases {
                     max_used = max_used.max(assign_call_free_seq_f64_locals(
-                        f, c.body, use_counts, coalesced, pool, out,
+                        f,
+                        c.body,
+                        use_counts,
+                        coalesced,
+                        protected_vars,
+                        pool,
+                        out,
                     ));
                 }
                 if let Some(d) = default {
                     max_used = max_used.max(assign_call_free_seq_f64_locals(
-                        f, *d, use_counts, coalesced, pool, out,
+                        f,
+                        *d,
+                        use_counts,
+                        coalesced,
+                        protected_vars,
+                        pool,
+                        out,
                     ));
                 }
             }
             Stmt::Loop { body, .. } | Stmt::Block { body, .. } => {
                 max_used = max_used.max(assign_call_free_seq_f64_locals(
-                    f, *body, use_counts, coalesced, pool, out,
+                    f,
+                    *body,
+                    use_counts,
+                    coalesced,
+                    protected_vars,
+                    pool,
+                    out,
                 ));
             }
             Stmt::Let { .. } | Stmt::Dup(_) | Stmt::Drop(_) | Stmt::Protect { .. } => {}
         }
     }
     max_used
+}
+
+pub(super) fn collect_loop_int_consts(
+    f: &Function,
+    seq_id: SeqId,
+    in_loop: bool,
+    counts: &mut FxHashMap<u64, u32>,
+) {
+    let record_op = |op: &Operand, is_cmp_or_add: bool, counts: &mut FxHashMap<u64, u32>| {
+        let val = match op {
+            Operand::Const(Const::Int(i)) => {
+                if is_cmp_or_add && (0..4096).contains(i) {
+                    return;
+                }
+                if *i >= 0 && *i <= 0xFFFF && !is_cmp_or_add {
+                    // Single `movz` is cheap unless used repeatedly inside a loop; still hoist > 4095!
+                    if *i < 4096 {
+                        return;
+                    }
+                }
+                (*i as i64) as u64
+            }
+            Operand::Const(Const::Int64(i)) => {
+                if is_cmp_or_add && (0..4096).contains(i) {
+                    return;
+                }
+                if *i >= 0 && *i < 4096 {
+                    return;
+                }
+                *i as u64
+            }
+            Operand::Var(_)
+            | Operand::Const(Const::Float(_) | Const::Bool(_) | Const::String(_) | Const::Unit) => {
+                return;
+            }
+        };
+        // Weight multi-instruction constants (> 16-bit) higher since hoisting saves 2+ insts per use!
+        let weight = if val <= 0xFFFF || (!val) <= 0xFFFF {
+            1
+        } else {
+            3
+        };
+        *counts.entry(val).or_insert(0) += weight;
+    };
+    let seq = &f.seqs[seq_id];
+    for &sid in &seq.stmts {
+        match &f.stmts[sid] {
+            Stmt::Let { value, .. } => match value {
+                Value::Prim { op, ty, args } if in_loop && *ty != PrimTy::F64 => {
+                    if matches!(op, PrimOp::Div | PrimOp::Rem)
+                        && *ty == PrimTy::I32
+                        && let Operand::Const(Const::Int(d)) = args[1]
+                        && d >= 2
+                    {
+                        let (m_u32, _) = magic_u32_for_signed_div32(d);
+                        let w = if m_u32 > 0xFFFF { 3 } else { 1 };
+                        *counts.entry(m_u32 as u64).or_insert(0) += w;
+                    } else if *op == PrimOp::Mul {
+                        for a in args {
+                            // Don't hoist strength-reduced small multipliers (`2^s`, `2^s+1`, `2^s-1`).
+                            let is_strength_reduced = matches!(
+                                a,
+                                Operand::Const(Const::Int(c))
+                                    if matches!(*c, 0 | 1 | 2 | 3 | 4 | 5 | 7 | 8 | 9 | 15 | 16 | 17 | 31 | 32 | 33 | 63 | 64 | 65)
+                            );
+                            if !is_strength_reduced {
+                                record_op(a, false, counts);
+                            }
+                        }
+                    } else {
+                        let is_imm12_op = matches!(
+                            op,
+                            PrimOp::Add
+                                | PrimOp::Sub
+                                | PrimOp::Eq
+                                | PrimOp::Ne
+                                | PrimOp::Lt
+                                | PrimOp::Le
+                                | PrimOp::Gt
+                                | PrimOp::Ge
+                        );
+                        for a in args {
+                            record_op(a, is_imm12_op, counts);
+                        }
+                    }
+                }
+                Value::Const(_)
+                | Value::Prim { .. }
+                | Value::Builtin { .. }
+                | Value::Call { .. }
+                | Value::Runtime { .. }
+                | Value::Make { .. }
+                | Value::Field { .. }
+                | Value::Tag(_)
+                | Value::Coerce(_)
+                | Value::Tuple(_)
+                | Value::TupleGet { .. }
+                | Value::List { .. }
+                | Value::ListIsEmpty(_)
+                | Value::ListHead(_)
+                | Value::ListTail(_)
+                | Value::MakeClosure { .. }
+                | Value::EnvGet { .. }
+                | Value::EvLookup { .. }
+                | Value::EvExtend { .. }
+                | Value::FnRef(_)
+                | Value::Closure(_)
+                | Value::Handler { .. }
+                | Value::Fiber { .. }
+                | Value::IsError { .. }
+                | Value::AsError { .. } => {}
+            },
+            Stmt::If { then, else_, .. } => {
+                collect_loop_int_consts(f, *then, in_loop, counts);
+                collect_loop_int_consts(f, *else_, in_loop, counts);
+            }
+            Stmt::Switch { cases, default, .. } => {
+                for c in cases {
+                    collect_loop_int_consts(f, c.body, in_loop, counts);
+                }
+                if let Some(d) = default {
+                    collect_loop_int_consts(f, *d, in_loop, counts);
+                }
+            }
+            Stmt::Loop { body, .. } => {
+                collect_loop_int_consts(f, *body, true, counts);
+            }
+            Stmt::Block { body, .. } => {
+                collect_loop_int_consts(f, *body, in_loop, counts);
+            }
+            Stmt::Dup(_) | Stmt::Drop(_) | Stmt::Protect { .. } => {}
+        }
+    }
 }
 
 pub(super) fn collect_loop_f64_consts(
@@ -2528,6 +3956,12 @@ pub(crate) fn emit_aarch64(
         return Err(e.errors);
     }
 
+    let fused_builders = collect_fused_array_builders(m);
+    for (cid, fb) in &fused_builders {
+        let lbl = e.buf.new_label();
+        e.fused_array_labels.insert(*cid, (lbl, fb.clone()));
+    }
+
     // 1. Entrypoint `_start` / `LC_MAIN` at offset 0.
     let entry_offset = e.buf.cur_offset();
     e.buf.bind(entry_label);
@@ -2545,7 +3979,13 @@ pub(crate) fn emit_aarch64(
             e.buf.b(e.exit_helper);
             continue;
         }
-        e.emit_function(id, f);
+        e.emit_function(id, f, None);
+        if let Some(fb) = fused_builders.get(&id) {
+            let (flbl, _) = &e.fused_array_labels[&id];
+            let flbl = *flbl;
+            e.buf.bind(flbl);
+            e.emit_function(id, f, Some(fb.clone()));
+        }
     }
 
     if !e.errors.is_empty() {
@@ -2609,6 +4049,7 @@ impl<'a> AArch64Emitter<'a> {
             platform,
             buf,
             fn_labels: FxHashMap::default(),
+            fused_array_labels: FxHashMap::default(),
             strings: FxHashMap::default(),
             defect_div0,
             defect_shift,
@@ -2847,6 +4288,12 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.ret();
 
         // _em_uint_to_str(x0 = unsigned u64) / _em_int_to_str(x0 = signed i64) -> x0 = string_obj_ptr
+        let mut d100 = Vec::with_capacity(200);
+        for n in 0u8..100 {
+            d100.push(b'0' + (n / 10));
+            d100.push(b'0' + (n % 10));
+        }
+        let digits100_lbl = self.buf.add_rodata(d100);
         let fmt_int_common = self.buf.new_label();
         self.buf.bind(self.uint_to_str_helper);
         self.buf.movz(1, 0, 0); // is_signed = 0
@@ -2855,8 +4302,9 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.bind(self.int_to_str_helper);
         self.buf.movz(1, 1, 0); // is_signed = 1
         self.buf.bind(fmt_int_common);
-        // Fast frameless int/uint formatter: ZERO callee-saved stp/ldp on fast path, exact
-        // unsigned magic `/10` for all `n <= u32::MAX`, inline 32B bump alloc, 3-qword copy!
+        // Fast frameless Base-100 int/uint formatter: ZERO callee-saved stp/ldp on fast path,
+        // 2-digits-per-iter LUT with exact unsigned magic `/100` (`(n * 0x51EB851F) >> 37`) for
+        // all `n <= u32::MAX`, inline 32B bump alloc, unrolled 3-qword copy!
         // Stack: [sp+0..48] = scratch, [sp+48..80] = rare slow-alloc save (x29, x30, x9, x11).
         self.buf.sub_imm64(31, 31, 80);
         self.buf.add_imm64(9, 31, 24);
@@ -2872,10 +4320,10 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.neg_reg(true, 0, 0);
         self.buf.bind(non_neg);
 
-        self.buf.movz(13, 10, 0);
         let fast_u32_init = self.buf.new_label();
         self.buf.lsr_imm64(14, 0, 32);
         self.buf.cbz(true, 14, fast_u32_init);
+        self.buf.movz(13, 10, 0);
         let big_loop = self.buf.new_label();
         self.buf.bind(big_loop);
         self.buf.udiv_reg(true, 14, 0, 13);
@@ -2888,20 +4336,43 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.lsr_imm64(14, 0, 32);
         self.buf.cbnz(true, 14, big_loop);
 
-        // Exact unsigned magic `/ 10` for all `0 <= n <= u32::MAX`: `q = (n * 0xCCCCCCCD) >> 35`.
+        // Exact unsigned magic `/ 100` for all `0 <= n <= u32::MAX`: `q = (n * 0x51EB851F) >> 37`.
         self.buf.bind(fast_u32_init);
-        self.buf.load_imm64(10, 0x0000_0000_CCCC_CCCD);
-        let fast_dig = self.buf.new_label();
-        self.buf.bind(fast_dig);
+        self.buf.adr(16, digits100_lbl);
+        self.buf.load_imm64(10, 0x0000_0000_51EB_851F);
+        self.buf.movz(13, 100, 0);
+        let fast_dig100 = self.buf.new_label();
+        let lt100 = self.buf.new_label();
+        let lt10 = self.buf.new_label();
+        let done_dig = self.buf.new_label();
+        self.buf.bind(fast_dig100);
+        self.buf.cmp_imm(true, 0, 100);
+        self.buf.b_cond(Cond::Cc, lt100);
         self.buf.mul_reg(true, 14, 0, 10);
-        self.buf.lsr_imm64(14, 14, 35); // q = n / 10
-        self.buf.msub_reg(true, 15, 14, 13, 0); // rem = n - q * 10
-        self.buf.add_imm64(15, 15, b'0' as u32);
+        self.buf.lsr_imm64(14, 14, 37); // q = n / 100
+        self.buf.msub_reg(true, 15, 14, 13, 0); // rem = n - q * 100
+        self.buf.ldrh_reg_lsl1(15, 16, 15);
+        self.buf.sub_imm64(9, 9, 2);
+        self.buf.strh_uoff(15, 9, 0);
+        self.buf.add_imm64(11, 11, 2);
+        self.buf.mov_reg(0, 14);
+        self.buf.b(fast_dig100);
+
+        self.buf.bind(lt100);
+        self.buf.cmp_imm(true, 0, 10);
+        self.buf.b_cond(Cond::Cc, lt10);
+        self.buf.ldrh_reg_lsl1(15, 16, 0);
+        self.buf.sub_imm64(9, 9, 2);
+        self.buf.strh_uoff(15, 9, 0);
+        self.buf.add_imm64(11, 11, 2);
+        self.buf.b(done_dig);
+
+        self.buf.bind(lt10);
+        self.buf.add_imm64(15, 0, b'0' as u32);
         self.buf.sub_imm64(9, 9, 1);
         self.buf.strb_uoff(15, 9, 0);
         self.buf.add_imm64(11, 11, 1);
-        self.buf.mov_reg(0, 14);
-        self.buf.cbnz(true, 0, fast_dig);
+        self.buf.bind(done_dig);
 
         let no_minus = self.buf.new_label();
         self.buf.cbz(true, 12, no_minus);
@@ -3019,37 +4490,56 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.ret();
 
         // _em_concat_n(x0 = *const *const String, x1 = count) -> x0 = new string_obj_ptr
-        // One-shot allocation + single-pass copy for N-part string interpolation (O(N), not O(N^2)!).
+        // Frameless fast-path: ZERO callee-saved pushes/pops and inline bump allocation!
         self.buf.bind(self.concat_n_helper);
-        self.buf.stp_pre(29, 30, 31, -16);
-        self.buf.stp_pre(19, 20, 31, -16);
-        self.buf.stp_pre(21, 22, 31, -16);
-        self.buf.mov_reg(19, 0); // parts array ptr
-        self.buf.mov_reg(20, 1); // count
-        self.buf.movz(21, 0, 0); // total_bytes
-        self.buf.mov_reg(9, 19); // cursor
-        self.buf.mov_reg(10, 20); // remaining
+        self.buf.mov_reg(2, 0); // x2 = parts array ptr
+        self.buf.mov_reg(3, 1); // x3 = count
+        self.buf.movz(4, 0, 0); // x4 = total_bytes
+        self.buf.mov_reg(9, 2); // cursor
+        self.buf.mov_reg(10, 3); // remaining
         let cn_p1 = self.buf.new_label();
         let cn_p1_done = self.buf.new_label();
         self.buf.bind(cn_p1);
         self.buf.cbz(true, 10, cn_p1_done);
         self.buf.ldr_uoff64(11, 9, 0);
         self.buf.ldr_uoff64(12, 11, 0);
-        self.buf.add_reg(true, 21, 21, 12);
+        self.buf.add_reg(true, 4, 4, 12);
         self.buf.add_imm64(9, 9, 8);
         self.buf.sub_imm64(10, 10, 1);
         self.buf.b(cn_p1);
         self.buf.bind(cn_p1_done);
-        self.buf.add_imm64(0, 21, 16);
+
+        // Inline 8-byte aligned bump alloc: `bytes = (total_bytes + 16 + 7) & !7`.
+        self.buf.add_imm64(11, 4, 23);
+        self.buf.and_align8(11, 11);
+        self.buf.mov_reg(5, 27); // x5 = out_ptr
+        self.buf.add_reg(true, 12, 5, 11);
+        let cn_alloc_slow = self.buf.new_label();
+        let cn_alloc_ok = self.buf.new_label();
+        self.buf.cmp_reg(true, 12, 28);
+        self.buf.b_cond(Cond::Hi, cn_alloc_slow);
+        self.buf.mov_reg(27, 12);
+        self.buf.b(cn_alloc_ok);
+        self.buf.bind(cn_alloc_slow);
+        self.buf.stp_pre(29, 30, 31, -16);
+        self.buf.stp_pre(2, 3, 31, -16);
+        self.buf.stp_pre(4, 15, 31, -16);
+        self.buf.mov_reg(0, 11);
         self.buf.bl(self.alloc_helper);
-        self.buf.str_uoff64(21, 0, 0);
-        self.buf.add_imm64(10, 0, 8); // dst byte cursor
-        self.buf.mov_reg(9, 19); // parts cursor
-        self.buf.mov_reg(22, 20); // remaining
+        self.buf.mov_reg(5, 0);
+        self.buf.ldp_post(4, 15, 31, 16);
+        self.buf.ldp_post(2, 3, 31, 16);
+        self.buf.ldp_post(29, 30, 31, 16);
+        self.buf.bind(cn_alloc_ok);
+
+        self.buf.str_uoff64(4, 5, 0);
+        self.buf.add_imm64(10, 5, 8); // dst byte cursor
+        self.buf.mov_reg(9, 2); // parts cursor
+        self.buf.mov_reg(6, 3); // remaining
         let cn_p2 = self.buf.new_label();
         let cn_p2_done = self.buf.new_label();
         self.buf.bind(cn_p2);
-        self.buf.cbz(true, 22, cn_p2_done);
+        self.buf.cbz(true, 6, cn_p2_done);
         self.buf.ldr_uoff64(13, 9, 0);
         self.buf.ldr_uoff64(12, 13, 0); // part.len
         self.buf.add_imm64(13, 13, 8); // part.bytes
@@ -3078,14 +4568,12 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.bind(cn_pdone);
         self.buf.add_reg(true, 10, 10, 12);
         self.buf.add_imm64(9, 9, 8);
-        self.buf.sub_imm64(22, 22, 1);
+        self.buf.sub_imm64(6, 6, 1);
         self.buf.b(cn_p2);
         self.buf.bind(cn_p2_done);
         self.buf.movz(15, 0, 0);
         self.buf.strb_uoff(15, 10, 0);
-        self.buf.ldp_post(21, 22, 31, 16);
-        self.buf.ldp_post(19, 20, 31, 16);
-        self.buf.ldp_post(29, 30, 31, 16);
+        self.buf.mov_reg(0, 5);
         self.buf.ret();
 
         // Static rodata Option::None object ([tag = 1u64])
@@ -4105,7 +5593,10 @@ impl<'a> AArch64Emitter<'a> {
             uses_caller_saved_pins,
             in_bounds_iv: None,
             in_bounds_arrays: Vec::new(),
+            biased_arrays: Vec::new(),
             f64_consts: FxHashMap::default(),
+            int_consts: FxHashMap::default(),
+            fused_builder: None,
         };
 
         self.buf.stp_pre(29, 30, 31, -16);
@@ -4189,7 +5680,7 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.ret();
     }
 
-    fn emit_function(&mut self, fn_id: FnId, f: &Function) {
+    fn emit_function(&mut self, fn_id: FnId, f: &Function, fused_builder: Option<ConsListBuilder>) {
         let Some(body) = f.body else {
             return;
         };
@@ -4220,28 +5711,56 @@ impl<'a> AArch64Emitter<'a> {
             return;
         }
 
+        let if_conv_prot = collect_if_conv_protection(f, body, &use_counts);
         let mut coalesced = FxHashMap::default();
-        collect_loop_coalescing(f, body, &use_counts, &mut coalesced);
+        collect_loop_coalescing(
+            f,
+            body,
+            &use_counts,
+            &if_conv_prot.no_coalesce_seqs,
+            &mut coalesced,
+        );
+        if let Some(fb) = &fused_builder {
+            // Fused `Array.from_list` reads `fb.iv` when storing `arr[limit - iv] = elem`,
+            // so `iv_next = iv + 1` must never overwrite `fb.iv` before the fused store!
+            coalesced.retain(|_, &mut lv| lv != fb.iv);
+        }
         let is_leaf = !fn_has_calls(f, body);
 
         // Assign straight-line call-free local integer temporaries to caller-saved `x12..=x15`
+        // and straight-line call-free local F64 temporaries to caller-saved `d4..=d7`
         // (reused across disjoint `If`/`Switch` branches!) in BOTH leaf and non-leaf functions!
-        // Leaf functions ALSO get `x8, x7..=x1` (8 extra caller-saved GPRs!) for cross-block vars,
-        // giving 20 total GPRs (zero stack spills even in complex deforested loops!).
+        // Leaf functions ALSO get `x8, x7..=x0` (9 extra caller-saved GPRs!) for cross-block vars
+        // and hoisted loop-invariant integer constants, giving 21 total GPRs + 28 total FPRs!
         let mut local_scratch_gprs = FxHashMap::default();
         assign_call_free_seq_locals(
             f,
             body,
             &use_counts,
             &coalesced,
+            &if_conv_prot.protected_vars,
             &[12u32, 13, 14, 15],
             &mut local_scratch_gprs,
+        );
+        let mut local_scratch_fprs = FxHashMap::default();
+        assign_call_free_seq_f64_locals(
+            f,
+            body,
+            &use_counts,
+            &coalesced,
+            &if_conv_prot.protected_vars,
+            &[4u32, 5, 6, 7],
+            &mut local_scratch_fprs,
         );
 
         let mut int_candidates: Vec<(u32, VarId)> = Vec::new();
         let mut f64_candidates: Vec<(u32, VarId)> = Vec::new();
         for (vid, vdata) in f.vars.iter() {
-            if coalesced.contains_key(&vid) || local_scratch_gprs.contains_key(&vid) {
+            if coalesced.contains_key(&vid)
+                || local_scratch_gprs.contains_key(&vid)
+                || local_scratch_fprs.contains_key(&vid)
+                || if_conv_prot.skipped_vars.contains(&vid)
+            {
                 continue;
             }
             let sc = scores.get(&vid).copied().unwrap_or(0);
@@ -4257,22 +5776,60 @@ impl<'a> AArch64Emitter<'a> {
         int_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         f64_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
-        const LEAF_EXTRA_GPRS: [u32; 8] = [8, 7, 6, 5, 4, 3, 2, 1];
+        const LEAF_EXTRA_GPRS: [u32; 9] = [8, 7, 6, 5, 4, 3, 2, 1, 0];
+        let mut int_const_pairs: Vec<(u32, u64)> = Vec::new();
+        if is_leaf {
+            let mut int_counts = FxHashMap::default();
+            collect_loop_int_consts(f, body, false, &mut int_counts);
+            int_const_pairs = int_counts.into_iter().map(|(val, c)| (c, val)).collect();
+            int_const_pairs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        }
+        // Reserve up to 2 leaf GPRs for ultra-hot multi-instruction loop constants (e.g. Warren
+        // `/100` magic `0x51eb851f` used 3x/iter or hash primes) plus all surplus leaf GPRs!
+        let total_leaf_gprs = 8 + LEAF_EXTRA_GPRS.len();
+        let hot_const_reserve = if is_leaf {
+            int_const_pairs
+                .iter()
+                .filter(|&&(w, _)| w >= 6)
+                .count()
+                .min(2)
+        } else {
+            0
+        };
         let gpr_limit = if is_leaf {
-            8 + LEAF_EXTRA_GPRS.len()
+            total_leaf_gprs - hot_const_reserve
         } else {
             8
         };
         let fpr_limit = if is_leaf { 16 } else { 8 };
         let mut gprs = FxHashMap::default();
         let mut callee_gpr_count = 0usize;
-        let mut uses_caller_saved_pins = !local_scratch_gprs.is_empty();
+        let mut uses_caller_saved_pins =
+            !local_scratch_gprs.is_empty() || !local_scratch_fprs.is_empty();
+        let mut pinned_gpr_count = 0usize;
         for (idx, &(_, vid)) in int_candidates.iter().take(gpr_limit).enumerate() {
             if idx < 8 {
                 gprs.insert(vid, 19 + idx as u32); // x19..=x26 (never x18, never x27/x28 arena!)
                 callee_gpr_count += 1;
             } else {
-                gprs.insert(vid, LEAF_EXTRA_GPRS[idx - 8]); // x8, x7..=x1 (leaf-only caller-saved!)
+                gprs.insert(vid, LEAF_EXTRA_GPRS[idx - 8]); // x8, x7..=x0 (leaf-only caller-saved!)
+                uses_caller_saved_pins = true;
+            }
+            pinned_gpr_count += 1;
+        }
+        let mut int_consts = FxHashMap::default();
+        let mut hoisted_int_list: Vec<(u64, u32)> = Vec::new();
+        if is_leaf && !int_const_pairs.is_empty() {
+            // Collect all remaining free GPRs (preferring caller-saved `LEAF_EXTRA_GPRS` so we
+            // don't push extra callee-saved pairs unnecessarily!).
+            let mut free_const_regs: Vec<u32> = Vec::new();
+            let used_extra = pinned_gpr_count.saturating_sub(8);
+            for &r in &LEAF_EXTRA_GPRS[used_extra..] {
+                free_const_regs.push(r);
+            }
+            for (&reg, &(_, val)) in free_const_regs.iter().zip(int_const_pairs.iter()) {
+                int_consts.insert(val, reg);
+                hoisted_int_list.push((val, reg));
                 uses_caller_saved_pins = true;
             }
         }
@@ -4289,6 +5846,9 @@ impl<'a> AArch64Emitter<'a> {
                 fprs.insert(vid, 16 + (idx - 8) as u32); // d16..=d23 (leaf-only caller-saved!)
                 uses_caller_saved_pins = true;
             }
+        }
+        for (vid, dreg) in local_scratch_fprs {
+            fprs.insert(vid, dreg);
         }
         // Hoist up to 8 loop-invariant F64 constants into `d24..=d31` in leaf functions!
         let mut f64_consts = FxHashMap::default();
@@ -4316,11 +5876,15 @@ impl<'a> AArch64Emitter<'a> {
         let saved_gpr_pairs = callee_gpr_count.div_ceil(2);
         let saved_fpr_pairs = callee_fpr_count.div_ceil(2);
 
-        // Assign an 8-byte stack slot below x29 only for spilled VarIds.
+        // Assign an 8-byte stack slot below x29 ONLY for live (`scores > 0`) spilled VarIds!
         let mut slots = FxHashMap::default();
         let mut next_off: i32 = 8;
         for (vid, _) in f.vars.iter() {
-            if !gprs.contains_key(&vid) && !fprs.contains_key(&vid) && !coalesced.contains_key(&vid)
+            if scores.get(&vid).copied().unwrap_or(0) > 0
+                && !gprs.contains_key(&vid)
+                && !fprs.contains_key(&vid)
+                && !coalesced.contains_key(&vid)
+                && !if_conv_prot.skipped_vars.contains(&vid)
             {
                 slots.insert(vid, next_off);
                 next_off += 8;
@@ -4348,7 +5912,10 @@ impl<'a> AArch64Emitter<'a> {
             uses_caller_saved_pins,
             in_bounds_iv: None,
             in_bounds_arrays: Vec::new(),
+            biased_arrays: Vec::new(),
             f64_consts,
+            int_consts,
+            fused_builder,
         };
 
         // Prologue: push x29, x30; x29 = sp; sp -= frame_size; save callee-saved GPR/FPR pairs.
@@ -4363,13 +5930,9 @@ impl<'a> AArch64Emitter<'a> {
             let d1 = 8 + (p as u32) * 2;
             self.buf.stp_d_pre(d1, d1 + 1, 31, -16);
         }
-        for (bits, d_reg) in hoisted_f64_list {
-            self.buf.load_imm64(9, bits);
-            self.buf.fmov_d_from_x(d_reg, 9);
-        }
 
         // Safely move incoming register params x0..x7 (guarding against clobbering unread arg
-        // regs when leaf functions pin x1..=x7!) and stack-passed params [x29, #16 + (idx-8)*8].
+        // regs when leaf functions pin x0..=x7!) and stack-passed params [x29, #16 + (idx-8)*8].
         let reg_count = f.params.len().min(8);
         let has_param_alias = ctx.uses_caller_saved_pins
             && f.params[..reg_count].iter().enumerate().any(|(i, &pid)| {
@@ -4396,6 +5959,15 @@ impl<'a> AArch64Emitter<'a> {
         for (k, &param_id) in f.params[reg_count..].iter().enumerate() {
             self.buf.ldr_uoff64(9, 29, (16 + k * 8) as u32);
             self.store_var(&ctx, param_id, 9);
+        }
+
+        // Load hoisted loop-invariant constants AFTER incoming params are moved out of x0..x7!
+        for (bits, d_reg) in hoisted_f64_list {
+            self.buf.load_imm64(9, bits);
+            self.buf.fmov_d_from_x(d_reg, 9);
+        }
+        for (val, g_reg) in hoisted_int_list {
+            self.buf.load_imm64(g_reg, val);
         }
 
         self.emit_seq(f, &mut ctx, body, None);
@@ -4466,10 +6038,20 @@ impl<'a> AArch64Emitter<'a> {
         }
     }
 
-    /// Returns a GPR holding `op` without copying if `op` is already pinned in a callee-saved GPR.
+    /// Returns a GPR holding `op` without copying if `op` is already pinned in a GPR or hoisted int constant.
     fn gpr_operand(&mut self, ctx: &FnCtx, op: &Operand, fallback: u32) -> u32 {
         if let Operand::Var(v) = op
             && let Some(&r) = ctx.gprs.get(v)
+        {
+            return r;
+        }
+        if let Operand::Const(Const::Int(i)) = op
+            && let Some(&r) = ctx.int_consts.get(&((*i as i64) as u64))
+        {
+            return r;
+        }
+        if let Operand::Const(Const::Int64(i)) = op
+            && let Some(&r) = ctx.int_consts.get(&(*i as u64))
         {
             return r;
         }
@@ -4558,6 +6140,23 @@ impl<'a> AArch64Emitter<'a> {
     fn emit_stmt_slice(&mut self, f: &Function, ctx: &mut FnCtx, stmts: &[emela_lir::StmtId]) {
         let mut idx = 0;
         while idx < stmts.len() {
+            // 0. Zero-list `Array.from_list(cons_builder(...))` stream fusion: calls the direct
+            //    array-writing companion entry point instead of building + copying a linked list!
+            if let Some((cid, call_args, arr_dst, consumed)) =
+                match_array_from_list_call_fusion(f, stmts, idx, &ctx.use_counts)
+                && let Some((flbl, fb)) = self.fused_array_labels.get(&cid).cloned()
+                && call_args_match_fused_builder(f, &stmts[..idx], &call_args, &fb)
+            {
+                for (i, arg) in call_args.iter().take(8).enumerate() {
+                    self.load_operand(ctx, arg, i as u32);
+                }
+                self.buf.bl(flbl);
+                if let Some(d) = arr_dst {
+                    self.store_var(ctx, d, 0);
+                }
+                idx += consumed;
+                continue;
+            }
             // 1. MADD fusion: `let t = a * b; let r = t + c` (or `c + t`) -> `madd r, a, b, c`!
             if idx + 1 < stmts.len()
                 && let Stmt::Let {
@@ -4608,7 +6207,23 @@ impl<'a> AArch64Emitter<'a> {
                     continue;
                 }
             }
-            // 2. Fused compare-and-branch: `let c = a <cmp> b; if c { then } else { else_ }`
+            // 2a. Branchless Diamond `Recur` if-conversion (AArch64 `CSEL` / `FCSEL`):
+            // Eliminates random loop-body branch mispredictions (e.g. pointcloud crop, tx dispatch)
+            // while remaining 100% strict IEEE-754 bit-exact!
+            if let Some((hdr_lbl, loop_vars)) = ctx.loops.last().cloned()
+                && let Some(plan) = match_if_conv_recur(f, stmts, idx, &ctx.use_counts, &loop_vars)
+            {
+                self.emit_if_conv_recur(f, ctx, &plan, &loop_vars, hdr_lbl);
+                return;
+            }
+            // 2b. Branchless Value-producing `If` if-conversion (AArch64 `CSEL` / `FCSEL`):
+            // Eliminates branch mispredictions in pure value selects (e.g. `abs`, `fee` tier dispatch).
+            if let Some(val_if) = match_if_conv_value(f, stmts, idx, &ctx.use_counts) {
+                self.emit_if_conv_value(f, ctx, &val_if);
+                idx += 2;
+                continue;
+            }
+            // 2c. Fused compare-and-branch: `let c = a <cmp> b; if c { then } else { else_ }`
             // when `c` is single-use: emits `cmp/fcmp + b.!cond else_lbl` directly!
             if idx + 1 < stmts.len()
                 && let Stmt::Let {
@@ -4646,6 +6261,277 @@ impl<'a> AArch64Emitter<'a> {
             self.emit_stmt(f, ctx, &f.stmts[stmts[idx]]);
             idx += 1;
         }
+    }
+
+    fn emit_if_conv_value(&mut self, f: &Function, ctx: &mut FnCtx, val_if: &IfConvValue) {
+        // 1. Speculatively evaluate `then` and store its yielded result directly into `val_if.dst`.
+        self.emit_seq(f, ctx, val_if.then, Some(val_if.dst));
+        // 2. Speculatively evaluate `else_` statements (without overwriting `val_if.dst`).
+        self.emit_seq_stmts(f, ctx, val_if.else_);
+        // 3. Stage `else_yield` into `d2` (F64) or `x11` (GPR), untouched by `emit_cmp_flags`.
+        if f.vars[val_if.dst].repr == Repr::F64 {
+            let e_d = self.f64_operand(ctx, &val_if.else_yield, 2);
+            if e_d != 2 {
+                self.buf.fmov_d(2, e_d);
+            }
+            let cond = self.emit_cmp_flags(ctx, val_if.cmp_op, val_if.cmp_ty, &val_if.cmp_args);
+            let t_d = self.f64_operand(ctx, &Operand::Var(val_if.dst), 0);
+            let out_d = Self::f64_dst(ctx, Some(val_if.dst), 0);
+            self.buf.fcsel_d(out_d, t_d, 2, cond);
+            self.finish_f64_dst(ctx, Some(val_if.dst), out_d);
+        } else {
+            self.load_operand(ctx, &val_if.else_yield, 11);
+            let cond = self.emit_cmp_flags(ctx, val_if.cmp_op, val_if.cmp_ty, &val_if.cmp_args);
+            let t_r = self.gpr_operand(ctx, &Operand::Var(val_if.dst), 9);
+            let out_r = Self::gpr_dst(ctx, Some(val_if.dst), 9);
+            self.buf.csel(true, out_r, t_r, 11, cond);
+            self.finish_gpr_dst(ctx, Some(val_if.dst), out_r);
+        }
+    }
+
+    fn emit_if_conv_recur_eval_stmts(
+        &mut self,
+        f: &Function,
+        ctx: &mut FnCtx,
+        node: &IfConvRecur,
+        skipped: &FxHashSet<emela_lir::StmtId>,
+    ) {
+        match node {
+            IfConvRecur::Leaf { stmts, .. } => {
+                if skipped.is_empty() {
+                    self.emit_stmt_slice(f, ctx, stmts);
+                } else {
+                    let filtered: Vec<emela_lir::StmtId> = stmts
+                        .iter()
+                        .copied()
+                        .filter(|s| !skipped.contains(s))
+                        .collect();
+                    self.emit_stmt_slice(f, ctx, &filtered);
+                }
+            }
+            IfConvRecur::Branch {
+                prefix_stmts,
+                then,
+                else_,
+                ..
+            } => {
+                if !prefix_stmts.is_empty() {
+                    self.emit_stmt_slice(f, ctx, prefix_stmts);
+                }
+                self.emit_if_conv_recur_eval_stmts(f, ctx, then, skipped);
+                self.emit_if_conv_recur_eval_stmts(f, ctx, else_, skipped);
+            }
+        }
+    }
+
+    /// Loads an `IfConvRecur` leaf operand, materializing any deferred `I32` `Add`/`Sub` directly
+    /// into `fallback` without modifying NZCV flags (safe inside Depth-1 and Depth-2 `CSEL` chains!).
+    fn eval_recur_leaf_gpr_a64(
+        &mut self,
+        ctx: &FnCtx,
+        op: &Operand,
+        plan: &IfConvRecurPlan,
+        fallback: u32,
+        aux: u32,
+    ) -> u32 {
+        if let Operand::Var(v) = op
+            && let Some((prim_op, a, b)) = plan.deferred_ops.get(v)
+        {
+            match prim_op {
+                PrimOp::Add => {
+                    if let Some(k) = imm12_const(b) {
+                        let ra = self.gpr_operand(ctx, a, fallback);
+                        self.buf.add_imm(false, fallback, ra, k);
+                    } else if let Some(k) = imm12_const(a) {
+                        let rb = self.gpr_operand(ctx, b, fallback);
+                        self.buf.add_imm(false, fallback, rb, k);
+                    } else {
+                        let ra = self.gpr_operand(ctx, a, fallback);
+                        let rb = self.gpr_operand(ctx, b, aux);
+                        self.buf.add_reg(false, fallback, ra, rb);
+                    }
+                    return fallback;
+                }
+                PrimOp::Sub => {
+                    if let Some(k) = imm12_const(b) {
+                        let ra = self.gpr_operand(ctx, a, fallback);
+                        self.buf.sub_imm(false, fallback, ra, k);
+                    } else {
+                        let ra = self.gpr_operand(ctx, a, fallback);
+                        let rb = self.gpr_operand(ctx, b, aux);
+                        self.buf.sub_reg(false, fallback, ra, rb);
+                    }
+                    return fallback;
+                }
+                PrimOp::Mul
+                | PrimOp::Div
+                | PrimOp::Rem
+                | PrimOp::Neg
+                | PrimOp::Not
+                | PrimOp::Eq
+                | PrimOp::Ne
+                | PrimOp::Lt
+                | PrimOp::Le
+                | PrimOp::Gt
+                | PrimOp::Ge => unreachable!(),
+            }
+        }
+        self.gpr_operand(ctx, op, fallback)
+    }
+
+    fn eval_recur_node_for_var_a64(
+        &mut self,
+        ctx: &FnCtx,
+        plan: &IfConvRecurPlan,
+        node: &IfConvRecur,
+        k: usize,
+        is_f64: bool,
+        target_reg: u32,
+    ) -> u32 {
+        match node {
+            IfConvRecur::Leaf { args, .. } => {
+                if is_f64 {
+                    self.f64_operand(ctx, &args[k], target_reg)
+                } else {
+                    self.eval_recur_leaf_gpr_a64(ctx, &args[k], plan, target_reg, 9)
+                }
+            }
+            IfConvRecur::Branch {
+                cmp_op,
+                cmp_ty,
+                cmp_args,
+                then,
+                else_,
+                ..
+            } => {
+                // Fast-path when both subtrees yield the exact same operand for `lv[k]`.
+                if let (IfConvRecur::Leaf { args: ta, .. }, IfConvRecur::Leaf { args: ea, .. }) =
+                    (then.as_ref(), else_.as_ref())
+                    && ta[k] == ea[k]
+                {
+                    return if is_f64 {
+                        self.f64_operand(ctx, &ta[k], target_reg)
+                    } else {
+                        self.eval_recur_leaf_gpr_a64(ctx, &ta[k], plan, target_reg, 9)
+                    };
+                }
+                let then_is_leaf = matches!(then.as_ref(), IfConvRecur::Leaf { .. });
+                if is_f64 {
+                    let (t_d, e_d) = if then_is_leaf {
+                        let e_d = self.eval_recur_node_for_var_a64(ctx, plan, else_, k, true, 3);
+                        let t_d = self.eval_recur_node_for_var_a64(ctx, plan, then, k, true, 2);
+                        (t_d, e_d)
+                    } else {
+                        let t_d = self.eval_recur_node_for_var_a64(ctx, plan, then, k, true, 2);
+                        let e_d = self.eval_recur_node_for_var_a64(ctx, plan, else_, k, true, 3);
+                        (t_d, e_d)
+                    };
+                    let cond = self.emit_cmp_flags(ctx, *cmp_op, *cmp_ty, cmp_args);
+                    self.buf.fcsel_d(target_reg, t_d, e_d, cond);
+                    target_reg
+                } else {
+                    let (t_r, e_r) = if then_is_leaf {
+                        let e_r = self.eval_recur_node_for_var_a64(ctx, plan, else_, k, false, 16);
+                        let t_r = self.eval_recur_node_for_var_a64(ctx, plan, then, k, false, 11);
+                        (t_r, e_r)
+                    } else {
+                        let t_r = self.eval_recur_node_for_var_a64(ctx, plan, then, k, false, 11);
+                        let e_r = self.eval_recur_node_for_var_a64(ctx, plan, else_, k, false, 16);
+                        (t_r, e_r)
+                    };
+                    let cond = self.emit_cmp_flags(ctx, *cmp_op, *cmp_ty, cmp_args);
+                    self.buf.csel(true, target_reg, t_r, e_r, cond);
+                    target_reg
+                }
+            }
+        }
+    }
+
+    fn emit_if_conv_recur(
+        &mut self,
+        f: &Function,
+        ctx: &mut FnCtx,
+        plan: &IfConvRecurPlan,
+        loop_vars: &[VarId],
+        hdr_lbl: Label,
+    ) {
+        // 1. Speculatively execute all leaf statements (none clobber `loop_vars` or each other).
+        self.emit_if_conv_recur_eval_stmts(f, ctx, &plan.tree, &plan.skipped_inc_stmts);
+
+        // 2. Depth-1 fast path: emit `cmp`/`fcmp` ONCE and reuse NZCV flags across every `CSEL`/`FCSEL`!
+        if let IfConvRecur::Branch {
+            cmp_op,
+            cmp_ty,
+            cmp_args,
+            then,
+            else_,
+            ..
+        } = &plan.tree
+            && let (IfConvRecur::Leaf { args: ta, .. }, IfConvRecur::Leaf { args: ea, .. }) =
+                (then.as_ref(), else_.as_ref())
+        {
+            let cond = self.emit_cmp_flags(ctx, *cmp_op, *cmp_ty, cmp_args);
+            for (k, &lv) in loop_vars.iter().enumerate() {
+                if plan.common_inc_vars.contains(&k) {
+                    continue;
+                }
+                if ta[k] == ea[k] {
+                    if ta[k] != Operand::Var(lv) {
+                        if f.vars[lv].repr == Repr::F64 {
+                            let d = self.f64_operand(ctx, &ta[k], 0);
+                            self.finish_f64_dst(ctx, Some(lv), d);
+                        } else {
+                            let r = self.eval_recur_leaf_gpr_a64(ctx, &ta[k], plan, 9, 10);
+                            self.finish_gpr_dst(ctx, Some(lv), r);
+                        }
+                    }
+                    continue;
+                }
+                if f.vars[lv].repr == Repr::F64 {
+                    let t_d = self.f64_operand(ctx, &ta[k], 0);
+                    let e_d = self.f64_operand(ctx, &ea[k], 1);
+                    let out_d = Self::f64_dst(ctx, Some(lv), 0);
+                    self.buf.fcsel_d(out_d, t_d, e_d, cond);
+                    self.finish_f64_dst(ctx, Some(lv), out_d);
+                } else {
+                    let t_r = self.eval_recur_leaf_gpr_a64(ctx, &ta[k], plan, 9, 11);
+                    let e_r = self.eval_recur_leaf_gpr_a64(ctx, &ea[k], plan, 10, 11);
+                    let out_r = Self::gpr_dst(ctx, Some(lv), 9);
+                    self.buf.csel(true, out_r, t_r, e_r, cond);
+                    self.finish_gpr_dst(ctx, Some(lv), out_r);
+                }
+            }
+        } else {
+            // Depth-2+ tree: select each `lv[k]` via recursive `CSEL`/`FCSEL` (zero branches!).
+            for (k, &lv) in loop_vars.iter().enumerate() {
+                if plan.common_inc_vars.contains(&k) {
+                    continue;
+                }
+                let is_f64 = f.vars[lv].repr == Repr::F64;
+                if is_f64 {
+                    let out_d = Self::f64_dst(ctx, Some(lv), 0);
+                    let res_d =
+                        self.eval_recur_node_for_var_a64(ctx, plan, &plan.tree, k, true, out_d);
+                    self.finish_f64_dst(ctx, Some(lv), res_d);
+                } else {
+                    let out_r = Self::gpr_dst(ctx, Some(lv), 9);
+                    let res_r =
+                        self.eval_recur_node_for_var_a64(ctx, plan, &plan.tree, k, false, out_r);
+                    self.finish_gpr_dst(ctx, Some(lv), res_r);
+                }
+            }
+        }
+
+        // 3. Apply common `lv[k] += 1` increments once (after all leaves read the old `lv[k]`).
+        for &k in &plan.common_inc_vars {
+            let lv = loop_vars[k];
+            let cur = self.gpr_operand(ctx, &Operand::Var(lv), 9);
+            let out = Self::gpr_dst(ctx, Some(lv), 9);
+            self.buf.add_imm(false, out, cur, 1);
+            self.finish_gpr_dst(ctx, Some(lv), out);
+        }
+
+        self.buf.b(hdr_lbl);
     }
 
     /// Commits `Term::Recur` arguments into `loop_vars` without branching (skips unchanged & coalesced vars).
@@ -4936,6 +6822,24 @@ impl<'a> AArch64Emitter<'a> {
                         self.store_var(ctx, v, r);
                     }
                 }
+                if let Some(fb) = ctx.fused_builder.clone()
+                    && fb.loop_body == *body
+                {
+                    // Allocate `(max(0, limit) + 1) * 8` array once and write `[len = n]` into `acc`!
+                    self.load_operand(ctx, &fb.limit, 9);
+                    self.buf.sxtw(9, 9);
+                    self.buf.cmp_imm(true, 9, 0);
+                    self.buf.csel(true, 9, 31, 9, Cond::Lt); // x9 = max(0, limit) (x31=XZR!)
+                    self.buf.add_imm64(0, 9, 1);
+                    self.buf.lsl_imm64(0, 0, 3);
+                    self.buf.bl(self.alloc_helper);
+                    self.load_operand(ctx, &fb.limit, 9);
+                    self.buf.sxtw(9, 9);
+                    self.buf.cmp_imm(true, 9, 0);
+                    self.buf.csel(true, 9, 31, 9, Cond::Lt);
+                    self.buf.str_uoff64(9, 0, 0); // arr.len = max(0, limit)
+                    self.store_var(ctx, fb.acc, 0);
+                }
                 if let Some(gl) = match_guarded_array_loop(f, vars, *body, &ctx.use_counts) {
                     let exit_lbl = self.buf.new_label();
                     let slow_lbl = self.buf.new_label();
@@ -4970,6 +6874,22 @@ impl<'a> AArch64Emitter<'a> {
                     if let Some(&piv) = ctx.gprs.get(&gl.iv) {
                         self.buf.sxtw(piv, piv);
                     }
+                    // Bias pinned hoisted array pointers by `+8` (data start) when only read by
+                    // indexed loads in `fast_stmts`, eliminating `add x10, x_iv, #1` on every load!
+                    let biased: Vec<VarId> = gl
+                        .hoisted_arrays
+                        .iter()
+                        .copied()
+                        .filter(|&arr| {
+                            ctx.gprs.contains_key(&arr)
+                                && !gl.recur_args.contains(&Operand::Var(arr))
+                                && stmts_only_index_array(f, &gl.fast_stmts, arr, gl.iv)
+                        })
+                        .collect();
+                    for &arr in &biased {
+                        let r = ctx.gprs[&arr];
+                        self.buf.add_imm64(r, r, 8);
+                    }
                     // Precompute `x16 = limit - 3` once before the 4x-unrolled loop (call-free!).
                     let lim_r = self.gpr_operand(ctx, &gl.limit, 10);
                     self.buf.sub_imm(false, 16, lim_r, 3);
@@ -4977,6 +6897,8 @@ impl<'a> AArch64Emitter<'a> {
                     let prev_iv = ctx.in_bounds_iv.replace(gl.iv);
                     let prev_arrays =
                         std::mem::replace(&mut ctx.in_bounds_arrays, gl.hoisted_arrays);
+                    let prev_biased = std::mem::replace(&mut ctx.biased_arrays, biased.clone());
+                    let fast_exit_lbl = self.buf.new_label();
 
                     let iv_r = self.gpr_operand(ctx, &Operand::Var(gl.iv), 9);
                     self.buf.cmp_reg(false, iv_r, 16);
@@ -4997,7 +6919,7 @@ impl<'a> AArch64Emitter<'a> {
                     let iv_r = self.gpr_operand(ctx, &Operand::Var(gl.iv), 9);
                     let lim_r = self.gpr_operand(ctx, &gl.limit, 10);
                     self.buf.cmp_reg(false, iv_r, lim_r);
-                    self.buf.b_cond(Cond::Ge, exit_lbl);
+                    self.buf.b_cond(Cond::Ge, fast_exit_lbl);
                     let fast1_body = self.buf.new_label();
                     self.buf.bind(fast1_body);
                     self.emit_stmt_slice(f, ctx, &gl.fast_stmts);
@@ -5006,10 +6928,16 @@ impl<'a> AArch64Emitter<'a> {
                     let lim_r = self.gpr_operand(ctx, &gl.limit, 10);
                     self.buf.cmp_reg(false, iv_r, lim_r);
                     self.buf.b_cond(Cond::Lt, fast1_body);
+                    self.buf.bind(fast_exit_lbl);
+                    for &arr in &biased {
+                        let r = ctx.gprs[&arr];
+                        self.buf.sub_imm64(r, r, 8);
+                    }
                     self.buf.b(exit_lbl);
 
                     ctx.in_bounds_iv = prev_iv;
                     ctx.in_bounds_arrays = prev_arrays;
+                    ctx.biased_arrays = prev_biased;
 
                     // General fallback loop when `iv < 0` or `limit > arr.len`.
                     self.buf.bind(slow_lbl);
@@ -5047,26 +6975,26 @@ impl<'a> AArch64Emitter<'a> {
                     self.buf.b_cond(continue_cond.invert(), exit_lbl);
 
                     if let Some((iv, limit)) = match_unrollable_counted_loop(f, vars, &cl) {
-                        // 2x-unrolled tight counted leaf loop (e.g. LCG / numeric reductions).
-                        let unroll2_lbl = self.buf.new_label();
+                        // 4x-unrolled tight counted leaf loop (e.g. LCG / numeric reductions).
+                        let unroll4_lbl = self.buf.new_label();
                         let tail_lbl = self.buf.new_label();
                         let iv_r = self.gpr_operand(ctx, &Operand::Var(iv), 9);
                         self.buf.cmp_imm(false, iv_r, 0);
                         self.buf.b_cond(Cond::Lt, tail_lbl);
                         let lim_r = self.gpr_operand(ctx, &limit, 10);
-                        self.buf.sub_imm(false, 16, lim_r, 1);
+                        self.buf.sub_imm(false, 16, lim_r, 3);
                         let iv_r = self.gpr_operand(ctx, &Operand::Var(iv), 9);
                         self.buf.cmp_reg(false, iv_r, 16);
                         self.buf.b_cond(Cond::Ge, tail_lbl);
 
-                        self.buf.bind(unroll2_lbl);
-                        self.emit_seq_stmts(f, ctx, cl.recur_seq);
-                        self.emit_recur_assigns(f, ctx, vars, &cl.recur_args);
-                        self.emit_seq_stmts(f, ctx, cl.recur_seq);
-                        self.emit_recur_assigns(f, ctx, vars, &cl.recur_args);
+                        self.buf.bind(unroll4_lbl);
+                        for _ in 0..4 {
+                            self.emit_seq_stmts(f, ctx, cl.recur_seq);
+                            self.emit_recur_assigns(f, ctx, vars, &cl.recur_args);
+                        }
                         let iv_r = self.gpr_operand(ctx, &Operand::Var(iv), 9);
                         self.buf.cmp_reg(false, iv_r, 16);
-                        self.buf.b_cond(Cond::Lt, unroll2_lbl);
+                        self.buf.b_cond(Cond::Lt, unroll4_lbl);
 
                         self.buf.bind(tail_lbl);
                         let tail_cond =
@@ -5136,16 +7064,40 @@ impl<'a> AArch64Emitter<'a> {
                     if let Some(&piv) = ctx.gprs.get(&bl.iv) {
                         self.buf.sxtw(piv, piv);
                     }
+                    let biased: Vec<VarId> = bl
+                        .hoisted_arrays
+                        .iter()
+                        .copied()
+                        .filter(|&arr| {
+                            ctx.gprs.contains_key(&arr)
+                                && seq_only_index_array_no_escape(f, bl.cont_seq, arr, bl.iv)
+                        })
+                        .collect();
+                    for &arr in &biased {
+                        let r = ctx.gprs[&arr];
+                        self.buf.add_imm64(r, r, 8);
+                    }
                     let prev_iv = ctx.in_bounds_iv.replace(bl.iv);
                     let prev_arrays =
                         std::mem::replace(&mut ctx.in_bounds_arrays, bl.hoisted_arrays);
+                    let prev_biased = std::mem::replace(&mut ctx.biased_arrays, biased.clone());
 
                     self.buf.bind(fast_hdr);
                     let loop_check = self.buf.new_label();
                     ctx.loops.push((loop_check, vars.clone()));
-                    self.emit_seq(f, ctx, bl.cont_seq, bl.if_dst);
+                    if matches!(f.seqs[bl.cont_seq].term, Term::Unreachable | Term::Unwind) {
+                        // Every path in `cont_seq` ends in `Recur` -> emit stmts only and bind
+                        // `loop_check` directly below (zero dead `bl exit` / zero extra jump!).
+                        self.emit_seq_stmts(f, ctx, bl.cont_seq);
+                    } else {
+                        self.emit_seq(f, ctx, bl.cont_seq, bl.if_dst);
+                        for &arr in &biased {
+                            let r = ctx.gprs[&arr];
+                            self.buf.sub_imm64(r, r, 8);
+                        }
+                        self.buf.b(done_lbl);
+                    }
                     ctx.loops.pop();
-                    self.buf.b(done_lbl);
                     self.buf.bind(loop_check);
                     let bot_cond = self.emit_cmp_flags(ctx, bl.cmp_op, bl.cmp_ty, &bl.cmp_args);
                     let bot_cont = if bl.continue_on_true {
@@ -5154,10 +7106,15 @@ impl<'a> AArch64Emitter<'a> {
                         bot_cond.invert()
                     };
                     self.buf.b_cond(bot_cont, fast_hdr);
+                    for &arr in &biased {
+                        let r = ctx.gprs[&arr];
+                        self.buf.sub_imm64(r, r, 8);
+                    }
                     self.buf.b(exit_lbl);
 
                     ctx.in_bounds_iv = prev_iv;
                     ctx.in_bounds_arrays = prev_arrays;
+                    ctx.biased_arrays = prev_biased;
 
                     self.buf.bind(slow_lbl);
                     ctx.loops.push((slow_lbl, vars.clone()));
@@ -5437,6 +7394,20 @@ impl<'a> AArch64Emitter<'a> {
             }
             Value::List { elems, tail } => {
                 if let Some(d) = dst {
+                    if let Some(fb) = &ctx.fused_builder
+                        && fb.cons_dst == d
+                        && elems.len() == 1
+                    {
+                        // Fused `Array.from_list` stream store: `arr[limit - iv] = elem`!
+                        let lim_r = self.gpr_operand(ctx, &fb.limit, 10);
+                        let iv_r = self.gpr_operand(ctx, &Operand::Var(fb.iv), 11);
+                        self.buf.sub_reg(false, 10, lim_r, iv_r);
+                        let arr_r = self.gpr_operand(ctx, &Operand::Var(fb.acc), 11);
+                        self.load_operand(ctx, &elems[0], 9);
+                        self.buf.str_reg_lsl3(9, arr_r, 10);
+                        self.store_var(ctx, d, arr_r);
+                        return;
+                    }
                     // Cons cell layout: [head: u64, tail_ptr: u64]; empty list = 0 (NULL).
                     if let Some(t) = tail {
                         self.load_operand(ctx, t, 9);
@@ -5648,11 +7619,74 @@ impl<'a> AArch64Emitter<'a> {
                 }
             }
             PrimOp::Mul => {
-                let r0 = self.gpr_operand(ctx, &args[0], 9);
-                let r1 = self.gpr_operand(ctx, &args[1], 10);
-                self.buf.mul_reg(is64, d_reg, r0, r1);
-                if is_u8 {
-                    self.buf.and_u8_mask(d_reg, d_reg);
+                // Strength-reduce small constant multiplies (`0, 1, 2^s, 2^s+1, 2^s-1`) to 1-cycle
+                // shifts / shifted-adds (`lsl`, `add rd, r, r, lsl #s`, `lsl + sub`).
+                let const_mul = if !is_u8 {
+                    let extract = |op: &Operand| -> Option<u64> {
+                        match op {
+                            Operand::Const(Const::Int(c)) if !is64 && *c >= 0 => Some(*c as u64),
+                            Operand::Const(Const::Int64(c)) if is64 && *c >= 0 => Some(*c as u64),
+                            Operand::Var(_) | Operand::Const(_) => None,
+                        }
+                    };
+                    if let Some(c) = extract(&args[1]) {
+                        Some((&args[0], c))
+                    } else {
+                        extract(&args[0]).map(|c| (&args[1], c))
+                    }
+                } else {
+                    None
+                };
+                let width = if is64 { 64u32 } else { 32u32 };
+                let mut handled = false;
+                if let Some((var_op, c)) = const_mul {
+                    if c == 0 {
+                        self.buf.movz(d_reg, 0, 0);
+                        handled = true;
+                    } else if c == 1 {
+                        let rv = self.gpr_operand(ctx, var_op, d_reg);
+                        if rv != d_reg {
+                            self.buf.mov_reg(d_reg, rv);
+                        }
+                        handled = true;
+                    } else if c.is_power_of_two() && c.trailing_zeros() < width {
+                        let s = c.trailing_zeros();
+                        let rv = self.gpr_operand(ctx, var_op, 9);
+                        if is64 {
+                            self.buf.lsl_imm64(d_reg, rv, s);
+                        } else {
+                            self.buf.lsl_imm32(d_reg, rv, s);
+                        }
+                        handled = true;
+                    } else if (c - 1).is_power_of_two() && (c - 1).trailing_zeros() < width {
+                        // `x * (2^s + 1) = x + (x << s)` -> single-cycle `ADD rd, rv, rv, LSL #s`!
+                        let s = (c - 1).trailing_zeros();
+                        let rv = self.gpr_operand(ctx, var_op, 9);
+                        self.buf.add_reg_lsl(is64, d_reg, rv, rv, s);
+                        handled = true;
+                    } else if (c + 1).is_power_of_two()
+                        && (c + 1).trailing_zeros() >= 2
+                        && (c + 1).trailing_zeros() < width
+                    {
+                        // `x * (2^s - 1) = (x << s) - x` -> 2 single-cycle ALU ops (no 3c mul!).
+                        let s = (c + 1).trailing_zeros();
+                        let rv = self.gpr_operand(ctx, var_op, 9);
+                        if is64 {
+                            self.buf.lsl_imm64(10, rv, s);
+                        } else {
+                            self.buf.lsl_imm32(10, rv, s);
+                        }
+                        self.buf.sub_reg(is64, d_reg, 10, rv);
+                        handled = true;
+                    }
+                }
+                if !handled {
+                    let r0 = self.gpr_operand(ctx, &args[0], 9);
+                    let r1 = self.gpr_operand(ctx, &args[1], 10);
+                    self.buf.mul_reg(is64, d_reg, r0, r1);
+                    if is_u8 {
+                        self.buf.and_u8_mask(d_reg, d_reg);
+                    }
                 }
             }
             PrimOp::Div => {
@@ -5662,12 +7696,17 @@ impl<'a> AArch64Emitter<'a> {
                 {
                     let r0 = self.gpr_operand(ctx, &args[0], 9);
                     let (m_u32, shift) = magic_u32_for_signed_div32(d);
-                    self.buf.load_imm64(10, m_u32 as u64);
+                    let m_reg = if let Some(&hr) = ctx.int_consts.get(&(m_u32 as u64)) {
+                        hr
+                    } else {
+                        self.buf.load_imm64(10, m_u32 as u64);
+                        10
+                    };
                     if m_u32 < 0x8000_0000 {
-                        self.buf.smull_reg(9, r0, 10);
+                        self.buf.smull_reg(9, r0, m_reg);
                     } else {
                         self.buf.sxtw(9, r0);
-                        self.buf.mul_reg(true, 9, 9, 10);
+                        self.buf.mul_reg(true, 9, 9, m_reg);
                     }
                     self.buf.asr_imm64(9, 9, 32 + shift);
                     self.buf.lsr_imm64(10, 9, 63);
@@ -5691,12 +7730,17 @@ impl<'a> AArch64Emitter<'a> {
                 {
                     let r0 = self.gpr_operand(ctx, &args[0], 11);
                     let (m_u32, shift) = magic_u32_for_signed_div32(d);
-                    self.buf.load_imm64(10, m_u32 as u64);
+                    let m_reg = if let Some(&hr) = ctx.int_consts.get(&(m_u32 as u64)) {
+                        hr
+                    } else {
+                        self.buf.load_imm64(10, m_u32 as u64);
+                        10
+                    };
                     if m_u32 < 0x8000_0000 {
-                        self.buf.smull_reg(9, r0, 10);
+                        self.buf.smull_reg(9, r0, m_reg);
                     } else {
                         self.buf.sxtw(9, r0);
-                        self.buf.mul_reg(true, 9, 9, 10);
+                        self.buf.mul_reg(true, 9, 9, m_reg);
                     }
                     self.buf.asr_imm64(9, 9, 32 + shift);
                     self.buf.lsr_imm64(10, 9, 63);
@@ -5814,74 +7858,65 @@ impl<'a> AArch64Emitter<'a> {
                 }
             }
             Builtin::IntBitAnd | Builtin::UIntBitAnd | Builtin::UInt8BitAnd => {
-                self.load_operand(ctx, &args[0], 9);
-                self.load_operand(ctx, &args[1], 10);
-                self.buf.and_reg(false, 9, 9, 10);
-                if let Some(d) = dst {
-                    self.store_var(ctx, d, 9);
-                }
+                let r0 = self.gpr_operand(ctx, &args[0], 9);
+                let r1 = self.gpr_operand(ctx, &args[1], 10);
+                let d_reg = Self::gpr_dst(ctx, dst, 9);
+                self.buf.and_reg(false, d_reg, r0, r1);
+                self.finish_gpr_dst(ctx, dst, d_reg);
             }
             Builtin::IntBitOr | Builtin::UIntBitOr | Builtin::UInt8BitOr => {
-                self.load_operand(ctx, &args[0], 9);
-                self.load_operand(ctx, &args[1], 10);
-                self.buf.orr_reg(false, 9, 9, 10);
-                if let Some(d) = dst {
-                    self.store_var(ctx, d, 9);
-                }
+                let r0 = self.gpr_operand(ctx, &args[0], 9);
+                let r1 = self.gpr_operand(ctx, &args[1], 10);
+                let d_reg = Self::gpr_dst(ctx, dst, 9);
+                self.buf.orr_reg(false, d_reg, r0, r1);
+                self.finish_gpr_dst(ctx, dst, d_reg);
             }
             Builtin::IntBitXor | Builtin::UIntBitXor | Builtin::UInt8BitXor => {
-                self.load_operand(ctx, &args[0], 9);
-                self.load_operand(ctx, &args[1], 10);
-                self.buf.eor_reg(false, 9, 9, 10);
-                if let Some(d) = dst {
-                    self.store_var(ctx, d, 9);
-                }
+                let r0 = self.gpr_operand(ctx, &args[0], 9);
+                let r1 = self.gpr_operand(ctx, &args[1], 10);
+                let d_reg = Self::gpr_dst(ctx, dst, 9);
+                self.buf.eor_reg(false, d_reg, r0, r1);
+                self.finish_gpr_dst(ctx, dst, d_reg);
             }
             Builtin::IntBitNot | Builtin::UIntBitNot => {
-                self.load_operand(ctx, &args[0], 9);
-                self.buf.mvn_reg(false, 9, 9);
-                if let Some(d) = dst {
-                    self.store_var(ctx, d, 9);
-                }
+                let r0 = self.gpr_operand(ctx, &args[0], 9);
+                let d_reg = Self::gpr_dst(ctx, dst, 9);
+                self.buf.mvn_reg(false, d_reg, r0);
+                self.finish_gpr_dst(ctx, dst, d_reg);
             }
             Builtin::UInt8BitNot => {
-                self.load_operand(ctx, &args[0], 9);
-                self.buf.mvn_reg(false, 9, 9);
-                self.buf.and_u8_mask(9, 9);
-                if let Some(d) = dst {
-                    self.store_var(ctx, d, 9);
-                }
+                let r0 = self.gpr_operand(ctx, &args[0], 9);
+                let d_reg = Self::gpr_dst(ctx, dst, 9);
+                self.buf.mvn_reg(false, d_reg, r0);
+                self.buf.and_u8_mask(d_reg, d_reg);
+                self.finish_gpr_dst(ctx, dst, d_reg);
             }
             Builtin::Int64BitAnd | Builtin::UInt64BitAnd => {
-                self.load_operand(ctx, &args[0], 9);
-                self.load_operand(ctx, &args[1], 10);
-                self.buf.and_reg(true, 9, 9, 10);
-                if let Some(d) = dst {
-                    self.store_var(ctx, d, 9);
-                }
+                let r0 = self.gpr_operand(ctx, &args[0], 9);
+                let r1 = self.gpr_operand(ctx, &args[1], 10);
+                let d_reg = Self::gpr_dst(ctx, dst, 9);
+                self.buf.and_reg(true, d_reg, r0, r1);
+                self.finish_gpr_dst(ctx, dst, d_reg);
             }
             Builtin::Int64BitOr | Builtin::UInt64BitOr => {
-                self.load_operand(ctx, &args[0], 9);
-                self.load_operand(ctx, &args[1], 10);
-                self.buf.orr_reg(true, 9, 9, 10);
-                if let Some(d) = dst {
-                    self.store_var(ctx, d, 9);
-                }
+                let r0 = self.gpr_operand(ctx, &args[0], 9);
+                let r1 = self.gpr_operand(ctx, &args[1], 10);
+                let d_reg = Self::gpr_dst(ctx, dst, 9);
+                self.buf.orr_reg(true, d_reg, r0, r1);
+                self.finish_gpr_dst(ctx, dst, d_reg);
             }
             Builtin::Int64BitXor | Builtin::UInt64BitXor => {
-                self.load_operand(ctx, &args[0], 9);
-                self.load_operand(ctx, &args[1], 10);
-                self.buf.eor_reg(true, 9, 9, 10);
-                if let Some(d) = dst {
-                    self.store_var(ctx, d, 9);
-                }
+                let r0 = self.gpr_operand(ctx, &args[0], 9);
+                let r1 = self.gpr_operand(ctx, &args[1], 10);
+                let d_reg = Self::gpr_dst(ctx, dst, 9);
+                self.buf.eor_reg(true, d_reg, r0, r1);
+                self.finish_gpr_dst(ctx, dst, d_reg);
             }
             Builtin::Int64BitNot | Builtin::UInt64BitNot => {
-                self.load_operand(ctx, &args[0], 9);
-                self.buf.mvn_reg(true, 9, 9);
-                if let Some(d) = dst {
-                    self.store_var(ctx, d, 9);
-                }
+                let r0 = self.gpr_operand(ctx, &args[0], 9);
+                let d_reg = Self::gpr_dst(ctx, dst, 9);
+                self.buf.mvn_reg(true, d_reg, r0);
+                self.finish_gpr_dst(ctx, dst, d_reg);
             }
             Builtin::IntShiftLeft
             | Builtin::IntShiftRight
@@ -6049,14 +8084,19 @@ impl<'a> AArch64Emitter<'a> {
                         self.buf.sxtw(10, r);
                         10
                     };
-                    self.buf.add_imm64(10, idx, 1);
+                    let eff_idx = if ctx.biased_arrays.contains(arr_v) {
+                        idx
+                    } else {
+                        self.buf.add_imm64(10, idx, 1);
+                        10
+                    };
                     if let Some(d) = dst
                         && let Some(&dd) = ctx.fprs.get(&d)
                     {
-                        self.buf.ldr_d_reg_lsl3(dd, arr, 10);
+                        self.buf.ldr_d_reg_lsl3(dd, arr, eff_idx);
                     } else {
                         let out = Self::gpr_dst(ctx, dst, 9);
-                        self.buf.ldr_reg_lsl3(out, arr, 10);
+                        self.buf.ldr_reg_lsl3(out, arr, eff_idx);
                         self.finish_gpr_dst(ctx, dst, out);
                     }
                     return;
@@ -6103,14 +8143,24 @@ impl<'a> AArch64Emitter<'a> {
                     self.buf.sxtw(10, r);
                     10
                 };
-                self.buf.add_imm64(10, idx, 1);
+                let is_biased = matches!(
+                    (&args[0], &args[1]),
+                    (Operand::Var(arr_v), Operand::Var(idx_v))
+                        if ctx.in_bounds_iv == Some(*idx_v) && ctx.biased_arrays.contains(arr_v)
+                );
+                let eff_idx = if is_biased {
+                    idx
+                } else {
+                    self.buf.add_imm64(10, idx, 1);
+                    10
+                };
                 if let Some(d) = dst
                     && let Some(&dd) = ctx.fprs.get(&d)
                 {
-                    self.buf.ldr_d_reg_lsl3(dd, arr, 10);
+                    self.buf.ldr_d_reg_lsl3(dd, arr, eff_idx);
                 } else {
                     let out = Self::gpr_dst(ctx, dst, 9);
-                    self.buf.ldr_reg_lsl3(out, arr, 10);
+                    self.buf.ldr_reg_lsl3(out, arr, eff_idx);
                     self.finish_gpr_dst(ctx, dst, out);
                 }
             }

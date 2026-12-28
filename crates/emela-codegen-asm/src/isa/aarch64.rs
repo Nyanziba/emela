@@ -156,9 +156,35 @@ impl AArch64Buf {
         self.emit(sf | 0x0B00_0000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
     }
 
+    /// `ADD rd, rn, rm, LSL #shift` (32-bit or 64-bit shifted-register add).
+    pub fn add_reg_lsl(&mut self, is64: bool, rd: u32, rn: u32, rm: u32, shift: u32) {
+        debug_assert!(shift < if is64 { 64 } else { 32 });
+        let sf = if is64 { 0x8000_0000 } else { 0 };
+        self.emit(
+            sf | 0x0B00_0000
+                | ((rm & 31) << 16)
+                | ((shift & 63) << 10)
+                | ((rn & 31) << 5)
+                | (rd & 31),
+        );
+    }
+
     pub fn sub_reg(&mut self, is64: bool, rd: u32, rn: u32, rm: u32) {
         let sf = if is64 { 0x8000_0000 } else { 0 };
         self.emit(sf | 0x4B00_0000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
+    }
+
+    /// `SUB rd, rn, rm, LSL #shift` (32-bit or 64-bit shifted-register sub).
+    pub fn sub_reg_lsl(&mut self, is64: bool, rd: u32, rn: u32, rm: u32, shift: u32) {
+        debug_assert!(shift < if is64 { 64 } else { 32 });
+        let sf = if is64 { 0x8000_0000 } else { 0 };
+        self.emit(
+            sf | 0x4B00_0000
+                | ((rm & 31) << 16)
+                | ((shift & 63) << 10)
+                | ((rn & 31) << 5)
+                | (rd & 31),
+        );
     }
 
     pub fn neg_reg(&mut self, is64: bool, rd: u32, rm: u32) {
@@ -256,6 +282,14 @@ impl AArch64Buf {
         let immr = (64 - shift) & 63;
         let imms = (63 - shift) & 63;
         self.emit(0xD340_0000 | (immr << 16) | (imms << 10) | ((rn & 31) << 5) | (rd & 31));
+    }
+
+    /// `LSL Wd, Wn, #shift` (`UBFM Wd, Wn, #(32-shift), #(31-shift)`, `1..=31`).
+    pub fn lsl_imm32(&mut self, rd: u32, rn: u32, shift: u32) {
+        debug_assert!((1..=31).contains(&shift));
+        let immr = (32 - shift) & 31;
+        let imms = (31 - shift) & 31;
+        self.emit(0x5300_0000 | (immr << 16) | (imms << 10) | ((rn & 31) << 5) | (rd & 31));
     }
 
     pub fn sxtw(&mut self, rd: u32, rn: u32) {
@@ -438,6 +472,30 @@ impl AArch64Buf {
         self.emit(0xFC60_7800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (dt & 31));
     }
 
+    /// `LDR Dt, [Xn, #uimm12*8]` (unsigned offset FP64 load, 0..32760).
+    pub fn ldr_d_uoff(&mut self, dt: u32, rn: u32, byte_off: u32) {
+        debug_assert!(byte_off.is_multiple_of(8) && (byte_off / 8) < 4096);
+        let imm12 = byte_off / 8;
+        self.emit(0xFD40_0000 | (imm12 << 10) | ((rn & 31) << 5) | (dt & 31));
+    }
+
+    /// `LDRH Wt, [Xn, Xm, LSL #1]` (16-bit halfword indexed load for Base-100 digit LUT).
+    pub fn ldrh_reg_lsl1(&mut self, rt: u32, rn: u32, rm: u32) {
+        self.emit(0x7860_7800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31));
+    }
+
+    /// `STRH Wt, [Xn, Xm]` (unscaled 16-bit halfword store).
+    pub fn strh_reg(&mut self, rt: u32, rn: u32, rm: u32) {
+        self.emit(0x7820_6800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31));
+    }
+
+    /// `STRH Wt, [Xn, #uimm12*2]` (unsigned-offset 16-bit halfword store).
+    pub fn strh_uoff(&mut self, rt: u32, rn: u32, byte_off: u32) {
+        debug_assert!(byte_off.is_multiple_of(2) && (byte_off / 2) < 4096);
+        let imm12 = byte_off / 2;
+        self.emit(0x7900_0000 | (imm12 << 10) | ((rn & 31) << 5) | (rt & 31));
+    }
+
     /// `FMOV Dd, Dn` (FP64 register-to-register move).
     pub fn fmov_d(&mut self, dd: u32, dn: u32) {
         self.emit(0x1E60_4000 | ((dn & 31) << 5) | (dd & 31));
@@ -484,6 +542,13 @@ impl AArch64Buf {
 
     pub fn fcmp_d(&mut self, dn: u32, dm: u32) {
         self.emit(0x1E60_2000 | ((dm & 31) << 16) | ((dn & 31) << 5));
+    }
+
+    /// `FCSEL Dd, Dn, Dm, cond` (branchless FP64 conditional select).
+    pub fn fcsel_d(&mut self, dd: u32, dn: u32, dm: u32, cond: Cond) {
+        self.emit(
+            0x1E60_0C00 | ((dm & 31) << 16) | ((cond as u32) << 12) | ((dn & 31) << 5) | (dd & 31),
+        );
     }
 
     /// `SCVTF Dd, Wn` (signed 32-bit int -> f64).

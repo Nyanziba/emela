@@ -10,8 +10,8 @@
 //!    allocation, tag write/read, and branch dispatch entirely.
 
 use emela_lir::{
-    Callee, Case, CaseKey, Function, LabelData, LabelId, Module, Operand, Repr, Seq, SeqId, Stmt,
-    StmtId, SwitchOn, Term, Value, VarId,
+    Callee, Case, CaseKey, Const, FnId, Function, LabelData, LabelId, Module, Operand, PrimOp,
+    PrimTy, Repr, Seq, SeqId, Stmt, StmtId, SwitchOn, Term, Value, VarId,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -22,8 +22,522 @@ const MAX_DEFOREST_EXPANSION: usize = 256;
 /// Runs target-independent LIR optimizations before AArch64 / x86_64 machine-code emission.
 pub(crate) fn optimize_for_asm(m: &mut Module) {
     inline_small_callees(m);
+    specialize_const_divisors(m);
     for (_, f) in m.functions.iter_mut() {
         deforest_function(f);
+    }
+}
+
+// ============================================================================
+// Pass 1b: Constant-divisor specialization for small loop helpers (e.g. `gen_ints`)
+// ============================================================================
+
+fn collect_div_rem_divisor_params(f: &Function, seq_id: SeqId, out: &mut FxHashSet<usize>) {
+    let seq = &f.seqs[seq_id];
+    for &sid in &seq.stmts {
+        match &f.stmts[sid] {
+            Stmt::Let {
+                value:
+                    Value::Prim {
+                        op: PrimOp::Div | PrimOp::Rem,
+                        ty: PrimTy::I32,
+                        args,
+                    },
+                ..
+            } => {
+                if let Some(Operand::Var(v)) = args.get(1)
+                    && let Some(pidx) = f.params.iter().position(|&p| p == *v)
+                {
+                    out.insert(pidx);
+                }
+            }
+            Stmt::If { then, else_, .. } => {
+                collect_div_rem_divisor_params(f, *then, out);
+                collect_div_rem_divisor_params(f, *else_, out);
+            }
+            Stmt::Switch { cases, default, .. } => {
+                for c in cases {
+                    collect_div_rem_divisor_params(f, c.body, out);
+                }
+                if let Some(d) = default {
+                    collect_div_rem_divisor_params(f, *d, out);
+                }
+            }
+            Stmt::Loop { body, .. } | Stmt::Block { body, .. } => {
+                collect_div_rem_divisor_params(f, *body, out);
+            }
+            Stmt::Protect { body, cleanup, .. } => {
+                collect_div_rem_divisor_params(f, *body, out);
+                collect_div_rem_divisor_params(f, *cleanup, out);
+            }
+            Stmt::Let { .. } | Stmt::Dup(_) | Stmt::Drop(_) => {}
+        }
+    }
+}
+
+/// Checks that `var` is only ever referenced in `Operand` positions (never `SwitchOn`/`Field.base`/etc.),
+/// so substituting `Operand::Var(var)` -> `Operand::Const(c)` throughout `f` is 100% sound.
+fn var_only_used_as_operand(f: &Function, seq_id: SeqId, target: VarId) -> bool {
+    let seq = &f.seqs[seq_id];
+    for &sid in &seq.stmts {
+        match &f.stmts[sid] {
+            Stmt::Let { value, .. } => match value {
+                Value::Field { base, .. }
+                | Value::TupleGet { base, .. }
+                | Value::EnvGet { env: base, .. }
+                | Value::EvLookup { ev: base, .. }
+                | Value::Tag(base)
+                | Value::Coerce(base)
+                | Value::ListIsEmpty(base)
+                | Value::ListHead(base)
+                | Value::ListTail(base)
+                | Value::IsError { error: base, .. }
+                | Value::AsError { error: base, .. }
+                    if *base == target =>
+                {
+                    return false;
+                }
+                Value::Call { callee, .. } => match callee {
+                    Callee::Indirect(v) if *v == target => return false,
+                    Callee::Op { handler, .. } if *handler == target => return false,
+                    Callee::Direct(_) | Callee::Indirect(_) | Callee::Op { .. } => {}
+                },
+                Value::MakeClosure { captures, .. } if captures.contains(&target) => return false,
+                Value::EvExtend { base, bindings }
+                    if *base == Some(target) || bindings.iter().any(|&(_, h)| h == target) =>
+                {
+                    return false;
+                }
+                Value::Handler { ops, .. } if ops.contains(&target) => return false,
+                Value::Const(_)
+                | Value::Prim { .. }
+                | Value::Builtin { .. }
+                | Value::Make { .. }
+                | Value::Field { .. }
+                | Value::Tag(_)
+                | Value::Tuple(_)
+                | Value::TupleGet { .. }
+                | Value::List { .. }
+                | Value::ListIsEmpty(_)
+                | Value::ListHead(_)
+                | Value::ListTail(_)
+                | Value::FnRef(_)
+                | Value::Closure(_)
+                | Value::MakeClosure { .. }
+                | Value::EnvGet { .. }
+                | Value::EvLookup { .. }
+                | Value::EvExtend { .. }
+                | Value::Handler { .. }
+                | Value::Fiber { .. }
+                | Value::IsError { .. }
+                | Value::AsError { .. }
+                | Value::Runtime { .. }
+                | Value::Coerce(_) => {}
+            },
+            Stmt::If { then, else_, .. } => {
+                if !var_only_used_as_operand(f, *then, target)
+                    || !var_only_used_as_operand(f, *else_, target)
+                {
+                    return false;
+                }
+            }
+            Stmt::Switch {
+                on, cases, default, ..
+            } => {
+                if matches!(*on, SwitchOn::Tag(v) | SwitchOn::Lit(v) if v == target) {
+                    return false;
+                }
+                if cases
+                    .iter()
+                    .any(|c| !var_only_used_as_operand(f, c.body, target))
+                    || default.is_some_and(|d| !var_only_used_as_operand(f, d, target))
+                {
+                    return false;
+                }
+            }
+            Stmt::Loop { body, .. } | Stmt::Block { body, .. } => {
+                if !var_only_used_as_operand(f, *body, target) {
+                    return false;
+                }
+            }
+            Stmt::Protect { body, cleanup, .. } => {
+                if !var_only_used_as_operand(f, *body, target)
+                    || !var_only_used_as_operand(f, *cleanup, target)
+                {
+                    return false;
+                }
+            }
+            Stmt::Dup(_) | Stmt::Drop(_) => {}
+        }
+    }
+    true
+}
+
+fn subst_const_in_operand(op: &mut Operand, subs: &FxHashMap<VarId, Const>) {
+    if let Operand::Var(v) = op
+        && let Some(c) = subs.get(v)
+    {
+        *op = Operand::Const(c.clone());
+    }
+}
+
+fn subst_consts_in_seq(f: &mut Function, seq_id: SeqId, subs: &FxHashMap<VarId, Const>) {
+    let stmts = f.seqs[seq_id].stmts.clone();
+    let mut kept = Vec::with_capacity(stmts.len());
+    let mut const_bools: FxHashMap<VarId, bool> = FxHashMap::default();
+    for sid in stmts {
+        let mut drop_stmt = false;
+        let mut splice_seq: Option<SeqId> = None;
+        let mut children: Vec<SeqId> = Vec::new();
+        match &mut f.stmts[sid] {
+            Stmt::Dup(v) | Stmt::Drop(v) if subs.contains_key(v) => {
+                drop_stmt = true;
+            }
+            Stmt::Let { dst, value, .. } => {
+                match value {
+                    Value::Prim { args, .. }
+                    | Value::Builtin { args, .. }
+                    | Value::Runtime { args, .. }
+                    | Value::Make { args, .. }
+                    | Value::Tuple(args)
+                    | Value::Call { args, .. }
+                    | Value::Fiber { args, .. } => {
+                        for a in args {
+                            subst_const_in_operand(a, subs);
+                        }
+                    }
+                    Value::List { elems, tail } => {
+                        for e in elems {
+                            subst_const_in_operand(e, subs);
+                        }
+                        if let Some(t) = tail {
+                            subst_const_in_operand(t, subs);
+                        }
+                    }
+                    Value::Const(_)
+                    | Value::Field { .. }
+                    | Value::Tag(_)
+                    | Value::Coerce(_)
+                    | Value::TupleGet { .. }
+                    | Value::ListIsEmpty(_)
+                    | Value::ListHead(_)
+                    | Value::ListTail(_)
+                    | Value::MakeClosure { .. }
+                    | Value::EnvGet { .. }
+                    | Value::EvLookup { .. }
+                    | Value::EvExtend { .. }
+                    | Value::FnRef(_)
+                    | Value::Closure(_)
+                    | Value::Handler { .. }
+                    | Value::IsError { .. }
+                    | Value::AsError { .. } => {}
+                }
+                // Constant-fold integer comparisons on two constant operands (e.g. `1024 == 0`
+                // from lowered division-by-zero guards after constant-divisor specialization!).
+                if let Value::Prim {
+                    op,
+                    ty: PrimTy::I32,
+                    args,
+                } = value
+                    && args.len() == 2
+                    && let (Operand::Const(Const::Int(a)), Operand::Const(Const::Int(b))) =
+                        (&args[0], &args[1])
+                {
+                    let folded = match op {
+                        PrimOp::Eq => Some(*a == *b),
+                        PrimOp::Ne => Some(*a != *b),
+                        PrimOp::Lt => Some(*a < *b),
+                        PrimOp::Le => Some(*a <= *b),
+                        PrimOp::Gt => Some(*a > *b),
+                        PrimOp::Ge => Some(*a >= *b),
+                        PrimOp::Add
+                        | PrimOp::Sub
+                        | PrimOp::Mul
+                        | PrimOp::Div
+                        | PrimOp::Rem
+                        | PrimOp::Neg
+                        | PrimOp::Not => None,
+                    };
+                    if let Some(res) = folded {
+                        *value = Value::Const(Const::Bool(res));
+                        if let Some(d) = *dst {
+                            const_bools.insert(d, res);
+                        }
+                    }
+                }
+            }
+            Stmt::If {
+                dst,
+                cond,
+                then,
+                else_,
+            } => {
+                subst_const_in_operand(cond, subs);
+                let known = match cond {
+                    Operand::Const(Const::Bool(b)) => Some(*b),
+                    Operand::Var(v) => const_bools.get(v).copied(),
+                    _ => None,
+                };
+                if let Some(b) = known
+                    && dst.is_none()
+                {
+                    let taken = if b { *then } else { *else_ };
+                    if matches!(f.seqs[taken].term, Term::Yield(None)) {
+                        splice_seq = Some(taken);
+                    }
+                }
+                if splice_seq.is_none() {
+                    children.push(*then);
+                    children.push(*else_);
+                }
+            }
+            Stmt::Switch { cases, default, .. } => {
+                for c in cases {
+                    children.push(c.body);
+                }
+                if let Some(d) = default {
+                    children.push(*d);
+                }
+            }
+            Stmt::Loop { inits, body, .. } => {
+                for a in inits {
+                    subst_const_in_operand(a, subs);
+                }
+                children.push(*body);
+            }
+            Stmt::Block { body, .. } => children.push(*body),
+            Stmt::Protect { body, cleanup, .. } => {
+                children.push(*body);
+                children.push(*cleanup);
+            }
+            Stmt::Dup(_) | Stmt::Drop(_) => {}
+        }
+        if let Some(taken) = splice_seq {
+            subst_consts_in_seq(f, taken, subs);
+            kept.extend(f.seqs[taken].stmts.iter().copied());
+            continue;
+        }
+        for c in children {
+            subst_consts_in_seq(f, c, subs);
+        }
+        if !drop_stmt {
+            kept.push(sid);
+        }
+    }
+    f.seqs[seq_id].stmts = kept;
+    match &mut f.seqs[seq_id].term {
+        Term::Yield(Some(op))
+        | Term::Return(Some(op))
+        | Term::Break {
+            value: Some(op), ..
+        }
+        | Term::Defect(op, _)
+        | Term::Fail(op) => subst_const_in_operand(op, subs),
+        Term::Recur(args) => {
+            for a in args {
+                subst_const_in_operand(a, subs);
+            }
+        }
+        Term::Yield(None)
+        | Term::Return(None)
+        | Term::Break { value: None, .. }
+        | Term::Unwind
+        | Term::Unreachable => {}
+    }
+}
+
+fn collect_const_div_calls_in_seq(
+    f: &Function,
+    caller_id: FnId,
+    seq_id: SeqId,
+    div_params: &FxHashMap<FnId, FxHashSet<usize>>,
+    out: &mut Vec<(FnId, Vec<(usize, i32)>)>,
+) {
+    for &sid in &f.seqs[seq_id].stmts {
+        match &f.stmts[sid] {
+            Stmt::Let {
+                value:
+                    Value::Call {
+                        callee: Callee::Direct(cid),
+                        args,
+                        on_fail: None,
+                        ..
+                    },
+                on_suspend: None,
+                ..
+            } if *cid != caller_id => {
+                if let Some(pidxs) = div_params.get(cid) {
+                    let mut consts: Vec<(usize, i32)> = pidxs
+                        .iter()
+                        .filter_map(|&pidx| match args.get(pidx) {
+                            Some(Operand::Const(Const::Int(d))) if *d >= 2 => Some((pidx, *d)),
+                            _ => None,
+                        })
+                        .collect();
+                    if !consts.is_empty() {
+                        consts.sort_unstable();
+                        out.push((*cid, consts));
+                    }
+                }
+            }
+            Stmt::If { then, else_, .. } => {
+                collect_const_div_calls_in_seq(f, caller_id, *then, div_params, out);
+                collect_const_div_calls_in_seq(f, caller_id, *else_, div_params, out);
+            }
+            Stmt::Switch { cases, default, .. } => {
+                for c in cases {
+                    collect_const_div_calls_in_seq(f, caller_id, c.body, div_params, out);
+                }
+                if let Some(d) = default {
+                    collect_const_div_calls_in_seq(f, caller_id, *d, div_params, out);
+                }
+            }
+            Stmt::Loop { body, .. } | Stmt::Block { body, .. } => {
+                collect_const_div_calls_in_seq(f, caller_id, *body, div_params, out);
+            }
+            Stmt::Protect { body, cleanup, .. } => {
+                collect_const_div_calls_in_seq(f, caller_id, *body, div_params, out);
+                collect_const_div_calls_in_seq(f, caller_id, *cleanup, div_params, out);
+            }
+            Stmt::Let { .. } | Stmt::Dup(_) | Stmt::Drop(_) => {}
+        }
+    }
+}
+
+type ConstDivSpecKey = (FnId, Vec<(usize, i32)>);
+
+fn rewrite_const_div_calls_in_seq(
+    f: &mut Function,
+    caller_id: FnId,
+    seq_id: SeqId,
+    div_params: &FxHashMap<FnId, FxHashSet<usize>>,
+    spec_map: &FxHashMap<ConstDivSpecKey, FnId>,
+) {
+    let stmts = f.seqs[seq_id].stmts.clone();
+    for sid in stmts {
+        let mut children = Vec::new();
+        match &mut f.stmts[sid] {
+            Stmt::Let {
+                value:
+                    Value::Call {
+                        callee: Callee::Direct(cid),
+                        args,
+                        on_fail: None,
+                        ..
+                    },
+                on_suspend: None,
+                ..
+            } if *cid != caller_id => {
+                if let Some(pidxs) = div_params.get(cid) {
+                    let mut consts: Vec<(usize, i32)> = pidxs
+                        .iter()
+                        .filter_map(|&pidx| match args.get(pidx) {
+                            Some(Operand::Const(Const::Int(d))) if *d >= 2 => Some((pidx, *d)),
+                            _ => None,
+                        })
+                        .collect();
+                    if !consts.is_empty() {
+                        consts.sort_unstable();
+                        if let Some(&spec_id) = spec_map.get(&(*cid, consts)) {
+                            *cid = spec_id;
+                        }
+                    }
+                }
+            }
+            Stmt::If { then, else_, .. } => {
+                children.push(*then);
+                children.push(*else_);
+            }
+            Stmt::Switch { cases, default, .. } => {
+                for c in cases {
+                    children.push(c.body);
+                }
+                if let Some(d) = default {
+                    children.push(*d);
+                }
+            }
+            Stmt::Loop { body, .. } | Stmt::Block { body, .. } => children.push(*body),
+            Stmt::Protect { body, cleanup, .. } => {
+                children.push(*body);
+                children.push(*cleanup);
+            }
+            Stmt::Let { .. } | Stmt::Dup(_) | Stmt::Drop(_) => {}
+        }
+        for c in children {
+            rewrite_const_div_calls_in_seq(f, caller_id, c, div_params, spec_map);
+        }
+    }
+}
+
+/// Clones small pure functions when called with a constant `I32` divisor `>= 2` (e.g. `gen_ints`
+/// called with `1024`, `60000`, `3`), replacing runtime `sdiv` with Warren magic multiplication!
+fn specialize_const_divisors(m: &mut Module) {
+    let mut div_params: FxHashMap<FnId, FxHashSet<usize>> = FxHashMap::default();
+    for (id, f) in m.functions.iter() {
+        let Some(body) = f.body else {
+            continue;
+        };
+        if f.external.is_some()
+            || f.suspends
+            || f.fails
+            || f.env.is_some()
+            || f.stmts.len() > MAX_INLINE_CALLEE_STMTS
+        {
+            continue;
+        }
+        let mut pidxs = FxHashSet::default();
+        collect_div_rem_divisor_params(f, body, &mut pidxs);
+        pidxs.retain(|&pidx| var_only_used_as_operand(f, body, f.params[pidx]));
+        if !pidxs.is_empty() {
+            div_params.insert(id, pidxs);
+        }
+    }
+    if div_params.is_empty() {
+        return;
+    }
+
+    let mut needed: Vec<(FnId, Vec<(usize, i32)>)> = Vec::new();
+    for (caller_id, f) in m.functions.iter() {
+        if let Some(body) = f.body {
+            collect_const_div_calls_in_seq(f, caller_id, body, &div_params, &mut needed);
+        }
+    }
+    if needed.is_empty() {
+        return;
+    }
+
+    let mut spec_map: FxHashMap<ConstDivSpecKey, FnId> = FxHashMap::default();
+    for (cid, consts) in needed {
+        if spec_map.len() >= 16 {
+            break;
+        }
+        let key = (cid, consts.clone());
+        if spec_map.contains_key(&key) {
+            continue;
+        }
+        let mut cloned = m.functions[cid].clone();
+        let body = cloned.body.expect("specialized callee has body");
+        let mut subs = FxHashMap::default();
+        for &(pidx, d) in &consts {
+            subs.insert(cloned.params[pidx], Const::Int(d));
+        }
+        subst_consts_in_seq(&mut cloned, body, &subs);
+        cloned.name = format!("{}$spec_{}", cloned.name, spec_map.len());
+        let new_id = m.functions.alloc(cloned);
+        spec_map.insert(key, new_id);
+    }
+
+    let fn_ids: Vec<FnId> = m.functions.iter().map(|(id, _)| id).collect();
+    for fid in fn_ids {
+        if let Some(body) = m.functions[fid].body {
+            rewrite_const_div_calls_in_seq(
+                &mut m.functions[fid],
+                fid,
+                body,
+                &div_params,
+                &spec_map,
+            );
+        }
     }
 }
 
