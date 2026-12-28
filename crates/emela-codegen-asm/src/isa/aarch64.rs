@@ -551,6 +551,25 @@ impl AArch64Buf {
         );
     }
 
+    // ---- ARMv8.0-A Baseline NEON (Strict IEEE-754 2-lane F64) ----
+
+    /// `LDP Qt1, Qt2, [Xn, #byte_off]` (load pair of 128-bit Q registers, `byte_off` multiple of 16).
+    pub fn ldp_q_off(&mut self, qt1: u32, qt2: u32, rn: u32, byte_off: i32) {
+        debug_assert!(byte_off % 16 == 0 && (-1024..=1008).contains(&byte_off));
+        let imm7 = ((byte_off / 16) as u32) & 0x7F;
+        self.emit(0xAD40_0000 | (imm7 << 15) | ((qt2 & 31) << 10) | ((rn & 31) << 5) | (qt1 & 31));
+    }
+
+    /// `FMUL Vd.2D, Vn.2D, Vm.2D` (2-lane strict IEEE-754 FP64 multiply; bit-exact vs 2 scalar `fmul`).
+    pub fn fmul_2d(&mut self, vd: u32, vn: u32, vm: u32) {
+        self.emit(0x6E60_DC00 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31));
+    }
+
+    /// `DUP Dd, Vn.D[1]` (`MOV Dd, Vn.D[1]`: extract lane 1 of 2xF64 vector into scalar `Dd`).
+    pub fn dup_d_from_v1(&mut self, dd: u32, vn: u32) {
+        self.emit(0x5E18_0400 | ((vn & 31) << 5) | (dd & 31));
+    }
+
     /// `SCVTF Dd, Wn` (signed 32-bit int -> f64).
     pub fn scvtf_d_from_w(&mut self, dd: u32, wn: u32) {
         self.emit(0x1E62_0000 | ((wn & 31) << 5) | (dd & 31));

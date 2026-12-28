@@ -1,4 +1,5 @@
-//! Pre-codegen LIR optimizations shared across all `--target asm` architectures (AArch64 & x86_64).
+//! Scalar leaf inlining, constant-divisor specialization, `Make` -> `Switch Tag` deforestation,
+//! and common constant-divisor sinking on the Heap IR (`LirRules::scalar_inline`).
 //!
 //! 1. **Small non-recursive callee inlining** (`inline_small_callees`): inlines small leaf-in-call-
 //!    graph functions (e.g. `eval_tx`) into callers so call overhead vanishes and downstream passes
@@ -9,9 +10,9 @@
 //!    splices each matching arm directly into the corresponding `Make` leaf and eliminates the heap
 //!    allocation, tag write/read, and branch dispatch entirely.
 
-use emela_lir::{
+use crate::{
     Callee, Case, CaseKey, Const, FnId, Function, LabelData, LabelId, Module, Operand, PrimOp,
-    PrimTy, Repr, Seq, SeqId, Stmt, StmtId, SwitchOn, Term, Value, VarId,
+    PrimTy, Repr, Seq, SeqId, Stmt, StmtId, SwitchOn, Term, Value, VarId, opt::Stats,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -19,13 +20,26 @@ const MAX_INLINE_CALLEE_STMTS: usize = 48;
 const MAX_INLINES_PER_CALLER: usize = 16;
 const MAX_DEFOREST_EXPANSION: usize = 256;
 
-/// Runs target-independent LIR optimizations before AArch64 / x86_64 machine-code emission.
-pub(crate) fn optimize_for_asm(m: &mut Module) {
-    inline_small_callees(m);
-    specialize_const_divisors(m);
+/// Runs leaf inlining, constant-divisor specialization, `Make` -> `Switch` deforestation, and
+/// common constant-divisor sinking across all functions in `m`.
+///
+/// Preconditions: `m` is at [`crate::Stage::RefCounted`].
+/// Postconditions: `m` remains well-typed under [`crate::verify`].
+pub fn run(m: &mut Module) -> Stats {
+    let inlined_calls = inline_small_callees(m);
+    let specialized_const_divs = specialize_const_divisors(m);
+    let mut deforested_switches = 0u32;
+    let mut sunk_const_divs = 0u32;
     for (_, f) in m.functions.iter_mut() {
-        deforest_function(f);
-        sink_common_const_div_in_function(f);
+        deforested_switches += deforest_function(f);
+        sunk_const_divs += sink_common_const_div_in_function(f);
+    }
+    Stats {
+        inlined_calls,
+        specialized_const_divs,
+        deforested_switches,
+        sunk_const_divs,
+        ..Stats::default()
     }
 }
 
@@ -478,20 +492,23 @@ fn sink_common_const_div_in_seq(
     changed
 }
 
-fn sink_common_const_div_in_function(f: &mut Function) {
+fn sink_common_const_div_in_function(f: &mut Function) -> u32 {
     let Some(body) = f.body else {
-        return;
+        return 0;
     };
     if f.suspends {
-        return;
+        return 0;
     }
+    let mut count = 0u32;
     for _ in 0..3 {
         let mut uses = FxHashMap::default();
         count_non_rc_uses(f, body, &mut uses);
         if !sink_common_const_div_in_seq(f, body, &uses) {
             break;
         }
+        count += 1;
     }
+    count
 }
 
 // ============================================================================
@@ -937,7 +954,7 @@ fn rewrite_const_div_calls_in_seq(
 
 /// Clones small pure functions when called with a constant `I32` divisor `>= 2` (e.g. `gen_ints`
 /// called with `1024`, `60000`, `3`), replacing runtime `sdiv` with Warren magic multiplication!
-fn specialize_const_divisors(m: &mut Module) {
+fn specialize_const_divisors(m: &mut Module) -> u32 {
     let mut div_params: FxHashMap<FnId, FxHashSet<usize>> = FxHashMap::default();
     for (id, f) in m.functions.iter() {
         let Some(body) = f.body else {
@@ -959,7 +976,7 @@ fn specialize_const_divisors(m: &mut Module) {
         }
     }
     if div_params.is_empty() {
-        return;
+        return 0;
     }
 
     let mut needed: Vec<(FnId, Vec<(usize, i32)>)> = Vec::new();
@@ -969,7 +986,7 @@ fn specialize_const_divisors(m: &mut Module) {
         }
     }
     if needed.is_empty() {
-        return;
+        return 0;
     }
 
     let mut spec_map: FxHashMap<ConstDivSpecKey, FnId> = FxHashMap::default();
@@ -1005,6 +1022,7 @@ fn specialize_const_divisors(m: &mut Module) {
             );
         }
     }
+    spec_map.len() as u32
 }
 
 // ============================================================================
@@ -1259,9 +1277,9 @@ fn clone_callee_seq(
 
 fn inline_in_seq(
     caller: &mut Function,
-    caller_id: emela_lir::FnId,
+    caller_id: crate::FnId,
     seq_id: SeqId,
-    callees: &FxHashMap<emela_lir::FnId, Function>,
+    callees: &FxHashMap<crate::FnId, Function>,
     inline_budget: &mut usize,
 ) {
     let orig_stmts = caller.seqs[seq_id].stmts.clone();
@@ -1366,7 +1384,7 @@ fn inline_in_seq(
     caller.seqs[seq_id].stmts = new_stmts;
 }
 
-fn inline_small_callees(m: &mut Module) {
+fn inline_small_callees(m: &mut Module) -> u32 {
     let mut callees = FxHashMap::default();
     for (id, f) in m.functions.iter() {
         if fn_is_inlineable_callee(f) {
@@ -1374,9 +1392,10 @@ fn inline_small_callees(m: &mut Module) {
         }
     }
     if callees.is_empty() {
-        return;
+        return 0;
     }
-    let fn_ids: Vec<emela_lir::FnId> = m.functions.iter().map(|(id, _)| id).collect();
+    let fn_ids: Vec<crate::FnId> = m.functions.iter().map(|(id, _)| id).collect();
+    let mut inlined = 0u32;
     for fid in fn_ids {
         let Some(body) = m.functions[fid].body else {
             continue;
@@ -1386,7 +1405,9 @@ fn inline_small_callees(m: &mut Module) {
         }
         let mut budget = MAX_INLINES_PER_CALLER;
         inline_in_seq(&mut m.functions[fid], fid, body, &callees, &mut budget);
+        inlined += (MAX_INLINES_PER_CALLER - budget) as u32;
     }
+    inlined
 }
 
 // ============================================================================
@@ -2418,13 +2439,14 @@ fn deforest_in_seq(
     changed
 }
 
-fn deforest_function(f: &mut Function) {
+fn deforest_function(f: &mut Function) -> u32 {
     let Some(body) = f.body else {
-        return;
+        return 0;
     };
     if f.suspends {
-        return;
+        return 0;
     }
+    let mut count = 0u32;
     for _ in 0..4 {
         let mut uses = FxHashMap::default();
         count_non_rc_uses(f, body, &mut uses);
@@ -2432,8 +2454,10 @@ fn deforest_function(f: &mut Function) {
         if !deforest_in_seq(f, body, &uses, &mut dead_vars) {
             break;
         }
+        count += 1;
         if !dead_vars.is_empty() {
             strip_dead_rc_in_seq(f, body, &dead_vars);
         }
     }
+    count
 }

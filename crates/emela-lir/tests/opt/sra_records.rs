@@ -66,6 +66,7 @@ fn sra(records: bool) -> Options {
             reuse: false,
             switch: false,
             prune: false,
+            scalar_inline: false,
         },
     }
 }

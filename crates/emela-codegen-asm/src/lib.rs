@@ -17,7 +17,6 @@
 pub mod container;
 mod emit;
 pub mod isa;
-mod opt;
 pub mod platform;
 
 use emela_core::FnId;
@@ -153,14 +152,15 @@ pub fn compile_for_platform(
         return Err(internal("monomorphisation", errors));
     }
     let mut lir = emela_lir::from_core(mono).map_err(|errors| internal("from_core", errors))?;
-    emela_lir::to_heap_with_options(&mut lir, optimize, lir_options);
+    let mut effective_options = lir_options;
+    if optimize {
+        effective_options.rules.scalar_inline = true;
+    }
+    emela_lir::to_heap_with_options(&mut lir, optimize, effective_options);
     if cfg!(debug_assertions)
         && let Err(errors) = emela_lir::verify(&lir)
     {
         return Err(internal("the Heap IR verifier", errors));
-    }
-    if optimize {
-        opt::optimize_for_asm(&mut lir);
     }
 
     match platform {

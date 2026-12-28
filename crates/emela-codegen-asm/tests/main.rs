@@ -658,6 +658,10 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
     a64.fneg_d(0, 1);
     a64.fcmp_d(0, 1);
     a64.fcsel_d(2, 3, 4, aarch64::Cond::Mi);
+    a64.ldp_q_off(0, 1, 22, 0);
+    a64.ldp_q_off(2, 3, 22, 32);
+    a64.fmul_2d(0, 0, 4);
+    a64.dup_d_from_v1(16, 0);
     a64.scvtf_d_from_w(0, 1);
     a64.fcvtzs_from_d(false, 0, 1);
     a64.fcvtzs_from_d(true, 0, 1);
@@ -749,6 +753,10 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
   fneg d0, d1
   fcmp d0, d1
   fcsel d2, d3, d4, mi
+  ldp q0, q1, [x22]
+  ldp q2, q3, [x22, #32]
+  fmul v0.2d, v0.2d, v4.2d
+  dup d16, v0.d[1]
   scvtf d0, w1
   fcvtzs w0, d1
   fcvtzs x0, d1

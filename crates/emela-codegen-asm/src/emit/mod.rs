@@ -1281,6 +1281,159 @@ fn peel_guarded_array_chain(
     }
 }
 
+/// Recognizes a strict IEEE-754 FP64 dot-product loop over two hoisted, biased arrays:
+/// `acc = acc + xs[i] * ys[i]; i = i + 1` (with `ArrayGetOr` or `ArrayLoadUnchecked`).
+/// Returns `(xs, ys, acc)` when eligible for 8-element ARMv8.0-A NEON `ldp q + fmul.2d`
+/// paired with strictly ordered left-to-right scalar `fadd` (zero rounding/associativity change!).
+fn match_f64_dot_loop(
+    f: &Function,
+    vars: &[VarId],
+    gl: &GuardedArrayLoop,
+    biased: &[VarId],
+) -> Option<(VarId, VarId, VarId)> {
+    let mut load_xs: Option<(VarId, VarId)> = None;
+    let mut load_ys: Option<(VarId, VarId)> = None;
+    let mut mul_dst: Option<(VarId, VarId, VarId)> = None;
+    let mut add_dst: Option<(VarId, VarId, VarId)> = None;
+    let mut iv_next: Option<VarId> = None;
+    let mut eff_count = 0usize;
+
+    for &sid in &gl.fast_stmts {
+        match &f.stmts[sid] {
+            Stmt::Dup(_) | Stmt::Drop(_) => continue,
+            Stmt::Let {
+                dst: Some(d),
+                value,
+                on_suspend: None,
+                ..
+            } => {
+                eff_count += 1;
+                match value {
+                    Value::Builtin {
+                        op: Builtin::ArrayGetOr | Builtin::ArrayLoadUnchecked,
+                        args,
+                    } if args.len() >= 2
+                        && f.vars[*d].repr == Repr::F64
+                        && args[1] == Operand::Var(gl.iv) =>
+                    {
+                        let Operand::Var(arr) = args[0] else {
+                            return None;
+                        };
+                        if !biased.contains(&arr) {
+                            return None;
+                        }
+                        if load_xs.is_none() {
+                            load_xs = Some((*d, arr));
+                        } else if load_ys.is_none() {
+                            load_ys = Some((*d, arr));
+                        } else {
+                            return None;
+                        }
+                    }
+                    Value::Prim {
+                        op: PrimOp::Mul,
+                        ty: PrimTy::F64,
+                        args,
+                    } if mul_dst.is_none() => {
+                        let (Operand::Var(a), Operand::Var(b)) = (&args[0], &args[1]) else {
+                            return None;
+                        };
+                        mul_dst = Some((*d, *a, *b));
+                    }
+                    Value::Prim {
+                        op: PrimOp::Add,
+                        ty: PrimTy::F64,
+                        args,
+                    } if add_dst.is_none() => {
+                        let (Operand::Var(a), Operand::Var(b)) = (&args[0], &args[1]) else {
+                            return None;
+                        };
+                        add_dst = Some((*d, *a, *b));
+                    }
+                    Value::Prim {
+                        op: PrimOp::Add,
+                        ty: PrimTy::I32,
+                        args,
+                    } if iv_next.is_none()
+                        && ((args[0] == Operand::Var(gl.iv)
+                            && args[1] == Operand::Const(Const::Int(1)))
+                            || (args[1] == Operand::Var(gl.iv)
+                                && args[0] == Operand::Const(Const::Int(1)))) =>
+                    {
+                        iv_next = Some(*d);
+                    }
+                    Value::Const(_)
+                    | Value::Prim { .. }
+                    | Value::Builtin { .. }
+                    | Value::Runtime { .. }
+                    | Value::Call { .. }
+                    | Value::Make { .. }
+                    | Value::Field { .. }
+                    | Value::Tuple(_)
+                    | Value::TupleGet { .. }
+                    | Value::Tag(_)
+                    | Value::Coerce(_)
+                    | Value::List { .. }
+                    | Value::ListIsEmpty(_)
+                    | Value::ListHead(_)
+                    | Value::ListTail(_)
+                    | Value::FnRef(_)
+                    | Value::Closure(_)
+                    | Value::MakeClosure { .. }
+                    | Value::EnvGet { .. }
+                    | Value::EvExtend { .. }
+                    | Value::EvLookup { .. }
+                    | Value::Handler { .. }
+                    | Value::Fiber { .. }
+                    | Value::IsError { .. }
+                    | Value::AsError { .. } => return None,
+                }
+            }
+            Stmt::Let { .. }
+            | Stmt::If { .. }
+            | Stmt::Switch { .. }
+            | Stmt::Loop { .. }
+            | Stmt::Block { .. }
+            | Stmt::Protect { .. } => return None,
+        }
+    }
+    if eff_count != 5 {
+        return None;
+    }
+    let (va, xs) = load_xs?;
+    let (vb, ys) = load_ys?;
+    let (vp, ma, mb) = mul_dst?;
+    if !((ma == va && mb == vb) || (ma == vb && mb == va)) {
+        return None;
+    }
+    let (vacc_next, aa, ab) = add_dst?;
+    let iv_n = iv_next?;
+    let acc = if ab == vp && vars.contains(&aa) {
+        aa
+    } else if aa == vp && vars.contains(&ab) {
+        ab
+    } else {
+        return None;
+    };
+    if f.vars[acc].repr != Repr::F64 {
+        return None;
+    }
+    for (&v, rarg) in vars.iter().zip(&gl.recur_args) {
+        if v == gl.iv {
+            if *rarg != Operand::Var(iv_n) {
+                return None;
+            }
+        } else if v == acc {
+            if *rarg != Operand::Var(vacc_next) {
+                return None;
+            }
+        } else if *rarg != Operand::Var(v) {
+            return None;
+        }
+    }
+    Some((xs, ys, acc))
+}
+
 /// Checks if a loop is a counted `0 <= iv < limit` (+1) loop accessing loop-invariant arrays via
 /// either `ArrayGetOr` OR nested `Array.get match` bounds-check `If`s (`ArrayLoadUnchecked`).
 pub(super) fn match_guarded_array_loop(
@@ -7262,9 +7415,33 @@ impl<'a> AArch64Emitter<'a> {
                         let r = ctx.gprs[&arr];
                         self.buf.add_imm64(r, r, 8);
                     }
+                    let neon_dot =
+                        match_f64_dot_loop(f, vars, &gl, &biased).and_then(|(xs, ys, acc)| {
+                            let xs_r = *ctx.gprs.get(&xs)?;
+                            let ys_r = *ctx.gprs.get(&ys)?;
+                            let iv_r = *ctx.gprs.get(&gl.iv)?;
+                            let acc_d = *ctx.fprs.get(&acc)?;
+                            // Ensure NEON scratch (`q0..q7`, `d16`, `d17`) and GPR ptr scratch (`x12`, `x13`)
+                            // are disjoint from `acc_d` and live pinned regs (`xs_r`, `ys_r`, `iv_r`).
+                            if acc_d <= 7 || acc_d == 16 || acc_d == 17 {
+                                return None;
+                            }
+                            if [xs_r, ys_r, iv_r]
+                                .iter()
+                                .any(|&r| r == 12 || r == 13 || r == 16)
+                            {
+                                return None;
+                            }
+                            Some((xs_r, ys_r, iv_r, acc_d))
+                        });
+
                     // Unroll 8x for compact inner bodies (like `dot` / `sum_arr`, matching clang -O3),
                     // or 4x for larger bodies (like `pc_voxel_hash`).
-                    let unroll_n: u32 = if gl.fast_stmts.len() <= 8 { 8 } else { 4 };
+                    let unroll_n: u32 = if neon_dot.is_some() || gl.fast_stmts.len() <= 8 {
+                        8
+                    } else {
+                        4
+                    };
                     let lim_r = self.gpr_operand(ctx, &gl.limit, 10);
                     self.buf.sub_imm(false, 16, lim_r, unroll_n - 1);
 
@@ -7279,14 +7456,45 @@ impl<'a> AArch64Emitter<'a> {
                     self.buf.b_cond(Cond::Ge, fast1_lbl);
 
                     // Fast unrolled bounds-check-free loop (strict left-to-right IEEE-754 order!).
-                    self.buf.bind(fast4_lbl);
-                    for _ in 0..unroll_n {
-                        self.emit_stmt_slice(f, ctx, &gl.fast_stmts);
-                        self.emit_recur_assigns(f, ctx, vars, &gl.recur_args);
+                    if let Some((xs_r, ys_r, iv_r, acc_d)) = neon_dot {
+                        self.buf.add_reg_lsl(true, 12, xs_r, iv_r, 3);
+                        self.buf.add_reg_lsl(true, 13, ys_r, iv_r, 3);
+                        self.buf.bind(fast4_lbl);
+                        self.buf.ldp_q_off(0, 1, 12, 0);
+                        self.buf.ldp_q_off(2, 3, 12, 32);
+                        self.buf.ldp_q_off(4, 5, 13, 0);
+                        self.buf.ldp_q_off(6, 7, 13, 32);
+                        self.buf.fmul_2d(0, 0, 4);
+                        self.buf.fmul_2d(1, 1, 5);
+                        self.buf.fmul_2d(2, 2, 6);
+                        self.buf.fmul_2d(3, 3, 7);
+                        self.buf.fadd_d(acc_d, acc_d, 0);
+                        self.buf.dup_d_from_v1(16, 0);
+                        self.buf.fadd_d(acc_d, acc_d, 16);
+                        self.buf.fadd_d(acc_d, acc_d, 1);
+                        self.buf.dup_d_from_v1(17, 1);
+                        self.buf.fadd_d(acc_d, acc_d, 17);
+                        self.buf.fadd_d(acc_d, acc_d, 2);
+                        self.buf.dup_d_from_v1(16, 2);
+                        self.buf.fadd_d(acc_d, acc_d, 16);
+                        self.buf.fadd_d(acc_d, acc_d, 3);
+                        self.buf.dup_d_from_v1(17, 3);
+                        self.buf.fadd_d(acc_d, acc_d, 17);
+                        self.buf.add_imm64(12, 12, 64);
+                        self.buf.add_imm64(13, 13, 64);
+                        self.buf.add_imm(false, iv_r, iv_r, 8);
+                        self.buf.cmp_reg(false, iv_r, 16);
+                        self.buf.b_cond(Cond::Lt, fast4_lbl);
+                    } else {
+                        self.buf.bind(fast4_lbl);
+                        for _ in 0..unroll_n {
+                            self.emit_stmt_slice(f, ctx, &gl.fast_stmts);
+                            self.emit_recur_assigns(f, ctx, vars, &gl.recur_args);
+                        }
+                        let iv_r = self.gpr_operand(ctx, &Operand::Var(gl.iv), 9);
+                        self.buf.cmp_reg(false, iv_r, 16);
+                        self.buf.b_cond(Cond::Lt, fast4_lbl);
                     }
-                    let iv_r = self.gpr_operand(ctx, &Operand::Var(gl.iv), 9);
-                    self.buf.cmp_reg(false, iv_r, 16);
-                    self.buf.b_cond(Cond::Lt, fast4_lbl);
 
                     // Scalar cleanup for 0..3 remaining elements.
                     self.buf.bind(fast1_lbl);
