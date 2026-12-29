@@ -219,6 +219,7 @@ fn write_checked<'a, E: HostAsm<'a>>(e: &mut E, fd: u32, label: E::L) {
     if is_stdout {
         call_h(e, H::EnsureState);
         e.sti(St, closed, 1);
+        super::fiber::interrupt_launch(e);
         let interrupted = e.interrupted();
         e.lea(A0, interrupted);
         // Keeps a defect that is already pending.

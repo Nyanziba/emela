@@ -2854,7 +2854,8 @@ fn rewrite_pow2_rem_in_function(f: &mut Function) {
                 | PrimTy::U32
                 | PrimTy::U64
                 | PrimTy::F64
-                | PrimTy::String,
+                | PrimTy::String
+                | PrimTy::Pos,
                 _,
             ) => None,
         };

@@ -10,15 +10,13 @@
 //! branches of `if` / `match` / `escape` against each other, `loop` initial values and `recur`
 //! arguments against the loop variables, patterns against the scrutinee, builtins and concurrency
 //! operations against their signatures, operation calls against the `OpDef` after substituting
-//! `ty_args`, the implementations in a handler value against the `OpDef`s (with resume last for a
-//! suspend fn), and a handler provided for an evidence table key against the key's effect.
+//! `ty_args`, the implementations in a handler value against the `OpDef`s, and a handler provided for an evidence table key against the key's effect.
 //!
 //! A value of type `A` may flow into a slot of type `B` ([`Verifier::compatible`]) when they are
 //! equal, and also when:
 //!
 //! - `A` is `Never` (the value never arrives);
-//! - either is `Any` (inside Scope's handler and the handles of `fiber#fork`, `fiber#deferred`,
-//!   `fiber#semaphore` and `fiber#queue`, `Type::Any`);
+//! - either is `Any` (`Type::Any`: inside the handler of a group, and the code of `fiber#code`);
 //! - `B` is `Evidence` and `A` is `()`: where there is no evidence table, `()` is passed (the callee
 //!   does not use it, as the type checker has checked R);
 //! - both are function types whose parameters and return types are compatible (parameters the
@@ -39,11 +37,14 @@
 //!
 //! What is not checked: that locals are bound before use and bound once, and `Expr::Call::fails`
 //! of direct calls (a generic function's `Function::fails` over-approximates its instantiations).
-//! [`verify_monomorphic`] checks more for the output of monomorphization.
+//! [`verify_monomorphic`] checks more for the output of monomorphization, and [`verify_body`]
+//! checks the scopes of one body.
 
 use std::fmt;
 
 use rustc_hash::FxHashMap;
+#[cfg(debug_assertions)]
+use rustc_hash::FxHashSet;
 
 use crate::ir::dump::type_name;
 use crate::ir::typing::{Typer, bin_result, lit_type, op_ty_type};
@@ -134,6 +135,135 @@ fn run(m: &Module, strict: bool) -> Result<(), Vec<VerifyError>> {
         Ok(())
     } else {
         Err(v.errors)
+    }
+}
+
+/// Checks one body of the function `f` that is not in the function at the moment: that it is well
+/// typed, as [`verify`] does, and that it binds every local once and reads each only in the scope
+/// of its binder.
+///
+/// A pass that moves bindings runs it in debug builds while it holds the body. The locals of a
+/// monomorphic module are bound once ([`crate::monomorphize`] makes one per binder); before that,
+/// two branches may bind the same local.
+#[cfg(debug_assertions)]
+pub(crate) fn verify_body(m: &Module, f: FnId, body: &Expr) -> Result<(), Vec<VerifyError>> {
+    let function = &m.functions[f];
+    let mut v = Verifier {
+        t: Typer::new(m),
+        strict: false,
+        function: function.name.clone(),
+        path: Vec::new(),
+        loops: Vec::new(),
+        errors: Vec::new(),
+    };
+    let t = v.expr(body);
+    v.expect(t, function.ret, "body");
+    let mut scopes = Scopes {
+        in_scope: function.params.iter().copied().collect(),
+        bound: function.params.iter().copied().collect(),
+        errors: Vec::new(),
+    };
+    scopes.expr(body);
+    for (l, what) in scopes.errors {
+        v.error(format!(
+            "{}%{} is {what}",
+            m.locals[l].hint,
+            u32::from(l.into_raw())
+        ));
+    }
+    if v.errors.is_empty() {
+        Ok(())
+    } else {
+        Err(v.errors)
+    }
+}
+
+/// The walk of [`verify_body`] over the binders and reads of a body.
+#[cfg(debug_assertions)]
+struct Scopes {
+    in_scope: FxHashSet<Local>,
+    /// Every local bound so far, in scope or not.
+    bound: FxHashSet<Local>,
+    errors: Vec<(Local, &'static str)>,
+}
+
+#[cfg(debug_assertions)]
+impl Scopes {
+    fn bind(&mut self, l: Local, here: &mut Vec<Local>) {
+        if !self.bound.insert(l) {
+            self.errors.push((l, "bound twice"));
+        }
+        self.in_scope.insert(l);
+        here.push(l);
+    }
+
+    fn leave(&mut self, here: Vec<Local>) {
+        for l in here {
+            self.in_scope.remove(&l);
+        }
+    }
+
+    fn expr(&mut self, e: &Expr) {
+        let mut here = Vec::new();
+        let mut e = e;
+        while let Expr::Let { var, value, body } = e {
+            self.expr(value);
+            self.bind(*var, &mut here);
+            e = body;
+        }
+        match e {
+            Expr::Var(l) => {
+                if !self.in_scope.contains(l) {
+                    self.errors
+                        .push((*l, "read outside the scope of its binder"));
+                }
+            }
+            Expr::Lambda { params, body, .. } => {
+                for &p in params {
+                    self.bind(p, &mut here);
+                }
+                self.expr(body);
+            }
+            Expr::Loop { vars, inits, body } => {
+                for init in inits {
+                    self.expr(init);
+                }
+                for &x in vars {
+                    self.bind(x, &mut here);
+                }
+                self.expr(body);
+            }
+            Expr::With { binds, body } => {
+                for b in binds {
+                    self.expr(&b.value);
+                    self.bind(b.var, &mut here);
+                    if let Some(release) = &b.release {
+                        self.expr(&release.body);
+                    }
+                }
+                self.expr(body);
+            }
+            Expr::Match {
+                scrutinee: body,
+                arms,
+            }
+            | Expr::Escape { body, arms } => {
+                self.expr(body);
+                for arm in arms {
+                    let mut here = Vec::new();
+                    crate::opt::reduce::subst::for_each_bound(&arm.pat, &mut |l| {
+                        self.bind(l, &mut here);
+                    });
+                    if let Some(guard) = &arm.guard {
+                        self.expr(guard);
+                    }
+                    self.expr(&arm.body);
+                    self.leave(here);
+                }
+            }
+            _ => e.for_each_child(&mut |c| self.expr(c)),
+        }
+        self.leave(here);
     }
 }
 
@@ -674,9 +804,8 @@ impl<'a> Verifier<'a> {
     }
 
     /// An implementation of type `t` of operation `o` in a handler value: a function value without
-    /// the evidence table, taking the operation's parameters (and for a suspend fn, resume of type
-    /// `fn(ret) -> ()` last) and returning the operation's result (`()` for a suspend fn, whose
-    /// body's value is discarded, spec 8.4). The operation's own type parameters are `Any` (the
+    /// the evidence table, taking the operation's parameters and returning the operation's
+    /// result (`[effect.handler]`). The operation's own type parameters are `Any` (the
     /// implementation serves every instantiation, `OpDef`).
     fn implementation(&mut self, o: &OpDef, t: TypeId) {
         if matches!(t, TypeId::NEVER | TypeId::ANY) {
@@ -688,17 +817,8 @@ impl<'a> Verifier<'a> {
             return;
         };
         let any = vec![TypeId::ANY; o.type_params];
-        let mut params = self.t.subst_all(&o.params, &any);
+        let params = self.t.subst_all(&o.params, &any);
         let ret = self.t.subst(o.ret, &any);
-        let result = if o.suspend {
-            let resume = self
-                .t
-                .intern(Type::Fn(FnType::pure(vec![ret], TypeId::UNIT)));
-            params.push(resume);
-            TypeId::UNIT
-        } else {
-            ret
-        };
         if f.ev {
             self.error(format!("operation {} implemented taking evidence", o.name));
         }
@@ -720,7 +840,7 @@ impl<'a> Verifier<'a> {
         for (&p, &q) in params.iter().zip(&f.params) {
             self.expect(p, q, "parameter");
         }
-        self.expect(f.ret, result, "result");
+        self.expect(f.ret, ret, "result");
     }
 
     /// An evidence table where one must be (`Use::ctx`, `Provide::base`): not `()`.
@@ -980,70 +1100,21 @@ impl<'a> Verifier<'a> {
             .map(|(i, a)| self.sub(Seg::Index("arg", i), a))
             .collect();
         let first = tys.first().copied();
-        match op {
-            // `body: fn(scope) -> A`.
-            FiberOp::Scope { .. } => {
-                if let Some(t) = first {
-                    let ok = match self.t.ty(t) {
-                        Type::Fn(f) => f.params == [TypeId::FIBER_SCOPE],
-                        _ => false,
-                    };
-                    if !ok {
-                        let message = format!("fiber#scope of a {}", self.name(t));
-                        self.error(message);
-                    }
-                }
+        // `run: fn() -> A` without the evidence table.
+        if let (FiberOp::Kernel(KernelOp::Capture { .. }), Some(t)) = (op, first) {
+            let ok = match self.t.ty(t) {
+                Type::Fn(f) => f.params.is_empty() && !f.ev,
+                _ => matches!(t, TypeId::ANY | TypeId::NEVER),
+            };
+            if !ok {
+                let message = format!("fiber#capture of a {}", self.name(t));
+                self.error(message);
             }
-            // `scope`, then for fork the parameterless child.
-            FiberOp::Fork => {
-                if let Some(t) = first {
-                    self.expect(t, TypeId::FIBER_SCOPE, "scope");
-                }
-                if let (FiberOp::Fork, Some(&child)) = (op, tys.get(1)) {
-                    let ok = match self.t.ty(child) {
-                        Type::Fn(f) => f.params.is_empty() && !f.ev,
-                        _ => false,
-                    };
-                    if !ok {
-                        let message = format!("fiber#fork of a {}", self.name(child));
-                        self.error(message);
-                    }
-                }
-            }
-            // `permits` or `capacity`.
-            FiberOp::Semaphore | FiberOp::Queue => {
-                if let Some(n) = first {
-                    self.expect(n, TypeId::INT, "size");
-                }
-            }
-            // `semaphore`, `n: Int`.
-            FiberOp::Acquire | FiberOp::TryAcquire | FiberOp::Release => {
-                if let Some(&n) = tys.get(1) {
-                    self.expect(n, TypeId::INT, "n");
-                }
-            }
-            // `deferred: Deferred[A]`, `value: A`; `queue: Queue[A]`, `value: A`.
-            FiberOp::Complete | FiberOp::Offer | FiberOp::TryOffer => {
-                if let (Some(d), Some(&v)) = (first, tys.get(1)) {
-                    let a = self.t.enum_arg(d, 0);
-                    self.expect(v, a, "value");
-                }
-            }
-            // `f: fn() -> A` without the evidence table.
-            FiberOp::Attempt { .. } => {
-                if let Some(t) = first {
-                    let ok = match self.t.ty(t) {
-                        Type::Fn(f) => f.params.is_empty() && !f.ev,
-                        _ => matches!(t, TypeId::ANY | TypeId::NEVER),
-                    };
-                    if !ok {
-                        let message = format!("fiber#attempt of a {}", self.name(t));
-                        self.error(message);
-                    }
-                }
-            }
-            _ => {}
         }
+        let first = match op {
+            FiberOp::Kernel(KernelOp::Marks) => tys.get(1).copied(),
+            _ => first,
+        };
         self.t.fiber_result(op, first)
     }
 }

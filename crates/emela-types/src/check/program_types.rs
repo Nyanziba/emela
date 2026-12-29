@@ -90,9 +90,13 @@ pub struct ProgramTypes {
     /// instantiated type and its `type_args` and `type_rows`, as a `Path` to it would, and the
     /// `calls` of the call put x first, as a pipe does.
     pub methods: ArenaMap<ExprId, DefId>,
-    /// A handler's dependencies (the union of the R of init, release and the operation bodies;
-    /// "deps(H)" in spec 9.4). Only for inferred handlers.
+    /// A handler's dependencies, requires(H) (`[type.rules]`): what it needs provided to run, which
+    /// lowering passes it. Only for inferred handlers.
     pub handler_uses: ArenaMap<DefId, Row>,
+    /// The handlers whose init (`false`) or release (`true`) may suspend (`[effect.decl]`).
+    /// Lowering marks these and no others as suspending, since E4303 lets the body of an fn
+    /// operation open every other handler.
+    pub waiting_parts: rustc_hash::FxHashSet<(DefId, bool)>,
     /// The E of a handler's init, which goes into the E of `with` (spec 9.4). Only for inferred
     /// handlers.
     pub handler_fails: ArenaMap<DefId, Row>,
@@ -136,7 +140,8 @@ pub struct ProgramTypes {
 
 /// The functions that can be called as methods on a value of type `ty` from `module`, with any
 /// name, once the program is checked: the fns of the module of its head first, in declaration
-/// order, then the functions of the traits. Empty unless the head of `ty` is a named type
+/// order, then the functions of the traits. The fns of an experimental feature that `module` does
+/// not enable are not among them (`[data.basic]`). Empty unless the head of `ty` is a named type
 /// (`[lsp.completion]`). `env` are the type parameters `Ty::Bound(i)` stands for.
 pub fn methods_of(
     program: &Program,
@@ -158,6 +163,7 @@ pub fn methods_of(
             };
             if data.kind == DefKind::Fn
                 && (data.is_pub || owner == module)
+                && !program.hides_experimental(module, def)
                 && first.and_then(|t| head_def(program, &types.ty_table, t)) == Some(head)
             {
                 found.push(def);

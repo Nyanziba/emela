@@ -68,9 +68,7 @@ jobs:
         env:
           EMELA_JS_HOST: bun
         run: |
-          emela="$GITHUB_WORKSPACE/bin/emela"
-          "$emela" pome install
-          "$emela" test --target js
+          "$GITHUB_WORKSPACE/bin/emela" test --target js
 
   # The compiler written in Emela (selfhost/). A compiler made here through C writes itself for
   # Linux on arm64, and what the test programs have to write is recorded.

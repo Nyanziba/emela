@@ -8,18 +8,21 @@
 //! ([`RUNTIME_C`], [`RUNTIME_H`]) is embedded and written next to the output; the caller compiles
 //! both with the C compiler (`[target.native.cc]`; the command line is emela-driver's).
 //!
-//! Suspending functions are emitted from the Heap IR's state machines, and the runtime schedules
-//! fibers the way the JS runtime does (spec chapter 11, 14.5). `suspend fn` external functions
-//! complete a task later, through the runtime's event loop ([`EMELA_H`], spec 12.6). There are
+//! Suspending functions are emitted from the Heap IR's state machines. The scheduler is written in
+//! Emela (`Rootstock.Scheduler`); the runtime runs, stops and continues code for it
+//! (`Rootstock.Kernel`) and calls it (`em_sched`). `suspend fn` external functions complete a task later, through the runtime's event loop ([`EMELA_H`], spec 12.6). There are
 //! no callbacks to host functions; reaching one is a [`CError`].
 
 mod check;
 mod emit;
 mod layout;
 mod names;
+mod symbols;
 mod writer;
 
 use emela_core::FnId;
+
+pub use symbols::Symbol;
 
 /// The C runtime implementation, written next to the output as [`RUNTIME_C_FILE`].
 ///
@@ -85,6 +88,9 @@ pub struct COutput {
     /// C sources of the project that external functions point to (`HostModule::File`, absolute
     /// paths). The caller compiles them with the program.
     pub host_files: Vec<String>,
+    /// The symbols of the functions of the program, for a profiling build ([`compile_profiling`]);
+    /// empty otherwise.
+    pub symbols: Vec<Symbol>,
 }
 
 /// Why a program cannot be compiled to C.
@@ -152,7 +158,20 @@ pub fn compile_with_lir(
     optimize: bool,
     lir_options: emela_lir::opt::Options,
 ) -> Result<COutput, Vec<CError>> {
-    compile_with_values_and_lir(core, entry, optimize, true, lir_options)
+    compile_with_values_and_lir(core, entry, optimize, true, false, lir_options)
+}
+
+/// [`compile_with_lir`] for a profiling build (`[cmd.profile]`): the emitted C names the symbols
+/// of the functions that come from Emela functions after the paths of those, with assembler
+/// labels, and [`COutput::symbols`] lists them. Only the names differ, so the C compiler makes
+/// the same code. The labels are an extension of C (`[target.native.cc]`).
+pub fn compile_profiling(
+    core: &emela_core::Module,
+    entry: &Entry,
+    optimize: bool,
+    lir_options: emela_lir::opt::Options,
+) -> Result<COutput, Vec<CError>> {
+    compile_with_values_and_lir(core, entry, optimize, true, true, lir_options)
 }
 
 /// [`compile_with`] with the by-value layout of records and tuples (`layout`, private) switched
@@ -175,6 +194,7 @@ pub fn compile_with_values(
         entry,
         optimize,
         values,
+        false,
         emela_lir::opt::Options::default(),
     )
 }
@@ -184,6 +204,7 @@ fn compile_with_values_and_lir(
     entry: &Entry,
     optimize: bool,
     values: bool,
+    profiling: bool,
     lir_options: emela_lir::opt::Options,
 ) -> Result<COutput, Vec<CError>> {
     // With `Entry::Main`, main (if any) comes first, then the exported fns (`[target.native.export]`).
@@ -227,9 +248,7 @@ fn compile_with_values_and_lir(
         match copy {
             // The Flow IR functions are the Core functions in the same order, so a root keeps the
             // index of its copy.
-            Some(copy) => copied.push(emela_lir::FnId::from_raw(la_arena::RawIdx::from(
-                u32::from(copy.into_raw()),
-            ))),
+            Some(copy) => copied.push(lir_id(copy)),
             None => {
                 return Err(vec![CError::new(
                     CErrorKind::Internal,
@@ -260,6 +279,10 @@ fn compile_with_values_and_lir(
     if let Err(errors) = emela_core::verify_monomorphic(&mono) {
         return Err(internal("monomorphisation", errors));
     }
+    let mut scheduler: Vec<emela_lir::FnId> = (mono.scheduler.iter())
+        .flat_map(emela_core::Scheduler::functions)
+        .map(lir_id)
+        .collect();
     let mut lir = emela_lir::from_core(mono).map_err(|errors| internal("from_core", errors))?;
     let errors = check::unsupported(&lir);
     if !errors.is_empty() {
@@ -274,17 +297,25 @@ fn compile_with_values_and_lir(
     // Reachability pruning (off by default): remove the functions no reachable code can name and
     // replace the entry roots with their new indices.
     if lir_options.rules.prune {
-        let roots = entry.roots();
+        let mut roots = entry.roots();
+        let own = roots.len();
+        roots.extend(&scheduler);
         let reach = emela_lir::analysis::reach::Reachability::walk(&lir, &roots);
         let pruned = emela_lir::analysis::reach::prune_functions(&mut lir, &roots, &reach);
-        entry.set_roots(&pruned.roots);
+        entry.set_roots(&pruned.roots[..own]);
+        scheduler = pruned.roots[own..].to_vec();
         if cfg!(debug_assertions)
             && let Err(errors) = emela_lir::verify(&lir)
         {
             return Err(internal("the Heap IR verifier", errors));
         }
     }
-    emit::emit(&lir, &entry, values)
+    emit::emit(&lir, &entry, &scheduler, values, profiling)
+}
+
+/// The Flow IR function of a Core function.
+fn lir_id(id: FnId) -> emela_lir::FnId {
+    emela_lir::FnId::from_raw(la_arena::RawIdx::from(u32::from(id.into_raw())))
 }
 
 fn internal<E: std::fmt::Display>(stage: &str, errors: Vec<E>) -> Vec<CError> {

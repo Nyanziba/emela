@@ -148,7 +148,7 @@ fn captured() {
     ));
 }
 
-/// A TestClock that advances time. Depends on State[Instant]; sleep resumes immediately.
+/// A TestClock that advances time. Depends on State[Instant]; sleep does not wait.
 #[test]
 fn test_clock() {
     insta::assert_snapshot!(render(
@@ -159,9 +159,9 @@ import Std.Instant.{Instant}
 import Std.Duration.{Duration}
 
 handler TestClock: Clock {
-  suspend fn sleep(ms, resume) {
+  fn sleep(ms) {
     (use State[Instant]).update(|t| Instant.add(t, Duration.milliseconds(Int64.from_int(ms))))
-    resume(())
+    ()
   }
   fn now() { (use State[Instant]).get() }
 }
@@ -360,7 +360,7 @@ layer Twice {
 
 fn later_wins() { with Zero, One { (use State[Int]).get() } }
 
-fn layered() { with Both { (use State[String]).get() } }
+fn layered() { with Both() { (use State[String]).get() } }
 
 fn same_with() { with Zero, Reads { (use Console).print_line("x") } }
 

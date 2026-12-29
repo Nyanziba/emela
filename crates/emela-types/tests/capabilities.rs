@@ -336,13 +336,11 @@ fn main() {
 "#));
 }
 
-/// The capabilities that an init receives as arguments are in its R when it calls their
-/// operations or opens their handler members, and so in requires(H). An item of a with that runs
-/// the init requires, in place of those parameters, the capabilities its arguments give
-/// (`[effect.handler]`, `[type.rules]`, #949): the with that made them removes them, and a
-/// capability parameter of the caller stays in the caller's R. A capability that the init of an
-/// inner handler receives is not a requirement of the outer handler: `unused` does not require
-/// `c`.
+/// The capabilities that an init receives as arguments are captured by the item of a with that runs
+/// the init, whatever the init does with them (`[effect.use]`, `[type.rules]`): the with that made
+/// them removes them, and a capability parameter of the caller stays in the caller's R. A capability
+/// that the init of an inner handler receives is not a requirement of the outer handler: opening
+/// `Unused` does not require `src`.
 #[test]
 fn init_capability_parameters() {
     insta::assert_snapshot!(run(r#"
@@ -548,6 +546,87 @@ handler Ticking: Counter {
 "#));
 }
 
+/// The capabilities of the parameters of an init, those in a capability-bound type included, and
+/// of the parameters of a function are capabilities in the R of a callback too (E5003,
+/// `[ext.boundary]`), named by the parameter. A parameter marked `@borrowed` may take them, and
+/// each counts as its effect for Immediate (E4302, `[type.effect-bound]`). A callback of a pure fn
+/// is reported once at each place.
+#[test]
+fn callbacks_with_capabilities_of_parameters() {
+    insta::assert_snapshot!(run(r#"
+@external(js, "./ffi.mjs", "each")
+fn each(n: Int, f: fn(Int) -> ()) -> ()
+
+@external(js, "./ffi.mjs", "each")
+fn each_now(n: Int, @borrowed f: fn(Int) -> ()) -> ()
+
+@external(js, "./ffi.mjs", "count")
+pure fn count(f: fn(Int) -> ()) -> Int
+
+@external(js, "./ffi.mjs", "count")
+pure fn count_now(@borrowed f: fn(Int) -> ()) -> Int
+
+fn soon[R: Immediate](f: fn() -> () uses { R }) -> () { () }
+
+effect Slow {
+  suspend fn nap() -> ()
+  fn tick() -> ()
+}
+
+type Holder(logger: use Logger)
+
+handler Filled(start: Int): Counter {
+  init(start: Int, log: use Logger, holder: Holder, slow: use Slow) {
+    each(1, |_| log.info("late"))
+    each(2, |_| {
+      log.info("late")
+      holder.logger.info("late")
+    })
+    each_now(3, |_| log.info("now"))
+    each_now(4, |_| slow.tick())
+    soon(|| log.info("soon"))
+    soon(|| slow.tick())
+    _ = count(|_| log.info("late"))
+    _ = count_now(|_| log.info("now"))
+    _ = count_now(|_| slow.tick())
+    Self(start:)
+  }
+  fn next() { self.start }
+}
+
+effect Logged {
+  handler Open(log: use Logger): Counter
+}
+
+handler Logs: Logged {
+  handler Open: Counter {
+    init(log: use Logger) {
+      each(1, |_| log.info("late"))
+      each_now(2, |_| log.info("now"))
+      Self
+    }
+    fn next() { 1 }
+  }
+}
+
+fn passed(log: use Logger, holder: Holder, slow: use Slow) {
+  each(1, |_| log.info("late"))
+  each(2, |_| holder.logger.info("late"))
+  each_now(3, |_| log.info("now"))
+  each_now(4, |_| slow.tick())
+  soon(|| log.info("soon"))
+  _ = count(|_| log.info("late"))
+  _ = count_now(|_| log.info("now"))
+  _ = count_now(|_| slow.tick())
+}
+
+fn local(log: use Logger) {
+  fn inner(given: use Logger) { each(1, |_| given.info("late")) }
+  inner(log)
+}
+"#));
+}
+
 /// An error whose fields record capabilities records them in its tag in E (`[type.rules]`): it
 /// cannot leave the with that made them (E4405, #719), and the fields of an error caught by
 /// `escape` take the capabilities of the tag, so a value taken out of it cannot leave either.
@@ -555,17 +634,17 @@ handler Ticking: Counter {
 fn errors_record_capabilities() {
     insta::assert_snapshot!(render_bodies(
         r#"
-import Std.Task.{Task, TaskGroup}
+import Std.Task.{Task, Tasks}
 
 error Leak(f: Task[Int])
 
-fn raise(s: use TaskGroup[{}, {}]) {
+fn raise(s: use Tasks[{}, {}]) {
   f = s.start(|| 1)
   fail Leak(f:)
 }
 
 fn caught() uses { Async } {
-  with s = Task.Group {
+  with s = Tasks() {
     raise(s) escape {
       Leak(f:) -> ()
     }
@@ -573,14 +652,14 @@ fn caught() uses { Async } {
 }
 
 fn leaves() -> Int fails Leak uses { Async } {
-  with s = Task.Group {
+  with s = Tasks() {
     f = s.start(|| 1)
     if True { fail Leak(f:) } else { f.join() }
   }
 }
 
 fn taken_out() uses { Async } {
-  with s = Task.Group {
+  with s = Tasks() {
     f = s.start(|| 1)
     (if True { fail Leak(f:) } else { f }) escape {
       Leak(f:) -> f
@@ -596,8 +675,7 @@ fn taken_out() uses { Async } {
 ///
 /// 1. A handler with a capability field and a type parameter: each item decides the hidden set of
 ///    the field together with the type arguments. The R of `b.read()` has `b` only: `x` is in the
-///    hidden set of `b`, and calling an operation of the field through `self` adds nothing to the
-///    R of the caller (`[effect.handler]`).
+///    hidden set of `b`, which is in the R of the with that opens it (`[type.rules]`).
 /// 2. `self` (of type `Box[A]`) is passed as `use Cell[A]`.
 /// 3. A capability made by a `with` inside init cannot be put in a field of `Self(...)` (E4405).
 /// 4. A capability as a type argument (`A = use Counter`): used inside the `with` that made it,
@@ -688,9 +766,10 @@ fn into_outer() {
 "#));
 }
 
-/// A capability held in a field of a handler belongs to a with around the handler's
-/// (`[effect.handler]`). Passing it, or a value that records it, to a capability parameter of an
-/// operation called through the field does not make it a requirement of the handler either:
+/// A capability held in a field of a handler belongs to a with around the handler's, which
+/// removes it from R (`[effect.use]`). So does passing it, or a value that records it, to a
+/// capability parameter of an operation called through the field, without leaving a set of the
+/// field in R:
 /// whether the value comes from an operation of the field or from a field, whether the field is
 /// bound to a local variable first, in release, with the handler opened by an unnamed item, and
 /// for a value of type `use E` (#866). Each fn is `uses {}`.

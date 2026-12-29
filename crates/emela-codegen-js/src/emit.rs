@@ -7,7 +7,7 @@
 //! after them, so those left arguments are bound to temporaries first to keep left-to-right
 //! evaluation order.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
 
 use emela_core::*;
@@ -19,6 +19,7 @@ mod builtins;
 mod effects;
 mod errors;
 mod fiber;
+mod floats;
 mod suspend;
 
 use errors::FailTarget;
@@ -35,6 +36,9 @@ struct LoopCtx {
     /// The loop variables that hold an array the loop owns once it has copied it (see
     /// [`linear_arrays`]), with the JS flag that says whether it has.
     owned: Vec<(Local, String)>,
+    /// Whether the arguments of a `Recur` of the loop are being emitted. Only an `Array.set` among
+    /// them may write in place: an expression that ends the loop may still read the array.
+    recurring: bool,
 }
 
 pub(crate) struct Emitter<'m> {
@@ -45,6 +49,9 @@ pub(crate) struct Emitter<'m> {
     next_label: u32,
     used: BTreeSet<&'static str>,
     loops: Vec<LoopCtx>,
+    /// The Float variables, of the loops of the function being emitted, that are held as numbers
+    /// (see [`floats`]).
+    held_as_numbers: BTreeSet<Local>,
     /// Enums whose show functions are to be emitted. Emitted ones stay (up to `shows_done`).
     shows: Vec<EnumId>,
     shows_done: usize,
@@ -59,6 +66,9 @@ pub(crate) struct Emitter<'m> {
     generator: bool,
     /// JS names of the top-level functions, by `FnId` index ([`function_names`]).
     fn_names: Vec<String>,
+    /// All top-level JS names emitted for functions and unit variants, used by
+    /// [`effects::global_ref`] to avoid shadowing bare global references.
+    top_level_names: HashSet<String>,
 }
 
 /// `launch` ends the output with `$launch(import.meta.main, import.meta.url, main)` (`[target.js.module]`).
@@ -69,6 +79,7 @@ pub(crate) fn emit_module(
     launch: bool,
 ) -> String {
     let exported = |id: FnId, f: &Function| f.exported || extra_exports.contains(&id);
+    let (fn_names, top_level_names) = function_names(m);
     let mut e = Emitter {
         m,
         out: String::new(),
@@ -77,13 +88,15 @@ pub(crate) fn emit_module(
         next_label: 0,
         used: BTreeSet::new(),
         loops: Vec::new(),
+        held_as_numbers: BTreeSet::new(),
         shows: Vec::new(),
         shows_done: 0,
         show_params: None,
         fail_targets: Vec::new(),
         imports: Vec::new(),
         generator: false,
-        fn_names: function_names(m),
+        fn_names,
+        top_level_names,
     };
 
     // An error value carries a descriptor in `$tag` that identifies the error at run time.
@@ -150,10 +163,24 @@ pub(crate) fn emit_module(
         ));
         e.indent += 1;
         e.generator = f.suspends;
+        e.held_as_numbers.clear();
+        floats::held_as_numbers(m, &f.body, &mut e.held_as_numbers);
         e.stmt(&f.body, &Dest::Return);
         e.generator = false;
         e.indent -= 1;
         e.line("}");
+        e.line("");
+    }
+
+    // The runtime calls the scheduler written in Emela.
+    if let Some(scheduler) = &m.scheduler {
+        let connect = e.rt("$scheduler");
+        let functions: Vec<String> = Scheduler::NAMES
+            .iter()
+            .zip(scheduler.functions())
+            .map(|(name, f)| format!("{name}: {}", e.fn_js(f)))
+            .collect();
+        e.line(&format!("{connect}({{ {} }});", functions.join(", ")));
         e.line("");
     }
 
@@ -409,18 +436,24 @@ impl Emitter<'_> {
                 if let Builtin::Dbg | Builtin::Inspect = op {
                     vs.push(self.show_fn(&ty_args[0]));
                 }
-                let f = self.rt(builtins::runtime_name(*op));
-                let call = format!("{f}({})", vs.join(", "));
-                // `Array.set` of an array the innermost loop owns: the first one copies it (and
-                // the loop owns the copy), every later one writes into it.
-                let owned = match (op, args.first()) {
-                    (Builtin::ArraySet, Some(Expr::Var(v))) => self
+                // `Array.set` that a `Recur` passes on, of an array the innermost loop owns: the
+                // first one copies it (and the loop owns the copy), every later one writes into it.
+                // One of the result of another always writes into it: the inner one has run.
+                let nested = matches!(args.first(), Some(Expr::Builtin { .. }));
+                let owned = match written_array(e) {
+                    Some(v) => self
                         .loops
                         .last()
-                        .and_then(|l| l.owned.iter().find(|(o, _)| o == v))
+                        .filter(|l| l.recurring)
+                        .and_then(|l| l.owned.iter().find(|(o, _)| *o == v))
                         .map(|(_, flag)| flag.clone()),
-                    _ => None,
+                    None => None,
                 };
+                if nested && owned.is_some() {
+                    return format!("{}({})", self.rt("$arrayPut"), vs.join(", "));
+                }
+                let f = self.rt(builtins::runtime_name(*op));
+                let call = format!("{f}({})", vs.join(", "));
                 match owned {
                     Some(flag) => {
                         let put = self.rt("$arrayPut");
@@ -548,7 +581,7 @@ impl Emitter<'_> {
                 format!("{c}.{}", effects::effect_key(self.m, *effect))
             }
             Expr::Provide { base, bindings } => self.provide(base.as_deref(), bindings),
-            Expr::Handler { name, effect, ops } => self.handler(name, *effect, ops),
+            Expr::Handler { effect, ops, .. } => self.handler(*effect, ops),
             // A `with` with release evaluates its body inside `try`, so the value goes through a
             // temporary.
             Expr::With { binds, .. } if binds.iter().any(|b| b.release.is_some()) => {
@@ -660,12 +693,12 @@ impl Emitter<'_> {
             // Only `dbg` shows a function (`[trait.builtin]`): a function type has no Show, so
             // interpolation and `inspect` of one never get here.
             Type::Fn(_) => self.rt("$showFn").to_owned(),
-            // Only the capabilities of Deferred, Queue and Semaphore are shown (`[task.deferred]`).
+            // Only the capabilities of Queue and Semaphore are shown (`[task.queue]`).
             Type::Handler(e) => match self.m.effects[*e].display {
                 Some(text) => format!("(() => {})", js_string(text)),
                 None => panic!("invalid IR: capability values cannot be shown (spec 8.2)"),
             },
-            Type::Evidence | Type::Cell(_) | Type::FiberScope | Type::Any => {
+            Type::Evidence | Type::Cell(_) | Type::Any => {
                 panic!("invalid IR: {t:?} values cannot be shown")
             }
         }
@@ -688,19 +721,16 @@ impl Emitter<'_> {
         params.extend((0..def.params).map(|i| format!("$a{i}")));
         let name = self.show_enum(id);
         self.line(&format!("function {name}({}) {{", params.join(", ")));
-        if let Some(text) = def.runtime_display() {
-            self.line(&format!("  return {};", js_string(text)));
-            self.line("}");
-            return;
-        }
         self.show_params = Some(def.params);
         self.indent += 1;
-        let switch = def.variants.len() > 1;
+        // The constructors of a value of the runtime are not shown (`Lowerer::scheduled_types`).
+        let variants = if def.external { &[] } else { &def.variants[..] };
+        let switch = variants.len() > 1;
         if switch {
             self.line("switch (v.$tag) {");
             self.indent += 1;
         }
-        for (k, variant) in def.variants.iter().enumerate() {
+        for (k, variant) in variants.iter().enumerate() {
             assert_eq!(
                 variant.tys.len(),
                 variant.fields.len(),
@@ -907,7 +937,15 @@ impl Emitter<'_> {
                     let decls: Vec<String> = cells
                         .iter()
                         .zip(&vs)
-                        .map(|(c, v)| format!("{c} = {v}"))
+                        .zip(vars.iter().zip(inits))
+                        .map(|((c, v), (var, init))| {
+                            // Unary plus: see `floats`.
+                            if self.held_as_numbers.contains(var) && !floats::is_number(init) {
+                                format!("{c} = +{v}")
+                            } else {
+                                format!("{c} = {v}")
+                            }
+                        })
                         .collect();
                     self.line(&format!("let {};", decls.join(", ")));
                 }
@@ -927,6 +965,7 @@ impl Emitter<'_> {
                     label: label.clone(),
                     cells,
                     owned,
+                    recurring: false,
                 });
                 self.stmt(body, dest);
                 self.loops.pop();
@@ -938,7 +977,9 @@ impl Emitter<'_> {
             }
             Expr::Recur(args) => {
                 let es: Vec<&Expr> = args.iter().collect();
+                self.set_recurring(true);
                 let vs = self.values_in_order(&es);
+                self.set_recurring(false);
                 let ctx = self.loops.last().expect("invalid IR: Recur outside a Loop");
                 assert_eq!(
                     ctx.cells.len(),
@@ -962,6 +1003,12 @@ impl Emitter<'_> {
                 self.emit_dest(dest, &v);
             }
         }
+    }
+
+    /// Sets [`LoopCtx::recurring`] of the innermost loop.
+    fn set_recurring(&mut self, recurring: bool) {
+        let ctx = self.loops.last_mut();
+        ctx.expect("invalid IR: Recur outside a Loop").recurring = recurring;
     }
 
     fn match_(&mut self, scrutinee: &Expr, arms: &[Arm], dest: &Dest) {
@@ -1317,8 +1364,8 @@ pub(crate) fn is_identifier_name(name: &str) -> bool {
 /// functions without type arguments. Names that still clash get `$$2`, `$$3`, …. Locals are
 /// `hint$<digits>` with a hint without `$` ([`Emitter::local`]), so a function name never equals
 /// one: it has no `$`, or a `$` followed by something other than digits, or two `$`s.
-fn function_names(m: &Module) -> Vec<String> {
-    let mut used: std::collections::HashSet<String> = m
+fn function_names(m: &Module) -> (Vec<String>, HashSet<String>) {
+    let mut used: HashSet<String> = m
         .enums
         .iter()
         .flat_map(|(_, def)| {
@@ -1328,7 +1375,8 @@ fn function_names(m: &Module) -> Vec<String> {
                 .map(|v| unit_variant_name(&def.name, &v.name))
         })
         .collect();
-    m.functions
+    let names = m
+        .functions
         .iter()
         .map(|(_, f)| {
             let base = match f.name.split_once('[') {
@@ -1353,7 +1401,8 @@ fn function_names(m: &Module) -> Vec<String> {
             }
             name
         })
-        .collect()
+        .collect();
+    (names, used)
 }
 
 /// The Emela name of a function, without the type arguments of a monomorphized copy (for defect
@@ -1368,14 +1417,16 @@ pub(crate) fn source_name(name: &str) -> &str {
 /// original.
 pub(crate) fn fn_name(name: &str) -> String {
     let s: String = name.split('$').map(sanitize).collect::<Vec<_>>().join("$");
-    if RESERVED.contains(&s.as_str()) {
+    if JS_RESERVED.contains(&s.as_str()) || GENERATED_GLOBALS.contains(&s.as_str()) {
         format!("{s}$")
     } else {
         s
     }
 }
 
-const RESERVED: &[&str] = &[
+/// JS keywords, literals, and strict-mode restricted identifiers (`arguments`, `eval`) that cannot
+/// be used as a top-level function name or as the leading identifier of a bare global reference.
+pub(crate) const JS_RESERVED: &[&str] = &[
     "await",
     "break",
     "case",
@@ -1424,9 +1475,15 @@ const RESERVED: &[&str] = &[
     "yield",
     "arguments",
     "eval",
+];
+
+/// Globals used directly by generated code; top-level Emela functions with these names get a `$`
+/// suffix so they do not shadow them.
+const GENERATED_GLOBALS: &[&str] = &[
     "undefined",
     "NaN",
     "Infinity",
+    "globalThis",
     "Math",
     "BigInt",
     "Object",
@@ -1446,11 +1503,14 @@ const RESERVED: &[&str] = &[
 /// - as the array read by `Array.size`, `Array.get`, `Array.get_or` or an unchecked load, outside
 ///   any lambda (the read happens while the body runs);
 /// - as the array of an `Array.set` that is the `k`-th argument of a `Recur` of this loop, or as
-///   that argument itself, with no read of `v` evaluated after it in the `Recur`;
+///   that argument itself, with no read of `v` evaluated after it in the `Recur`. The array of the
+///   `Array.set` may itself be such an `Array.set`, nested to any depth, with no read of `v`
+///   evaluated after the innermost one;
 /// - anywhere in an expression in tail position that ends the loop (no `Recur` of this loop in
-///   it), since no write follows it.
+///   it), since nothing in it writes in place: an `Array.set` there makes a copy.
 ///
-/// Every `Recur` of this loop passes `v` itself or `Array.set(v, …)` at position `k`. Then the
+/// Every `Recur` of this loop passes `v` itself or `Array.set(v, …)` at position `k`, where `v` may
+/// be the result of a nested `Array.set(v, …)`, which only the outer one sees. Then the
 /// array a `Recur` passes on is either the one the iteration started with or the result of the
 /// `Array.set`, and nothing else holds the result of an `Array.set`: no lambda, no data structure
 /// and no other function has seen it, and no read follows the write. The first `Array.set` of an
@@ -1479,16 +1539,7 @@ fn tail_linear(e: &Expr, v: Local, k: usize, sets: &mut bool) -> bool {
                 } else if j == k {
                     match a {
                         Expr::Var(x) if *x == v => {}
-                        Expr::Builtin {
-                            op: Builtin::ArraySet,
-                            args: set_args,
-                            ..
-                        } if matches!(set_args.first(), Some(Expr::Var(x)) if *x == v) => {
-                            if !set_args[1..].iter().all(|a| reads_only(a, v)) {
-                                return false;
-                            }
-                            *sets = true;
-                        }
+                        _ if sets_linearly(a, v) => *sets = true,
                         _ => return false,
                     }
                 } else if mentions(a, v) {
@@ -1511,6 +1562,39 @@ fn tail_linear(e: &Expr, v: Local, k: usize, sets: &mut bool) -> bool {
         // Any other expression in tail position ends the loop, unless it holds a `Recur` of this
         // loop somewhere this walk does not follow.
         _ => !has_recur(e),
+    }
+}
+
+/// The variable whose array `e` writes to, if `e` is an `Array.set` of a variable, or of the result
+/// of such an `Array.set`.
+fn written_array(e: &Expr) -> Option<Local> {
+    match e {
+        Expr::Builtin {
+            op: Builtin::ArraySet,
+            args,
+            ..
+        } => match args.first()? {
+            Expr::Var(v) => Some(*v),
+            inner => written_array(inner),
+        },
+        _ => None,
+    }
+}
+
+/// Whether `e` is an `Array.set` of `v`, or of the result of such an `Array.set`, that evaluates no
+/// read of `v` after its first write.
+fn sets_linearly(e: &Expr, v: Local) -> bool {
+    match e {
+        Expr::Builtin {
+            op: Builtin::ArraySet,
+            args,
+            ..
+        } => match args.split_first() {
+            Some((Expr::Var(x), rest)) => *x == v && rest.iter().all(|a| reads_only(a, v)),
+            Some((inner, rest)) => sets_linearly(inner, v) && !rest.iter().any(|a| mentions(a, v)),
+            None => false,
+        },
+        _ => false,
     }
 }
 
@@ -1569,7 +1653,47 @@ fn has_recur(e: &Expr) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use emela_core::build::*;
+
     use super::*;
+
+    /// `Array.set(a, i, x)` on Int.
+    fn set(a: Expr, i: Expr, x: Expr) -> Expr {
+        builtin_ty(Builtin::ArraySet, vec![TypeId::INT], vec![a, i, x])
+    }
+
+    /// `Array.get_or(v, i, 0)` on Int.
+    fn read(v: Local, i: i32) -> Expr {
+        let args = vec![var(v), int(i), int(0)];
+        builtin_ty(Builtin::ArrayGetOr, vec![TypeId::INT], args)
+    }
+
+    #[test]
+    fn nested_sets_of_a_loop_variable_are_linear() {
+        let mut m = Module::new();
+        let (a, n) = (m.local("a", TypeId::UNIT), m.local("n", TypeId::INT));
+        let linear = |array: Expr, count: Expr| {
+            let recur = Expr::Recur(vec![array, count]);
+            linear_arrays(&[a, n], &if_(bool(true), var(a), recur)) == [0]
+        };
+        let inner = || set(var(a), int(0), read(a, 1));
+
+        assert!(linear(inner(), int(0)));
+        assert!(linear(set(inner(), int(1), int(5)), int(0)));
+        assert!(linear(
+            set(set(inner(), int(1), int(5)), int(2), int(6)),
+            int(0)
+        ));
+        // A read evaluated after the first write would see it.
+        assert!(!linear(set(inner(), int(1), read(a, 0)), int(0)));
+        assert!(!linear(set(inner(), read(a, 0), int(5)), int(0)));
+        assert!(!linear(set(inner(), int(1), int(5)), read(a, 0)));
+        // The array itself, stored where the loop does not follow it.
+        assert!(!linear(
+            set(set(var(a), int(0), var(a)), int(1), int(5)),
+            int(0)
+        ));
+    }
 
     #[test]
     fn monomorphized_names_are_readable_and_distinct() {
@@ -1591,7 +1715,7 @@ mod tests {
             m.define(f, Vec::new(), TypeId::UNIT, Expr::Lit(Lit::Unit));
         }
         assert_eq!(
-            function_names(&m),
+            function_names(&m).0,
             [
                 "List_map",
                 "List_map$Int_String",
@@ -1606,5 +1730,6 @@ mod tests {
                 "pair$Int_String$$2",
             ]
         );
+        assert_eq!(fn_name("globalThis"), "globalThis$");
     }
 }

@@ -13,13 +13,16 @@
 //! (`[target.js.value]`). The wrapper for an `@external suspend fn` is a generator that awaits the
 //! Promise the host returns, passing an AbortSignal as the last argument (spec 12.2).
 
+use std::collections::HashSet;
+
 use emela_core::{
     EffectId, Expr, External, FnId, Function, HostModule, HostRef, Module, Release, Type, TypeId,
     WithBind,
 };
 
 use super::{
-    Dest, Emitter, function_keyword, is_identifier_name, js_string, sanitize, source_name,
+    Dest, Emitter, JS_RESERVED, function_keyword, is_identifier_name, js_string, sanitize,
+    source_name,
 };
 
 /// Whether evaluating `e` may suspend (a suspending call or fiber operation outside lambdas).
@@ -108,9 +111,8 @@ impl Emitter<'_> {
         s
     }
 
-    /// `{ print_line: (text) => …, … }`. Suspend fn operations are tagged with the handler and
-    /// operation names via `$suspendOp`, for the defect message of a second resume (spec 14.5).
-    pub(super) fn handler(&mut self, handler: &str, effect: EffectId, ops: &[Expr]) -> String {
+    /// `{ print_line: (text) => …, … }`.
+    pub(super) fn handler(&mut self, effect: EffectId, ops: &[Expr]) -> String {
         let m = self.m;
         let names = &m.effects[effect].ops;
         assert_eq!(
@@ -123,19 +125,7 @@ impl Emitter<'_> {
         let fields: Vec<String> = names
             .iter()
             .zip(vs)
-            .map(|(op, v)| {
-                let v = if op.suspend {
-                    format!(
-                        "{}({}, {}, {v})",
-                        self.rt("$suspendOp"),
-                        js_string(handler),
-                        js_string(&op.name)
-                    )
-                } else {
-                    v
-                };
-                format!("{}: {v}", op_key(&op.name))
-            })
+            .map(|(op, v)| format!("{}: {v}", op_key(&op.name)))
             .collect();
         format!("{{ {} }}", fields.join(", "))
     }
@@ -177,13 +167,13 @@ impl Emitter<'_> {
     ///   $t0 = $e;
     ///   throw $e;
     /// } finally {
-    ///   const $t1 = $hold();           // only when the release may suspend (spec 11.4)
+    ///   $hold();                       // only when the release may suspend (spec 11.4)
     ///   try {
     ///     …                            // release
     ///   } catch ($e) {
     ///     throw $releaseDefect($t0, $e, "Pool");
     ///   } finally {
-    ///     $unhold($t1);
+    ///     $unhold($t0, "Pool");
     ///   }
     /// }
     /// ```
@@ -208,12 +198,11 @@ impl Emitter<'_> {
             self.line("} finally {");
             self.indent += 1;
             // A release that may suspend is not interrupted until it ends (spec 11.4).
-            let hold = may_suspend(&r.body).then(|| {
-                let h = self.tmp();
+            let holds = may_suspend(&r.body);
+            if holds {
                 let f = self.rt("$hold");
-                self.line(&format!("const {h} = {f}();"));
-                h
-            });
+                self.line(&format!("{f}();"));
+            }
             self.line("try {");
             self.indent += 1;
             // The release value is discarded. It cannot fail (E is empty, spec 8.4), so it needs
@@ -228,9 +217,9 @@ impl Emitter<'_> {
             self.line("} catch ($e) {");
             self.line(&format!("  throw {merge}({thrown}, $e, {handler});"));
             self.line("} finally {");
-            if let Some(h) = hold {
+            if holds {
                 let f = self.rt("$unhold");
-                self.line(&format!("  {f}({h});"));
+                self.line(&format!("  {f}({thrown}, {handler});"));
             }
             self.line("}");
             self.indent -= 1;
@@ -257,7 +246,7 @@ impl Emitter<'_> {
         ));
         self.indent += 1;
         let callee = ext.binding("js").map(|b| match &b.host {
-            HostRef::Global(path) => global_ref(path),
+            HostRef::Global(path) => global_ref(path, &self.top_level_names),
             HostRef::Import { module, name } => {
                 let specifier = match module {
                     HostModule::Named(m) | HostModule::File(m) => m.clone(),
@@ -373,17 +362,27 @@ impl Emitter<'_> {
         foreign: &str,
         site: &Site<'_>,
     ) {
-        let abortable = self.rt("$abortable");
-        self.line(&format!("const $c = {abortable}();"));
+        let host_call = self.rt("$hostCall");
+        self.line(&format!("const $c = {host_call}();"));
         let mut args = args.to_vec();
         args.push("$c.signal".to_owned());
-        self.line("let $p;");
         self.line("try {");
-        self.line(&format!("  $p = {callee}({});", args.join(", ")));
+        self.line(&format!("  $c.promise = {callee}({});", args.join(", ")));
         self.line("} catch ($e) {");
         self.line(&format!("  throw {foreign}($e);"));
         self.line("}");
-        let wait = format!("(yield {}($p, $c))", self.rt("$await"));
+        let Site::Return(name) = site else {
+            unreachable!("a host function returns its result");
+        };
+        // A function that answered on the spot leaves nothing to wait for.
+        let host_wait = self.scheduler_fn(|s| s.host_wait);
+        let checkpoint = self.scheduler_fn(|s| s.checkpoint);
+        let (host_wait, checkpoint) = (
+            format!("{host_wait}($c, {})", js_string(name)),
+            format!("{checkpoint}()"),
+        );
+        self.line(&format!("yield* $c.waits() ? {host_wait} : {checkpoint};"));
+        let wait = "$c.result()";
         match ret {
             TypeId::UNIT => {
                 self.line(&format!("{wait};"));
@@ -537,11 +536,21 @@ impl Dir {
     }
 }
 
-/// A global reference (`console.log`). Non-identifier segments become `globalThis["…"]`
-/// subscripts.
-fn global_ref(path: &str) -> String {
+/// A global reference (`console.log`). Falls back to `globalThis["…"]` subscripts when any segment
+/// is not an ASCII identifier name, or when the leading segment could be shadowed or misparsed as a
+/// bare identifier:
+/// - it contains `$` (parameters `{hint}$<digits>`, temporaries `$…`, runtime/external imports,
+///   unit variants, error descriptors, enum show functions, constant cells/inits, host wrappers),
+/// - it is a JS keyword, literal, or strict-mode restricted identifier (`arguments`, `eval`),
+/// - it matches a top-level JS binding in the module (`top_level_names`).
+fn global_ref(path: &str, top_level_names: &HashSet<String>) -> String {
     let parts: Vec<&str> = path.split('.').collect();
-    if parts.iter().all(|p| is_identifier_name(p)) {
+    let head = parts[0];
+    if !head.contains('$')
+        && !JS_RESERVED.contains(&head)
+        && !top_level_names.contains(head)
+        && parts.iter().all(|p| is_identifier_name(p))
+    {
         return path.to_owned();
     }
     let mut s = String::from("globalThis");
@@ -549,4 +558,81 @@ fn global_ref(path: &str) -> String {
         s.push_str(&format!("[{}]", js_string(p)));
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::global_ref;
+
+    fn names(xs: &[&str]) -> HashSet<String> {
+        xs.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn global_ref_keeps_safe_paths_bare() {
+        let empty = HashSet::new();
+        assert_eq!(global_ref("console.log", &empty), "console.log");
+        assert_eq!(global_ref("Math.max", &empty), "Math.max");
+        assert_eq!(global_ref("globalThis.foo", &empty), "globalThis.foo");
+        assert_eq!(global_ref("obj.delete", &empty), "obj.delete");
+        assert_eq!(global_ref("obj.fn$0", &empty), "obj.fn$0");
+    }
+
+    #[test]
+    fn global_ref_falls_back_on_non_identifiers_and_dollars() {
+        let empty = HashSet::new();
+        assert_eq!(global_ref("a-b.c", &empty), r#"globalThis["a-b"]["c"]"#);
+        assert_eq!(global_ref("", &empty), r#"globalThis[""]"#);
+        assert_eq!(global_ref("x$0", &empty), r#"globalThis["x$0"]"#);
+        assert_eq!(
+            global_ref("x$0.call", &empty),
+            r#"globalThis["x$0"]["call"]"#
+        );
+        assert_eq!(global_ref("$c", &empty), r#"globalThis["$c"]"#);
+    }
+
+    #[test]
+    fn global_ref_falls_back_on_js_reserved_leading_segment() {
+        let empty = HashSet::new();
+        for kw in [
+            "delete",
+            "class",
+            "return",
+            "void",
+            "typeof",
+            "yield",
+            "await",
+            "let",
+            "static",
+            "this",
+            "true",
+            "null",
+            "arguments",
+            "eval",
+        ] {
+            assert_eq!(global_ref(kw, &empty), format!(r#"globalThis["{kw}"]"#));
+            assert_eq!(
+                global_ref(&format!("{kw}.foo"), &empty),
+                format!(r#"globalThis["{kw}"]["foo"]"#)
+            );
+        }
+    }
+
+    #[test]
+    fn global_ref_falls_back_on_top_level_shadowing() {
+        let top = names(&["atob", "console", "HOST_VAL"]);
+        assert_eq!(global_ref("atob", &top), r#"globalThis["atob"]"#);
+        assert_eq!(
+            global_ref("console.log", &top),
+            r#"globalThis["console"]["log"]"#
+        );
+        assert_eq!(
+            global_ref("HOST_VAL.get", &top),
+            r#"globalThis["HOST_VAL"]["get"]"#
+        );
+        // A top-level name matching only a later segment does not shadow the leading segment.
+        assert_eq!(global_ref("other.atob", &top), "other.atob");
+    }
 }

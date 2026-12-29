@@ -151,27 +151,11 @@ pub(super) struct X86Emitter<'a> {
     pub(super) raise_helper: Label,
     pub(super) defect_take_helper: Label,
     pub(super) defect_resume_helper: Label,
-    pub(super) retire_helper: Label,
     pub(super) show_error_helper: Label,
     pub(super) ev_new_helper: Label,
     pub(super) ev_lookup_helper: Label,
     pub(super) frame_push_helper: Label,
-    pub(super) suspend_on_helper: Label,
-    pub(super) wait_link_helper: Label,
-    pub(super) wait_unlink_helper: Label,
-    pub(super) queue_push_helper: Label,
-    pub(super) queue_pop_helper: Label,
-    pub(super) resume_new_helper: Label,
-    pub(super) resume_entry_helper: Label,
-    pub(super) pass_helper: Label,
-    pub(super) cont_helper: Label,
-    pub(super) settled_helper: Label,
-    pub(super) run_fails_helper: Label,
-    pub(super) perform_end_helper: Label,
-    pub(super) sync_leave_helper: Label,
-    pub(super) step_helper: Label,
     pub(super) run_helper: Label,
-    pub(super) root_finish_helper: Label,
     #[allow(dead_code)]
     pub(super) fiber_labels: [Label; 32],
     array_from_list_helper: Label,
@@ -205,7 +189,6 @@ pub(super) struct FnCtx {
     fused_builder: Option<super::ConsListBuilder>,
     pub(super) has_control_edges: bool,
     pub(super) resumes: Vec<(u32, Vec<VarId>, Option<VarId>, Label)>,
-    pub(super) temp_rs_slot: Option<i32>,
     pub(super) resume_fr_slot: Option<i32>,
     pub(super) resume_in_slot: Option<i32>,
 }
@@ -222,11 +205,13 @@ fn imm32_const(op: &Operand) -> Option<i32> {
 pub(crate) fn emit_x86_64(
     m: &Module,
     run: &Run,
+    scheduler: Option<[FnId; 10]>,
     platform: Platform,
     leak_check: bool,
     runtime: RuntimeConfig,
 ) -> Result<AsmOutput, Vec<AsmError>> {
     let mut e = X86Emitter::new(m, platform, leak_check, runtime);
+    e.effect_needs.scheduler = scheduler;
     let entry_label = e.buf.new_label();
 
     for (id, f) in m.functions.iter() {
@@ -404,27 +389,11 @@ impl<'a> X86Emitter<'a> {
         let raise_helper = buf.new_label();
         let defect_take_helper = buf.new_label();
         let defect_resume_helper = buf.new_label();
-        let retire_helper = buf.new_label();
         let show_error_helper = buf.new_label();
         let ev_new_helper = buf.new_label();
         let ev_lookup_helper = buf.new_label();
         let frame_push_helper = buf.new_label();
-        let suspend_on_helper = buf.new_label();
-        let wait_link_helper = buf.new_label();
-        let wait_unlink_helper = buf.new_label();
-        let queue_push_helper = buf.new_label();
-        let queue_pop_helper = buf.new_label();
-        let resume_new_helper = buf.new_label();
-        let resume_entry_helper = buf.new_label();
-        let pass_helper = buf.new_label();
-        let cont_helper = buf.new_label();
-        let settled_helper = buf.new_label();
-        let run_fails_helper = buf.new_label();
-        let perform_end_helper = buf.new_label();
-        let sync_leave_helper = buf.new_label();
-        let step_helper = buf.new_label();
         let run_helper = buf.new_label();
-        let root_finish_helper = buf.new_label();
         let fiber_labels = std::array::from_fn(|_| buf.new_label());
         let array_from_list_helper = buf.new_label();
         let array_to_list_helper = buf.new_label();
@@ -506,27 +475,11 @@ impl<'a> X86Emitter<'a> {
             raise_helper,
             defect_take_helper,
             defect_resume_helper,
-            retire_helper,
             show_error_helper,
             ev_new_helper,
             ev_lookup_helper,
             frame_push_helper,
-            suspend_on_helper,
-            wait_link_helper,
-            wait_unlink_helper,
-            queue_push_helper,
-            queue_pop_helper,
-            resume_new_helper,
-            resume_entry_helper,
-            pass_helper,
-            cont_helper,
-            settled_helper,
-            run_fails_helper,
-            perform_end_helper,
-            sync_leave_helper,
-            step_helper,
             run_helper,
-            root_finish_helper,
             fiber_labels,
             array_from_list_helper,
             array_to_list_helper,
@@ -5191,7 +5144,6 @@ impl<'a> X86Emitter<'a> {
             fused_builder: None,
             has_control_edges: false,
             resumes: Vec::new(),
-            temp_rs_slot: None,
             resume_fr_slot: None,
             resume_in_slot: None,
         };
@@ -5300,7 +5252,6 @@ impl<'a> X86Emitter<'a> {
             return;
         };
         let is_mach = super::is_machine(f);
-        let needs_rs_slot = super::fn_has_suspending_op(self.m, f);
         let has_control_edges = f.suspends || f.fails || super::seq_has_control_edges(f, body);
 
         // Score variables with loop-invariant boost and coalesce loop-recur temporaries.
@@ -5518,13 +5469,6 @@ impl<'a> X86Emitter<'a> {
                 slots.insert(tmp, off);
             }
         }
-        let temp_rs_slot = if needs_rs_slot {
-            let s = next_off;
-            next_off += 8;
-            Some(s)
-        } else {
-            None
-        };
         let (resume_fr_slot, resume_in_slot) = if is_mach {
             let fr_s = next_off;
             next_off += 8;
@@ -5560,7 +5504,6 @@ impl<'a> X86Emitter<'a> {
             fused_builder,
             has_control_edges,
             resumes: Vec::new(),
-            temp_rs_slot,
             resume_fr_slot,
             resume_in_slot,
         };
@@ -7119,13 +7062,17 @@ impl<'a> X86Emitter<'a> {
                 }
                 RuntimeOp::Defect
                 | RuntimeOp::DefectAt
-                | RuntimeOp::Retire
+                | RuntimeOp::Release
+                | RuntimeOp::ReleaseFailed
+                | RuntimeOp::ReleaseRaised
+                | RuntimeOp::Released
+                | RuntimeOp::ArrayOwn
+                | RuntimeOp::ArrayNew
                 | RuntimeOp::DefectTake
                 | RuntimeOp::DefectResume
                 | RuntimeOp::Hold
                 | RuntimeOp::Unhold
-                | RuntimeOp::Yield
-                | RuntimeOp::YieldPerform => {
+                | RuntimeOp::Point => {
                     self.emit_m7_runtime_op(f, ctx, dst, *op, args);
                 }
             },
@@ -7622,7 +7569,7 @@ impl<'a> X86Emitter<'a> {
                 }
             }
             PrimOp::Div | PrimOp::Rem => {
-                if ty == PrimTy::I32
+                if matches!(ty, PrimTy::I32 | PrimTy::Pos)
                     && let Operand::Const(Const::Int(d)) = args[1]
                     && d >= 2
                 {
@@ -8236,6 +8183,9 @@ impl<'a> X86Emitter<'a> {
                     self.store_var(ctx, d, Reg::Rax);
                 }
             }
+            Builtin::ArrayFill | Builtin::ArrayStoreUnchecked => {
+                super::effects_a64::array_builtin(self, f, ctx, dst, op, args);
+            }
             Builtin::ArrayFromList => {
                 let is_ref =
                     dst.is_some_and(|d| super::array_elem_is_ref(&self.m.core, f.vars[d].ty));
@@ -8308,7 +8258,11 @@ impl<'a> X86Emitter<'a> {
                     self.buf.movsd_rm_indexed8_disp8(dx, arr, Reg::Rcx, 8);
                     self.buf.jmp(done);
                     self.buf.bind(oob);
-                    let def_x = self.f64_operand(ctx, &args[2], dx);
+                    let def_x = self.f64_operand(
+                        ctx,
+                        args.get(2).unwrap_or(&Operand::Const(Const::Unit)),
+                        dx,
+                    );
                     if def_x != dx {
                         self.buf.movapd_rr(dx, def_x);
                     }
@@ -8318,7 +8272,11 @@ impl<'a> X86Emitter<'a> {
                     self.buf.mov_rm_indexed8_disp8(out, arr, Reg::Rcx, 8);
                     self.buf.jmp(done);
                     self.buf.bind(oob);
-                    self.load_operand(ctx, &args[2], out);
+                    self.load_operand(
+                        ctx,
+                        args.get(2).unwrap_or(&Operand::Const(Const::Unit)),
+                        out,
+                    );
                     self.buf.bind(done);
                     if dst.is_some_and(|d| f.vars[d].repr == Repr::Ref) {
                         self.emit_inline_dup(out);
@@ -8354,7 +8312,11 @@ impl<'a> X86Emitter<'a> {
             Builtin::ArraySet => {
                 self.load_operand(ctx, &args[0], Reg::Rdi);
                 self.load_operand(ctx, &args[1], Reg::Rsi);
-                self.load_operand(ctx, &args[2], Reg::Rdx);
+                self.load_operand(
+                    ctx,
+                    args.get(2).unwrap_or(&Operand::Const(Const::Unit)),
+                    Reg::Rdx,
+                );
                 self.buf.call(self.array_set_helper);
                 if let Some(d) = dst {
                     self.store_var(ctx, d, Reg::Rax);
@@ -8439,6 +8401,7 @@ impl<'a> X86Emitter<'a> {
             Builtin::BytesFromList
             | Builtin::BytesToList
             | Builtin::BytesSize
+            | Builtin::BytesGetOr
             | Builtin::BytesGet
             | Builtin::BytesSlice
             | Builtin::BytesConcat

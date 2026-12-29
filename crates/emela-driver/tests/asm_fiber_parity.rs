@@ -107,44 +107,47 @@ fn have_js_host() -> bool {
 // Repeated joins and wakeups retain references even if a losing completion
 // is dropped, or cancellation arrives between a wakeup and the next turn.
 const REPEATED: &str = r#"
-import Std.Task.{Task}
-import Std.Deferred.{Deferred}
+import Std.Task.{Tasks}
+import Std.Queue.{Queue, QueueClosed}
 import Std.Exit.{Exit, Success, Failure}
 
-fn main() -> () uses { Async } {
-  with ready = Deferred[()], data = Deferred[List[String]] {
-    with tasks = Task.Group {
+fn main() -> () fails QueueClosed uses { Async } {
+  with ready = Queue[()](capacity: 1), data = Queue[List[String]](capacity: 1) {
+    with tasks = Tasks() {
       h = tasks.start(|| {
-        ready.complete(())
-        data.await()
+        ready.offer(())
+        data.take()
       })
-      ready.await()
-      dbg(data.poll())
-      dbg(data.complete(["one", "two"]))
-      dbg(data.complete(["lost"]))
+      ready.take()
+      dbg(data.try_take())
+      dbg(data.try_offer(["one", "two"]))
+      dbg(data.try_offer(["queued"]))
+      dbg(data.try_offer(["lost"]))
       dbg(h.join())
       dbg(h.join())
-      dbg(data.poll())
-      dbg(data.await())
+      dbg(data.try_take())
       ()
     }
   }
-  with ready = Deferred[()], data = Deferred[List[String]] {
-    with tasks = Task.Group {
+  with ready = Queue[()](capacity: 1), data = Queue[List[String]](capacity: 1) {
+    with tasks = Tasks() {
       tasks.start(|| {
-        ready.complete(())
-        _ = dbg(data.await())
+        ready.offer(())
+        result = data.take()
+        # The answered wait returns first. Cancellation takes effect at the next wait.
+        ready.offer(())
+        _ = dbg(result)
         panic("cancelled task resumed")
       })
-      ready.await()
-      _ = data.complete(["discarded"])
+      ready.take()
+      _ = data.try_offer(["discarded"])
     }
   }
-  with tasks = Task.Group {
+  with tasks = Tasks() {
     tasks.start(|| panic("cancelled task started"))
     ()
   }
-  r = Exit.attempt(|| with tasks = Task.Group {
+  r = Exit.attempt(|| with tasks = Tasks() {
     h = tasks.start(|| 21)
     h.join() + h.join()
   })
@@ -156,8 +159,6 @@ fn main() -> () uses { Async } {
 "#;
 
 // suspend_external, external_effect and unsigned_external need custom C/JS foreign functions.
-// operation_unwinding and attempt_cause use Clock.sleep. Cover the clock-independent part of
-// attempt_cause separately. immediate_semaphore only needs print and runs here.
 macro_rules! programs {
     ($($name:ident),+ $(,)?) => {
         const PROGRAMS: &[&str] = &[$(stringify!($name)),+];
@@ -192,18 +193,25 @@ programs!(
     escape_wildcard_interrupt,
     exit_code_suspend,
     generic_main,
-    immediate_deferred,
-    immediate_deferred_interrupted,
+    immediate_queue,
+    immediate_queue_interrupted,
     immediate_semaphore,
+    operation_unwinding,
     option_array,
     option_error_operators,
     range_fold_map,
     suspend_abandoned,
-    suspend_after_resume,
+    suspend_record_argument,
+    suspend_value_record_result,
     suspend_resume,
     task_background,
     task_background_open,
-    task_deferred,
+    task_combinators,
+    task_release_waits,
+    task_start_after_close,
+    task_value_result,
+    tasks_in_place,
+    tasks_in_suspending_copies,
     task_failures,
     task_fairness,
     task_group,
@@ -220,20 +228,16 @@ fn program(name: &str) -> String {
     }
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../emela-codegen-c/tests/programs");
     let src = std::fs::read_to_string(dir.join(format!("{name}.emel"))).expect("read a program");
-    let src = if name == "attempt_cause" {
-        let (before, rest) = src.split_once("fn nap(").unwrap();
-        let (_, main) = rest.split_once("fn main()").unwrap();
-        let (body, _) = main.split_once("  start = Instant").unwrap();
-        let imports = before
-            .lines()
-            .filter(|l| {
-                !l.starts_with("import Std.Clock")
-                    && !l.starts_with("import Std.Instant")
-                    && !l.starts_with("import Std.State")
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        format!("{imports}\nfn main(){body}\n}}\n")
+    let src = if name == "operation_unwinding" {
+        src.replace("Clock, SystemClock", "Clock, TestClock")
+            .replace(
+                "import Std.Task",
+                "import Std.Instant.{Instant}\nimport Std.State.{State}\nimport Std.Task",
+            )
+            .replace(
+                "with SystemClock,",
+                "with State(Instant.from_unix_milliseconds(Int64.from_int(0))), TestClock,",
+            )
     } else {
         src
     };
@@ -241,7 +245,7 @@ fn program(name: &str) -> String {
     src.replace("@external(js, \"console.log\")\n", "")
         .replace("@external(c, \"./print.c\", \"emela_test_print\")\n", "")
         .replace(
-            "fn print(s: String) -> () uses {}",
+            "pure fn print(s: String) -> ()",
             "fn print(s: String) -> () { _ = dbg(s) }",
         )
 }
@@ -263,10 +267,10 @@ fn windows_fiber_runtime_is_demand_driven() {
     let work = tempfile::tempdir().unwrap();
     let effects = r#"
 effect Answer { suspend fn get() -> Int }
-handler Now: Answer { suspend fn get(resume) { resume(42) } }
-fn main() -> () uses { Async } { with a = Now { _ = dbg(a.get()) } }
+handler Now: Answer { fn get() { 42 } }
+fn main() { with a = Now { _ = dbg(a.get()) } }
 "#;
-    let marker = b"task group was used after it closed";
+    let marker = b"tasks were used after they closed";
     for optimize in [true, false] {
         for (name, src, needs) in [("fiber", REPEATED, true), ("effects", effects, false)] {
             let dir = work.path().join(format!("{name}-{optimize}"));

@@ -4,7 +4,7 @@
 use emela_syntax::SyntaxKind::{self, *};
 use emela_syntax::ast::{self, AstNode};
 use emela_syntax::{SyntaxNode, SyntaxToken};
-use rowan::TextRange;
+use rowan::{TextRange, TextSize};
 use smol_str::SmolStr;
 
 use super::strings::string_text;
@@ -119,6 +119,7 @@ impl Lower<'_, '_> {
                 _ => ExprKind::Missing,
             },
             STRING => self.string(node),
+            BREAK_EXPR => return self.break_expr(range),
             NAME_REF => {
                 let receiver = std::mem::take(&mut self.alias_receiver);
                 let res = self.name_ref(node);
@@ -211,6 +212,12 @@ impl Lower<'_, '_> {
                 ExprKind::Fail(self.child_expr(node, 0))
             }
             ASSERT_EXPR => ExprKind::Assert(self.child_expr(node, 0)),
+            FOR_EXPR => {
+                let pat = node.children().find(|c| is_pat(c.kind()));
+                let mut exprs = node.children().filter(|c| is_expr(c.kind()));
+                let (seq, body) = (exprs.next(), exprs.next());
+                return self.for_expr(node, pat, seq, body);
+            }
             DIVERT_EXPR => {
                 self.check_operator_enabled(node, BANG, "!");
                 ExprKind::Divert(self.child_expr(node, 0))
@@ -253,8 +260,15 @@ impl Lower<'_, '_> {
                 ExprKind::Match { scrutinee, arms }
             }
             ESCAPE_EXPR => {
-                let expr = self.child_expr(node, 0);
-                let arms = self.arms(node, true);
+                let (expr, breaks) = self.with_breaks(|cx| cx.child_expr(node, 0));
+                let mut arms = self.arms(node, true);
+                if breaks {
+                    let word = node
+                        .children_with_tokens()
+                        .find(|c| c.kind() == ESCAPE_KW)
+                        .map_or(range, |t| t.text_range());
+                    self.pass_break(&mut arms, word);
+                }
                 ExprKind::Escape { expr, arms }
             }
             WITH_EXPR => {
@@ -292,7 +306,7 @@ impl Lower<'_, '_> {
                     LocalKind::LambdaParam,
                 );
                 let region = self.enter_region();
-                let mut body = self.child_expr(node, 0);
+                let mut body = self.in_function(|cx| cx.child_expr(node, 0));
                 self.region = region;
                 self.pop_scope();
                 // `|p| body` is `|t| { p = t; body }` (`[fn.decl]`). A body that is not a block
@@ -315,11 +329,21 @@ impl Lower<'_, '_> {
     }
 
     fn block_body(&mut self, node: &SyntaxNode) -> Block {
-        let mut stmts = Vec::new();
         let children: Vec<SyntaxNode> = node
             .children()
-            .filter(|c| matches!(c.kind(), BINDING | LOCAL_FN | EFFECT_ALIAS) || is_expr(c.kind()))
+            .filter(|c| {
+                matches!(c.kind(), BINDING | LOCAL_FN | EFFECT_ALIAS | ENSURE_STMT)
+                    || is_expr(c.kind())
+            })
             .collect();
+        let end = child_token(node, R_BRACE)
+            .map_or(node.text_range().end(), |brace| brace.text_range().start());
+        self.stmts(&children, end)
+    }
+
+    /// The statements of a block that ends at `end`, or those after an ensure statement in it.
+    fn stmts(&mut self, children: &[SyntaxNode], end: TextSize) -> Block {
+        let mut stmts = Vec::new();
         let mut tail = None;
         for (i, child) in children.iter().enumerate() {
             let last = i + 1 == children.len();
@@ -329,6 +353,9 @@ impl Lower<'_, '_> {
                 self.effect_alias(&alias);
             } else if let Some(f) = ast::LocalFn::cast(child.clone()) {
                 stmts.push(self.local_fn(&f));
+            } else if let Some(ensure) = ast::EnsureStmt::cast(child.clone()) {
+                tail = Some(self.ensure(&ensure, &children[i + 1..], end));
+                break;
             } else {
                 let e = self.expr(child);
                 if last {
@@ -339,6 +366,78 @@ impl Lower<'_, '_> {
             }
         }
         Block { stmts, tail }
+    }
+
+    /// An ensure statement and `rest`, the statements after it in its block, which ends at `end`
+    /// (Experimental `ensure`, `[fn.ensure]`). `ensure c instead { b }` is `if c { rest } else {
+    /// b }`, and `ensure P = v where g instead { b }` is `v match { P where g -> { rest }⏎ _ -> {
+    /// b } }`. The span of the if or the match is the statement, which diagnostics point at, and
+    /// not its rest. A part that is missing is reported by the parser, and an ensure statement
+    /// without a rest by syntax validation (E1116).
+    fn ensure(&mut self, ensure: &ast::EnsureStmt, rest: &[SyntaxNode], end: TextSize) -> ExprId {
+        let stmt = ensure.syntax().text_range();
+        let value = self.opt_expr(ensure.value(), stmt);
+        if !ensure.is_pattern_form() {
+            let instead = self.opt_expr(ensure.instead(), stmt);
+            let then_branch = self.ensure_rest(rest, stmt, end);
+            let kind = ExprKind::If {
+                cond: value,
+                then_branch,
+                else_branch: Some(instead),
+            };
+            return self.alloc_expr(kind, stmt);
+        }
+        self.push_scope();
+        let mut binder = Binder::default();
+        let pat = match ensure.pattern() {
+            Some(pattern) => self.expr_pat(pattern.syntax(), &mut binder),
+            None => self.alloc_pat(PatKind::Missing, stmt),
+        };
+        for (_, local) in &binder.names {
+            self.r.set_local_kind(*local, LocalKind::ArmBinding);
+        }
+        self.bind_all(binder);
+        let guard = ensure.guard().map(|g| self.child_expr(&g, 0));
+        // The names of the pattern are visible in the guard and in the rest, not in the instead
+        // block written between them.
+        let names = self.locals.pop().expect("the scope of the pattern");
+        let instead = self.opt_expr(ensure.instead(), stmt);
+        self.locals.push(names);
+        let instead_range = ensure
+            .instead_token()
+            .map_or(TextRange::empty(stmt.end()), |t| {
+                TextRange::new(t.text_range().start(), stmt.end())
+            });
+        let wild = self.alloc_pat(PatKind::Wild, instead_range);
+        self.r.set_instead_pat(wild);
+        let body = self.ensure_rest(rest, stmt, end);
+        self.pop_scope();
+        let arms = vec![
+            Arm { pat, guard, body },
+            Arm {
+                pat: wild,
+                guard: None,
+                body: instead,
+            },
+        ];
+        let kind = ExprKind::Match {
+            scrutinee: value,
+            arms,
+        };
+        self.alloc_expr(kind, stmt)
+    }
+
+    /// The block of the statements after the ensure statement at `stmt`, up to `end`. `Missing`,
+    /// with the range where they would be, if there are none.
+    fn ensure_rest(&mut self, rest: &[SyntaxNode], stmt: TextRange, end: TextSize) -> ExprId {
+        let Some(first) = rest.first() else {
+            return self.alloc_expr(ExprKind::Missing, TextRange::new(stmt.end(), end));
+        };
+        self.push_scope();
+        let block = self.stmts(rest, end);
+        self.pop_scope();
+        let range = TextRange::new(first.text_range().start(), end);
+        self.alloc_expr(ExprKind::Block(block), range)
     }
 
     /// `x <- E[args]` (`[effect.use]`). Binds x for the rest of the block. It adds no statement:
@@ -352,6 +451,14 @@ impl Lower<'_, '_> {
             _ => Res::Err,
         };
         let args = self.type_arg_list(node.children().find(|n| n.kind() == TYPE_ARG_LIST));
+        if let Some(path) = alias.path() {
+            let span = self.span(path.syntax().text_range());
+            self.r.add_effect_alias(EffectRef {
+                res: effect,
+                args: args.clone(),
+                span,
+            });
+        }
         let Some(token) = alias.name() else {
             return;
         };
@@ -507,7 +614,7 @@ impl Lower<'_, '_> {
         let sig = self.signature(node, Vec::new(), params, false);
         let region = self.enter_region();
         let body = match f.body() {
-            Some(b) => self.block(&b),
+            Some(b) => self.in_function(|cx| cx.block(&b)),
             None => self.alloc_expr(ExprKind::Missing, node.text_range()),
         };
         self.region = region;
@@ -1002,6 +1109,7 @@ impl Lower<'_, '_> {
                     by_init_args,
                     by_label,
                     by_cap,
+                    of_for: false,
                 },
                 None,
             ));
@@ -1022,6 +1130,7 @@ impl Lower<'_, '_> {
                 by_init_args: None,
                 by_label: None,
                 by_cap: None,
+                of_for: false,
             },
             None,
         ))
@@ -1071,7 +1180,17 @@ impl Lower<'_, '_> {
         }
         let p = s.path()?;
         self.member_label = None;
-        let res = self.resolve_type_ns(&p, expected);
+        let mut res = self.resolve_type_ns(&p, expected);
+        // On the right of `by`, the name of a built-in handler and its effect is the handler only
+        // with parentheses (`[module.resolution]`): `Hits by State(0)` opens a state, and
+        // `Hits by State[Int]` takes the capability that provides the effect.
+        if matches!(expected, Expected::HandlerOrEffect)
+            && s.arg_list().is_some()
+            && let Res::Def(effect) = res
+            && let Some(handler) = self.r.twin_handler(effect)
+        {
+            res = Res::Def(handler);
+        }
         let label = self.member_label.take();
         let args = self.supply_args(s, res);
         let ty_args = self.type_arg_list(s.type_args());
@@ -1593,6 +1712,8 @@ fn is_expr(kind: SyntaxKind) -> bool {
             | ESCAPE_EXPR
             | LAMBDA_EXPR
             | LOOP_EXPR
+            | FOR_EXPR
+            | BREAK_EXPR
     )
 }
 

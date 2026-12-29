@@ -384,13 +384,13 @@ fn future_reserved_name_diagnostics() {
             "home/main.emel",
             r#"type Box(nil: Int)
 
-fn typeof(for: Int) -> Int {
-  null = Box(nil: for)
+fn typeof(finally: Int) -> Int {
+  null = Box(nil: finally)
   null.nil
 }
 
 fn main() {
-  dbg(typeof(for: 1))
+  dbg(typeof(finally: 1))
   ()
 }
 "#,
@@ -625,7 +625,7 @@ impl User: Describe {
 }
 
 @external(js, "./x.mjs", "f")
-fn ext[A](x: Int) -> Int uses {}
+pure fn ext[A](x: Int) -> Int
 
 fn main() {
   dbg(f())
@@ -695,7 +695,7 @@ impl Box[A]: Describe {
 }
 
 @external(js, "./x.mjs", "f")
-fn ext[A](x: A) -> A uses {}
+pure fn ext[A](x: A) -> A
 
 fn main() {
   dbg(param(1))
@@ -785,11 +785,9 @@ fn main() {}
 fn numeric_operand_diagnostics() {
     let mut frontend = Typecheck::default();
     let analysis = check_files(
-        &[
-            ("home/Pome.toml", "[experimental]\nunsigned-int = true\n"),
-            (
-                "home/src/main.emel",
-                r#"fn number(s: String) -> String {
+        &[(
+            "home/main.emel",
+            r#"fn number(s: String) -> String {
   s + s
 }
 
@@ -806,9 +804,8 @@ fn ranges() -> UInt8 {
 
 fn main() {}
 "#,
-            ),
-        ],
-        "home",
+        )],
+        "home/main.emel",
         &mut frontend,
     );
     insta::assert_snapshot!(render(&analysis.diagnostics, &analysis.sources, false));
@@ -856,12 +853,12 @@ effect Kv {
 
 handler Store: Kv {
   fn put((_, 0): (String, Int)) { 0 }
-  suspend fn get(key: Int, resume: fn(String) -> ()) { () }
+  fn get(key: Int) { 0 }
 }
 
 handler Extra: Kv {
   fn put(_, _) { 0 }
-  suspend fn get(_) { () }
+  fn get() { 0 }
 }
 
 fn main() {}
@@ -937,24 +934,51 @@ handler Narrower: Jobs {
   fn first(n: Never) { () }
   fn second(f: fn(Int) -> Int fails {}) { () }
   fn third(f: fn(Int) -> Int uses {}) { () }
-  suspend fn fourth(_, _, resume: Never) { () }
+  fn fourth(_, _) { 0 }
 }
 
 handler Disjoint: Jobs {
   fn first(_) { () }
   fn second(f: fn(Int) -> Int fails Bam) { () }
   fn third(f: fn(Int) -> Int uses { Pong }) { () }
-  suspend fn fourth(_, _, _) { () }
+  fn fourth(_, _) { 0 }
 }
 
 handler Exact: Jobs {
   fn first(n: Int) { () }
   fn second(f: fn(Int) -> Int fails Boom) { () }
   fn third(f: fn(Int) -> Int) { () }
-  suspend fn fourth(log: Holder[use Log], logged: Logged, resume: fn(Int) -> ()) { resume(1) }
+  fn fourth(log: Holder[use Log], logged: Logged) { 1 }
 }
 
 fn main() {}
+"#,
+        )],
+        "home/main.emel",
+        &mut frontend,
+    );
+    insta::assert_snapshot!(render(&analysis.diagnostics, &analysis.sources, false));
+}
+
+/// "Did you mean" is the closest of the names that can be looked up at the place
+/// (`spec/diagnostics.md`): at an import, as a type, after a module and after an enum. `UInt64` is
+/// one edit from `Uint64`, and `Int64` is two.
+#[test]
+fn a_suggestion_is_the_closest_name() {
+    let mut frontend = Typecheck::default();
+    let analysis = check_files(
+        &[(
+            "home/main.emel",
+            r#"import Std.Dynamic
+import Std.Shape.{Shape, Uint64}
+
+fn main() {
+  a: Uint64 = 1
+  b = Dynamic.uin
+  c = Shape.Uint64
+  d = Shape.Shape.Uint64
+  ()
+}
 "#,
         )],
         "home/main.emel",

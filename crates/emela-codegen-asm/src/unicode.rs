@@ -268,6 +268,7 @@ mod tests {
     fn build_numeric_only_module() -> emela_core::Module {
         let mut core = emela_core::Module::default();
         core.functions.alloc(emela_core::Function {
+            origin: None,
             name: "main".to_owned(),
             exported: true,
             host_exports: Vec::new(),
@@ -289,6 +290,7 @@ mod tests {
         let mut core = emela_core::Module::default();
         let s_param = core.local("s", emela_core::TypeId::STRING);
         let helper_id = core.functions.alloc(emela_core::Function {
+            origin: None,
             name: "str_len".to_owned(),
             exported: false,
             host_exports: Vec::new(),
@@ -309,6 +311,7 @@ mod tests {
         });
         let ignored = core.local("_", emela_core::TypeId::INT);
         core.functions.alloc(emela_core::Function {
+            origin: None,
             name: "main".to_owned(),
             exported: true,
             host_exports: Vec::new(),
@@ -428,6 +431,7 @@ mod tests {
         let v_trim = non_grapheme.local("vt", emela_core::TypeId::STRING);
         let v_eq = non_grapheme.local("ve", emela_core::TypeId::BOOL);
         let helper_ng = non_grapheme.functions.alloc(emela_core::Function {
+            origin: None,
             name: "ng".to_owned(),
             exported: false,
             host_exports: Vec::new(),
@@ -470,6 +474,7 @@ mod tests {
         });
         let ng_ign = non_grapheme.local("_", emela_core::TypeId::BOOL);
         non_grapheme.functions.alloc(emela_core::Function {
+            origin: None,
             name: "main".to_owned(),
             exported: true,
             host_exports: Vec::new(),
@@ -514,6 +519,7 @@ mod tests {
             };
             let params = if two_args { vec![a, b] } else { vec![a] };
             let h = m.functions.alloc(emela_core::Function {
+                origin: None,
                 name: "op_fn".to_owned(),
                 exported: false,
                 host_exports: Vec::new(),
@@ -544,6 +550,7 @@ mod tests {
                 ))]
             };
             m.functions.alloc(emela_core::Function {
+                origin: None,
                 name: "main".to_owned(),
                 exported: true,
                 host_exports: Vec::new(),

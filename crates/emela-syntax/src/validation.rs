@@ -11,16 +11,19 @@
 //!   anonymous function with the closure to write instead (E1405).
 //! - Report a guard written after `if` instead of `where` (W1401).
 //! - Report a word that is reserved from 0.30 written as an identifier (W1001).
+//! - Report `pure` where it cannot be written (E5005).
 //! - Report an anonymous function written as a statement that is not the last of its block
 //!   (E1112).
 //! - Report what a local fn cannot have (E1212, E1213) and a local fn as the last statement of its
 //!   block (E1214).
+//! - Report an ensure statement as the last statement of its block (E1116).
 //! - Report an element of the parentheses of a loop expression that is not a name followed by
 //!   `:`, with the form to write (E1101, `[grammar.expr]`).
 
 use rowan::{TextRange, TextSize};
 
 use crate::SyntaxKind::*;
+use crate::ast::{AstNode, EnsureStmt};
 use crate::diagnostic::{Diagnostic, DiagnosticCode};
 use crate::{SyntaxKind, SyntaxNode};
 
@@ -34,14 +37,14 @@ pub(crate) fn validate(root: &SyntaxNode) -> Vec<Diagnostic> {
 /// The words added to `[kw.future]` that stay names until 0.30. In 0.30 they move to `keyword`
 /// in `lexer/name.rs` (they become `RESERVED_KW`), and W1001 is removed.
 const RESERVED_FROM_0_30: &[&str] = &[
-    "finally", "break", "continue", "for", "null", "nil", "typeof",
+    "finally", "continue", "null", "nil", "typeof", "ensure", "instead",
 ];
 
 /// W1001: each of [`RESERVED_FROM_0_30`] written as an identifier, in any position (a
 /// declaration, a parameter, a field, a local, a use), at the word (`[kw.future]`). The words are
-/// all lower case, so only a `LOWER_NAME` token can be one. `for` in the old impl head
-/// `impl Show for User` is the parser's marker of that head, not a name: E1402 reports it, and
-/// W1001 does not.
+/// all lower case, so only a `LOWER_NAME` token can be one. `ensure` and `instead` are not names in
+/// an ensure statement, which E1109 reports; with the feature `ensure`, they are reserved words
+/// everywhere.
 fn future_reserved_names(root: &SyntaxNode, out: &mut Vec<Diagnostic>) {
     let names = root
         .descendants_with_tokens()
@@ -49,7 +52,7 @@ fn future_reserved_names(root: &SyntaxNode, out: &mut Vec<Diagnostic>) {
         .filter(|t| t.kind() == LOWER_NAME && RESERVED_FROM_0_30.contains(&t.text()));
     for token in names {
         let word = token.text();
-        if word == "for" && token.parent().is_some_and(|p| p.kind() == IMPL_DECL) {
+        if token.parent().is_some_and(|p| p.kind() == ENSURE_STMT) {
             continue;
         }
         out.push(Diagnostic {
@@ -72,10 +75,22 @@ fn walk(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
         }
         return;
     }
+    if let Some(ensure) = EnsureStmt::cast(node.clone()) {
+        let pattern = ensure.pattern();
+        for child in node.children() {
+            if pattern.as_ref().is_some_and(|p| *p.syntax() == child) {
+                ensure_pattern(node, &child, out);
+            } else {
+                walk(&child, out);
+            }
+        }
+        return;
+    }
     match node.kind() {
         EFFECT_ALIAS => effect_alias(node, out),
         FN_DECL => {
             fn_decl(node, out);
+            pure_mark(node, out);
             fn_externals(node, out);
         }
         ANNOTATION if is_named(node, "export") => export(node, out),
@@ -197,6 +212,7 @@ fn walk(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
         BLOCK_EXPR => {
             unused_lambdas(node, out);
             unused_local_fn(node, out);
+            ensure_without_rest(node, out);
         }
         LOCAL_FN => {
             local_fn_modifiers(node, out);
@@ -413,6 +429,46 @@ fn unused_local_fn(block: &SyntaxNode, out: &mut Vec<Diagnostic>) {
     });
 }
 
+/// E1116: an ensure statement as the last statement of its block has no rest (`[fn.ensure]`), at
+/// `ensure`. Not one without `instead` or its block (E1101), which is not written to its end, nor
+/// one without the feature (E1109). An error in its head does not matter.
+fn ensure_without_rest(block: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+    let Some(last) = block.children().last().filter(|n| n.kind() == ENSURE_STMT) else {
+        return;
+    };
+    let complete = has_token(&last, INSTEAD_KW)
+        && last
+            .children()
+            .last()
+            .is_some_and(|b| b.kind() == BLOCK_EXPR);
+    if let Some(ensure) = last
+        .first_token()
+        .filter(|t| t.kind() == ENSURE_KW && complete)
+    {
+        out.push(Diagnostic {
+            range: ensure.text_range(),
+            code: DiagnosticCode::EnsureWithoutRest,
+            message: "this `ensure` has nothing after it".to_owned(),
+            help: Some(
+                "write after it the statements that run when the condition holds".to_owned(),
+            ),
+        });
+    }
+}
+
+/// E1111 for the parts of the left side of an ensure statement that are not patterns
+/// (`[grammar.expr]`). Not without the feature, where the statement is E1109 as a whole.
+fn ensure_pattern(ensure: &SyntaxNode, pattern: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+    if !has_token(ensure, ENSURE_KW) {
+        return;
+    }
+    let reported = out.len();
+    binding_target(pattern, out);
+    for d in &mut out[reported..] {
+        d.code = DiagnosticCode::InvalidEnsurePattern;
+    }
+}
+
 /// Accepts only the expression shapes that correspond to spec 17.6 patterns.
 fn binding_target(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
     let ok = match node.kind() {
@@ -473,32 +529,34 @@ fn fn_decl(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
         .and_then(|list| list.parent())
         .map(|decl| decl.kind());
     match owner {
-        // Top level.
-        None => {
-            // Built-in functions in the bundled core omit the body with `@intrinsic`. Name
-            // resolution checks where they may appear.
-            if !is_external(node) && !has_annotation(node, "intrinsic") {
-                if !has_body {
-                    error(
-                        out,
-                        name_or(node),
-                        DiagnosticCode::MissingExternal,
-                        "a function without a body must be `@external`",
-                    );
-                } else if has_token(node, SUSPEND_KW) {
-                    error(
-                        out,
-                        name_or(node),
-                        DiagnosticCode::MissingExternal,
-                        "a top-level `suspend fn` must be `@external`",
-                    );
-                }
+        // Top-level built-ins omit the body with `@intrinsic`. Name resolution
+        // checks where they may appear.
+        None if !is_external(node) && !has_annotation(node, "intrinsic") => {
+            if !has_body {
+                error(
+                    out,
+                    name_or(node),
+                    DiagnosticCode::MissingExternal,
+                    "a function without a body must be `@external`",
+                );
+            } else if has_token(node, SUSPEND_KW) {
+                error(
+                    out,
+                    name_or(node),
+                    DiagnosticCode::MissingExternal,
+                    "a top-level `suspend fn` must be `@external`",
+                );
             }
         }
         // A parameter of an operation of a handler is a pattern with an optional type, which the
         // type checker checks against the effect (`[effect.handler]`).
         Some(HANDLER_DECL) => {
-            if !has_body {
+            if let Some(by) = delegation(node) {
+                // `suspend fn name by e` is E4017 of the type checker.
+                if !has_token(node, SUSPEND_KW) {
+                    unsupported_by(&by, out);
+                }
+            } else if !has_body {
                 missing_body(node, out);
             }
         }
@@ -514,13 +572,35 @@ fn fn_decl(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
                     "impl methods take their signature from the trait",
                 );
             }
-            if !has_body {
+            if let Some(by) = delegation(node) {
+                unsupported_by(&by, out);
+            } else if !has_body {
                 missing_body(node, out);
             }
         }
         // A trait fn may omit the body.
         _ => {}
     }
+}
+
+/// `pure` is written only on an external function that is not a `suspend fn` (E5005, `[ext.decl]`).
+fn pure_mark(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+    let Some(mark) = child_kind(node, PURE_MARK) else {
+        return;
+    };
+    let message = if !is_external(node) || child_kind(node, BLOCK_EXPR).is_some() {
+        "`pure` can only be written on an external function"
+    } else if has_token(node, SUSPEND_KW) {
+        "an external `suspend fn` cannot be `pure`"
+    } else {
+        return;
+    };
+    out.push(Diagnostic {
+        range: mark.text_range(),
+        code: DiagnosticCode::MisplacedPure,
+        message: message.to_owned(),
+        help: Some("remove `pure`".to_owned()),
+    });
 }
 
 /// The languages that `@external` and `@export` name (`[ext.decl]`): the language of the code
@@ -760,6 +840,25 @@ fn annot_string(arg: &SyntaxNode) -> Option<bool> {
     }
     let string = child_kind(arg, STRING)?;
     Some(child_kind(&string, INTERP).is_none())
+}
+
+/// The `by e` of `fn name by e`, which the parser reads into an ERROR.
+pub(crate) fn delegation(node: &SyntaxNode) -> Option<SyntaxNode> {
+    child_kind(node, ERROR).filter(|e| {
+        e.descendants_with_tokens()
+            .filter_map(|e| e.into_token())
+            .find(|t| !t.kind().is_trivia())
+            .is_some_and(|t| t.text() == "by")
+    })
+}
+
+fn unsupported_by(by: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+    error(
+        out,
+        by.text_range(),
+        DiagnosticCode::ExpectedToken,
+        "expected `(`: `by` after the name of a function is not supported yet",
+    );
 }
 
 fn missing_body(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {

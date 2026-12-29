@@ -477,11 +477,11 @@ fn tally() -> (Int, Int) uses { Hits, Misses } {
 
 fn main() {
   with PrintLog, Audit by AuditLog { c() }
-  with PrintLog, Audit by Log, Debug by Tagged { c() }
+  with PrintLog, Audit by Log, Debug by Tagged() { c() }
   with PrintLog, AuditA by AuditLog, AuditB by Log { f() }
   with PrintLog, Audit by AuditLog { direct() }
   with PrintLog, Audit by AuditLog {
-    with Tagged { c() }
+    with Tagged() { c() }
   }
   (_, misses) = State.run(0, || {
     with Misses by State[Int] {
@@ -576,7 +576,7 @@ fn main() {
   _ = dbg(with tx = Tx(conn: 2) { read_write(tx) })
   _ = dbg(with e = Everything { audited(e) })
   _ = dbg(with Tx(conn: 3), FixedQuery { both() })
-  _ = dbg(with App { both() })
+  _ = dbg(with App() { both() })
   _ = dbg(with Replica by Tx(conn: 4) { (use Replica).query("replica") })
   with Everything {
     _ = dbg(with Logged { (use Query).query("x") })
@@ -674,13 +674,13 @@ handler Plain(): Log {
 }
 
 fn main() {
-  with Tagged(tag: "a"), Counter {
+  with Tagged(tag: "a"), Counter() {
     (use Log).log("next #{(use Count).next()}")
   }
-  with Quiet {
+  with Quiet() {
     (use Log).log("hi")
   }
-  with Plain {
+  with Plain() {
     (use Log).log("hi")
   }
 }
@@ -752,10 +752,10 @@ fn main() {
   with Counter(start: number("one", 3)), Tagged(times: 2, tag: note("two")) {
     (use Log).log("next #{(use Count).next()}")
   }
-  with AppLive {
+  with AppLive() {
     (use Log).log("next #{(use Count).next()}")
   }
-  with AppLive, Tagged(tag: note("local"), times: 3) {
+  with AppLive(), Tagged(tag: note("local"), times: 3) {
     (use Log).log("next #{(use Count).next()}")
   }
   with Tagged(tag: note("skipped"), times: 4), Quiet {
@@ -905,7 +905,7 @@ handler PoolH: Pool {
   fn get() { 0 }
 }
 
-const SELF: Int = with PoolH { if True { SELF } else { 0 } }
+const SELF: Int = with PoolH() { if True { SELF } else { 0 } }
 
 fn main() {
   dbg(SELF)
@@ -932,8 +932,8 @@ handler ResB: Pool {
 }
 
 fn main() {
-  with ResA {
-    with ResB {
+  with ResA() {
+    with ResB() {
       panic("body")
     }
   }
@@ -964,7 +964,7 @@ fn limit() -> Int {
 
 fn main() {
   dbg(1)
-  with Leaky {
+  with Leaky() {
     if (use Pool).get() == 1 { assert LIMIT == 3 }
   }
 }
@@ -1096,6 +1096,10 @@ fn main() {
   dbg(attempt(2))
 }
 "#,
+    ),
+    (
+        "float_loops",
+        include_str!("../../emela-codegen-c/tests/programs/float_loops.emel"),
     ),
     (
         "floats",
@@ -1277,6 +1281,10 @@ fn main() {
         include_str!("../../emela-codegen-c/tests/programs/bytes.emel"),
     ),
     (
+        "bytes_get",
+        include_str!("../../emela-codegen-c/tests/programs/bytes_get.emel"),
+    ),
+    (
         "bytes_hex_defect",
         include_str!("../../emela-codegen-c/tests/programs/bytes_hex_defect.emel"),
     ),
@@ -1301,6 +1309,10 @@ fn main() {
     (
         "array",
         include_str!("../../emela-codegen-c/tests/programs/array.emel"),
+    ),
+    (
+        "array_repeat",
+        include_str!("../../emela-codegen-c/tests/programs/array_repeat.emel"),
     ),
     (
         "array_set_defect",
@@ -1334,7 +1346,7 @@ fn main() {
         "task_queue",
         include_str!("../../emela-codegen-c/tests/programs/task_queue.emel"),
     ),
-    // `[task.deferred]`, `[task.queue]`, `[task.semaphore]`: the built-in handlers as items of a
+    // `[task.queue]`, `[task.semaphore]`: the built-in handlers as items of a
     // with, Permits and TryPermits, their defects, and dbg of the capabilities.
     (
         "builtin_handlers",
@@ -1346,12 +1358,18 @@ fn main() {
         "task_background",
         include_str!("../../emela-codegen-c/tests/programs/task_background.emel"),
     ),
-    // `[task.background]`: a background does not close. Tasks start siblings after the body has
-    // ended and after a task failed, `on_failure` starts a task, and a task started after the with
-    // was interrupted from outside is interrupted before it starts running.
+    // `[task.background]`: a background does not close. Tasks open backgrounds of their own after
+    // the body has ended, the body starts tasks after a task failed, `on_failure` starts a task, and a
+    // task started after the with was interrupted from outside is interrupted before it starts
+    // running.
     (
         "task_background_open",
         include_str!("../../emela-codegen-c/tests/programs/task_background_open.emel"),
+    ),
+    // Records and tuples of numbers as the results of task functions that nothing joins.
+    (
+        "task_value_result",
+        include_str!("../../emela-codegen-c/tests/programs/task_value_result.emel"),
     ),
     // `[trait.derive]`: derived Encode, Decode, ObjectKey and Shaped, with `@key` and `@tag`.
     (
@@ -1559,6 +1577,11 @@ fn main() {
 }
 "#,
     ),
+    // `[effect.state]`: the built-in handler State in a with, in a layer and on the right of `by`.
+    (
+        "state_handler",
+        include_str!("../../emela-codegen-c/tests/programs/state_handler.emel"),
+    ),
     // `[effect.handler]`, `[effect.with]`, `[effect.layer]`, `[effect.label]`: handlers with type
     // parameters, copied for the type arguments of each item.
     (
@@ -1628,7 +1651,7 @@ layer Both {
 fn main() {
   with Memory(initial: 1) { dbg(ints()) }
   with c = Memory[List[Int]](initial: [2]) { dbg(c.read()) }
-  with Both { dbg((ints(), names())) }
+  with Both() { dbg((ints(), names())) }
   dbg(State.run(5, || with Hits by Pass { hits() }))
   dbg(State.run("touched", || touch()))
 }
@@ -1680,10 +1703,87 @@ fn main() {
 }
 "##,
     ),
+    // Capability types with a type parameter in the fields of handlers and types (`[effect.use]`,
+    // `[effect.handler]`).
+    (
+        "unused_generic_handler_capability_field",
+        include_str!(
+            "../../emela-codegen-c/tests/programs/unused_generic_handler_capability_field.emel"
+        ),
+    ),
+    (
+        "generic_handler_capability_field",
+        include_str!("../../emela-codegen-c/tests/programs/generic_handler_capability_field.emel"),
+    ),
+    (
+        "generic_handler_queue_field",
+        include_str!("../../emela-codegen-c/tests/programs/generic_handler_queue_field.emel"),
+    ),
+    (
+        "generic_handler_opens_member",
+        include_str!("../../emela-codegen-c/tests/programs/generic_handler_opens_member.emel"),
+    ),
+    (
+        "generic_type_capability_field",
+        include_str!("../../emela-codegen-c/tests/programs/generic_type_capability_field.emel"),
+    ),
+    // The capability sets that a type hides (`[type.rules]`) are not type arguments at run time.
+    (
+        "hidden_capability_sets",
+        include_str!("../../emela-codegen-c/tests/programs/hidden_capability_sets.emel"),
+    ),
+    // `[effect.handler]`: loops and local fns inside a handler with type parameters, in its init,
+    // release, operations and inner handlers, and the functions of its bounds called in them.
+    (
+        "generic_handler_loop",
+        include_str!("../../emela-codegen-c/tests/programs/generic_handler_loop.emel"),
+    ),
+    (
+        "generic_handler_loop_bounds",
+        include_str!("../../emela-codegen-c/tests/programs/generic_handler_loop_bounds.emel"),
+    ),
     // Patterns as parameters of the fns of impls and handlers (`[fn.decl]`).
     (
         "impl_handler_param_patterns",
         include_str!("../../emela-codegen-c/tests/programs/impl_handler_param_patterns.emel"),
+    ),
+    // Records and tuples as arguments of `suspend fn` operations that are state machines (#1151).
+    (
+        "suspend_record_argument",
+        include_str!("../../emela-codegen-c/tests/programs/suspend_record_argument.emel"),
+    ),
+    // Suspension points in arms that nothing reaches (#1182).
+    (
+        "suspend_unreachable",
+        include_str!("../../emela-codegen-c/tests/programs/suspend_unreachable.emel"),
+    ),
+    // The capabilities in the fields of handlers are in R (`[type.rules]`).
+    (
+        "handler_field_capability",
+        include_str!("../../emela-codegen-c/tests/programs/handler_field_capability.emel"),
+    ),
+    (
+        "captured_capabilities",
+        include_str!("../../emela-codegen-c/tests/programs/captured_capabilities.emel"),
+    ),
+    (
+        "init_captures",
+        include_str!("../../emela-codegen-c/tests/programs/init_captures.emel"),
+    ),
+    (
+        "held_captures",
+        include_str!("../../emela-codegen-c/tests/programs/held_captures.emel"),
+    ),
+    // A capability of several effects passed as fewer of them (`[effect.use]`).
+    (
+        "narrowed_capability_arguments",
+        include_str!("../../emela-codegen-c/tests/programs/narrowed_capability_arguments.emel"),
+    ),
+    // A record and a tuple as results of a call through a function value that may suspend, where
+    // no function with that result does.
+    (
+        "suspend_value_record_result",
+        include_str!("../../emela-codegen-c/tests/programs/suspend_value_record_result.emel"),
     ),
 ];
 

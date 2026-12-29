@@ -31,12 +31,12 @@
  * of records or tuples held by value takes `value_size` bytes of the slots instead of one. Records
  * and tuples themselves are held by value by the program, and boxed (a heap object whose slots are
  * the bytes of the value) only where a reference is needed.
- * Closures are `{function pointer, captures...}`. Handlers are `{retired flag, operations...}`.
+ * Closures are `{function pointer, captures...}`. Handlers are `{0, operations...}`.
  *
  * Single-threaded (only the completions of `emela.h` may come from other threads, through a locked
  * inbox): no atomics. Defects and failures are passed back through the pending slots
  * `em_defect` and `em_failure`, which callers test after each call that may set them. They hold a
- * value only while a call returns (never at a suspension point), so one pair serves every fiber.
+ * value only while a call returns (never at a suspension point), so one pair serves all code.
  * An interruption is pending as a defect of its own kind (spec 11.4). */
 #ifndef EMELA_RUNTIME_H
 #define EMELA_RUNTIME_H
@@ -44,6 +44,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <math.h>
 
 #include "emela.h"
 
@@ -73,7 +74,7 @@ enum {
    * because the Heap IR dups and drops it as a reference: a raw host pointer would get its first
    * bytes written as a count. */
   EM_KIND_HOST = 3,
-  /* An object of the runtime (a fiber, a scope, a Deferred, a Semaphore, a Queue, a resume): `fin` releases what it
+  /* An object of the runtime (a `HostCall`): `fin` releases what it
    * holds before it is freed. */
   EM_KIND_RUNTIME = 4,
   /* An Array (`[api.std.array]`): slot 0 the length n, then the n elements. `refs[0]` is 1 if
@@ -146,7 +147,81 @@ static inline void em_drop_block(em_ref o) {
   if (o != NULL && o->hdr.u.h.rc != 0 && --o->hdr.u.h.rc == 0) em_free_block(o);
 }
 
-em_ref em_alloc(const em_desc *desc, size_t nslots);
+#if defined(__SANITIZE_ADDRESS__)
+#define EM_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define EM_ASAN 1
+#endif
+#endif
+
+/* The largest slot count that has a bin (`em_bins` in the runtime). */
+#define EM_BIN_MAX 30
+
+extern em_ref em_bins[EM_BIN_MAX + 1];
+extern int64_t em_live;
+
+em_ref em_alloc_slow(const em_desc *desc, size_t nslots);
+
+/* A new object with the count 1. The common case, an object with fields whose bin has a block, is
+ * inline: the descriptor and the size are constants where the emitted code allocates. */
+static inline em_ref em_alloc(const em_desc *desc, size_t nslots) {
+#if !defined(EM_ASAN) && !defined(EMELA_ALLOC_STATS)
+  if (nslots <= EM_BIN_MAX && desc->kind == EM_KIND_FIELDS && desc->nfields == nslots) {
+    em_ref o = em_bins[nslots];
+    if (o != NULL) {
+      em_bins[nslots] = o->hdr.u.next;
+      o->hdr.u.h.rc = 1;
+      o->hdr.u.h.aux = 0;
+      o->hdr.desc = desc;
+      em_live++;
+      return o;
+    }
+  }
+#endif
+  return em_alloc_slow(desc, nslots);
+}
+
+/* ---- Taking a value apart ----
+ *
+ * What the emitted code makes of a `drop` whose value is moved out of its cell (the LIR pass
+ * `opt::reuse`). A cell is an object with fields (EM_KIND_FIELDS) that the program made, so its
+ * slot count is that of its descriptor. */
+
+/* Whether `o` (not NULL) is held once. Static data (0) is not. */
+static inline bool em_unique(em_ref o) { return o->hdr.u.h.rc == 1; }
+
+/* Gives up a reference that is not the last one. */
+static inline void em_drop_shared(em_ref o) {
+  if (o->hdr.u.h.rc != 0) o->hdr.u.h.rc--;
+}
+
+/* Gives back a cell of `nslots` slots whose references have been moved or released. */
+static inline void em_cell_free(em_ref o, size_t nslots) {
+#if !defined(EM_ASAN)
+  if (nslots <= EM_BIN_MAX) {
+    o->hdr.u.next = em_bins[nslots];
+    em_bins[nslots] = o;
+    em_live--;
+    return;
+  }
+#endif
+  (void)nslots;
+  em_free_block(o);
+}
+
+/* Gives back a cell that nothing was written into, if there is one (NULL otherwise). */
+static inline void em_cell_drop(em_ref cell, size_t nslots) {
+  if (cell != NULL) em_cell_free(cell, nslots);
+}
+
+/* The cell as a new object of `desc`, or a new one if `cell` is NULL. The count of a cell is 1. */
+static inline em_ref em_alloc_in(em_ref cell, const em_desc *desc, size_t nslots) {
+  if (cell == NULL) return em_alloc(desc, nslots);
+  cell->hdr.u.h.aux = 0;
+  cell->hdr.desc = desc;
+  return cell;
+}
 
 /* ---- Pending defect and failure ---- */
 
@@ -164,9 +239,6 @@ void em_raise_at(em_ref msg, em_ref at);
 /* RuntimeOp::DefectTake and DefectResume. */
 em_ref em_defect_take(void);
 void em_defect_resume(em_ref d);
-/* RuntimeOp::Retire: remembers the name of the handler released last, for the note of a
- * release that fails while another defect unwinds (14.4). */
-void em_retire(em_ref handler, em_ref name);
 
 _Noreturn void em_unreachable(void);
 
@@ -216,11 +288,15 @@ extern const em_desc em_desc_box_val;
 extern const em_desc em_desc_cell_val;
 extern const em_desc em_desc_cell_ref;
 
-static inline em_ref em_cons(em_word head, bool ref, em_ref tail) {
-  em_ref c = em_alloc(ref ? &em_desc_cons_ref : &em_desc_cons_val, 2);
+static inline em_ref em_cons_in(em_ref cell, em_word head, bool ref, em_ref tail) {
+  em_ref c = em_alloc_in(cell, ref ? &em_desc_cons_ref : &em_desc_cons_val, 2);
   c->slots[0] = head;
   c->slots[1].p = tail;
   return c;
+}
+
+static inline em_ref em_cons(em_word head, bool ref, em_ref tail) {
+  return em_cons_in(NULL, head, ref, tail);
 }
 
 /* Evidence tables. `em_ev_new` consumes `base` (or NULL) and leaves `n` bindings to set. */
@@ -238,13 +314,11 @@ em_ref em_box(em_word w);
 em_ref em_host_box(void *h);
 static inline void *em_host_get(em_ref o) { return o->slots[0].h; }
 
-/* The bytes of a box of a value the emitter holds by value (a record or tuple in an `em_word`):
- * a box has the bytes of the value in its slots, so this is the value. */
-static inline void em_unbox_value(void *out, em_ref o) {
-  unsigned char *to = out;
-  const unsigned char *from = (const unsigned char *)o->slots;
-  for (uint32_t i = 0; i < o->hdr.desc->value_size; i++) to[i] = from[i];
-}
+/* The value in the box `o` of a value the emitter holds by value (a record or tuple in an
+ * `em_word`), whose C struct is `type`: a box has the bytes of the value in its slots
+ * (`em_box_value`). Reading them through the struct relies on -fno-strict-aliasing, as the static
+ * objects do. */
+#define EM_UNBOX(type, o) (*(const type *)(o)->slots)
 
 /* ---- Integers (spec 16.1): wrapping, without undefined behavior ---- */
 
@@ -275,6 +349,9 @@ int64_t em_lushr(int64_t a, int32_t by);
 
 /* ---- Builtins (arguments borrowed, results owned) ---- */
 
+/* A String or a Bytes is an EM_KIND_STRING object: the byte length, then the bytes and a NUL. */
+#define EM_STR_LEN(s) ((size_t)(s)->slots[0].l)
+#define EM_STR_BYTES(s) ((char *)&(s)->slots[1])
 int32_t em_str_eq(em_ref a, em_ref b);
 /* Code point order (the same as UTF-8 byte order): negative, 0 or positive. */
 int32_t em_str_cmp(em_ref a, em_ref b);
@@ -306,6 +383,11 @@ em_ref em_string_ascii_upper(em_ref s);
 em_ref em_bytes_from_list(em_ref xs);
 em_ref em_bytes_to_list(em_ref b);
 em_ref em_bytes_get(em_ref b, int32_t index);
+/* The Core IR fusion of `Option.or` and of a `match` on `Bytes.get(b, index)`. */
+static inline int32_t em_bytes_get_or(em_ref b, int32_t index, int32_t d) {
+  if (index < 0 || (size_t)index >= EM_STR_LEN(b)) return d;
+  return (unsigned char)EM_STR_BYTES(b)[index];
+}
 em_ref em_bytes_slice(em_ref b, int32_t from, int32_t to);
 em_ref em_bytes_concat(em_ref parts);
 /* The same object, owned once more: `encode_utf8`, and `decode_utf8` of bytes already checked. */
@@ -318,6 +400,8 @@ em_ref em_bytes_same(em_ref b);
 extern const em_desc em_desc_array_val;
 extern const em_desc em_desc_array_ref;
 em_ref em_array_from_list(em_ref xs, const em_desc *desc);
+/* `count` copies of `value`, or none if `count` is negative. */
+em_ref em_array_fill(em_word value, int32_t count, const em_desc *desc);
 /* A new array of `n` elements, uninitialized: what `$Array.map_range` fills. `desc` is the
  * descriptor of the array to make, as for `em_array_from_list`, so that an array of values gets
  * the size of one element. Its loop writes each element before the next call; a defect from the
@@ -357,18 +441,56 @@ static inline em_word em_array_get_or(em_ref a, int32_t index, bool ref, em_word
   if (ref) em_dup(a->slots[1 + index].p);
   return a->slots[1 + index];
 }
+/* The position of an element that is read or written without a test, because the compiler has
+ * proved that it is in range and, for a write, that nothing else holds the array. A build with
+ * `EM_CHECK_ARRAYS` (the tests of the compiler) looks, and stops at a wrong proof. */
+#ifdef EM_CHECK_ARRAYS
+int32_t em_proved_read(em_ref a, int32_t index);
+int32_t em_proved_write(em_ref a, int32_t index);
+#define EM_READ_AT(a, index) em_proved_read((a), (index))
+#define EM_WRITE_AT(a, index) em_proved_write((a), (index))
+#else
+#define EM_READ_AT(a, index) (index)
+#define EM_WRITE_AT(a, index) (index)
+#endif
 /* The Core IR fusion of `match Array.get(a, index)`: the caller has checked that `index` is in
  * range. A reference result is owned once more. */
 static inline em_word em_array_load_unchecked(em_ref a, int32_t index, bool ref) {
-  if (ref) em_dup(a->slots[1 + index].p);
-  return a->slots[1 + index];
+  if (ref) em_dup(a->slots[1 + EM_READ_AT(a, index)].p);
+  return a->slots[1 + EM_READ_AT(a, index)];
 }
 em_ref em_array_set(em_ref a, int32_t index, em_word value);
+/* Whether `Array.set` may write in place: `index` is in range and nothing else holds the array.
+ * The emitter tests this inline and calls the runtime for the copy and for the defect. */
+static inline bool em_array_owned_at(em_ref a, int32_t index) {
+  return index >= 0 && index < EM_ARRAY_LEN(a) && a->hdr.u.h.rc == 1;
+}
+/* The elements of an array of Float or Int64, as numbers rather than as the words that hold them.
+ * A loop over the words reads and writes a member of a union, and GCC then gives up on finding out
+ * whether two arrays overlap, which it has to know to run several turns of the loop at once. The
+ * bytes are the same either way (`-fno-strict-aliasing` is among the flags). */
+#define EM_ARRAY_F64(a) ((double *)&(a)->slots[1])
+#define EM_ARRAY_I64(a) ((int64_t *)&(a)->slots[1])
+/* `max(0, hi - lo)`, the number of positions from `lo` to `hi`. */
+static inline int64_t em_range_size(int32_t lo, int32_t hi) {
+  return hi > lo ? (int64_t)hi - (int64_t)lo : 0;
+}
+/* The array held by the result alone: `a` when nothing else holds it, and a copy otherwise. What
+ * a loop that writes the array in place asks once, before it starts. Consumes `a`. */
+em_ref em_array_own_copy(em_ref a);
+static inline em_ref em_array_own(em_ref a) {
+  return a->hdr.u.h.rc == 1 ? a : em_array_own_copy(a);
+}
+/* Element `index` of an array of values whose C size is `size`, a constant for the C compiler. */
+static inline void *em_array_at_agg(em_ref a, int32_t index, size_t size) {
+  return (char *)&a->slots[1] + (size_t)index * size;
+}
 em_ref em_array_slice(em_ref a, int32_t from, int32_t to);
 em_ref em_array_concat(em_ref parts, const em_desc *desc);
 /* The same for an array whose elements are records or tuples held by value (`em_a3` in
  * `main.c`): the bytes of each element are stored inline. `elem` is the descriptor of one element,
  * for the box that takes it out of the array (a box is an object whose slots are the bytes). */
+em_ref em_array_fill_agg(const void *value, int32_t count, const em_desc *desc);
 em_ref em_array_get_agg(em_ref a, int32_t index, const em_desc *elem);
 em_ref em_array_to_list_agg(em_ref a, const em_desc *elem);
 void em_array_get_or_agg(em_ref a, int32_t index, const void *d, void *out);
@@ -403,7 +525,21 @@ em_ref em_uint64_checked_add(int64_t a, int64_t b);
 em_ref em_uint64_checked_sub(int64_t a, int64_t b);
 em_ref em_float_to_string(double x);
 em_ref em_float_parse(em_ref s);
-int32_t em_float_floor(double x);
+/* The defect of a Float that has no Int, out of line. */
+int32_t em_float_to_int_defect(double x);
+static inline int32_t em_float_floor(double x) {
+  /* `floor(x)` is in the range of an Int exactly when `x` is in this one. NaN is not. */
+  if (x >= -2147483648.0 && x < 2147483648.0) {
+#if defined(__aarch64__) || defined(__SSE4_1__)
+    return (int32_t)floor(x);
+#else
+    /* `floor` is a library call without an instruction for it. The conversion truncates. */
+    int32_t r = (int32_t)x;
+    return r - (x < (double)r);
+#endif
+  }
+  return em_float_to_int_defect(x);
+}
 int32_t em_float_ceil(double x);
 int32_t em_float_round(double x);
 int32_t em_float_truncate(double x);
@@ -484,57 +620,61 @@ void em_frame_push(em_ref frame);
  * continuation points to a frame. A frame dropped without being resumed goes through `em_drop`. */
 void em_frame_free(em_ref frame);
 
-/* A suspending call in a non-suspending function (spec 8.7). If it comes back suspended, the
- * continuation will never be resumed: it is unwound at once as interrupted (spec 14.5), and the
- * interruption is the pending defect. */
-void em_sync_enter(void);
-void em_sync_leave(void);
-
-/* RuntimeOp::Yield and YieldPerform: the fairness yield before a suspending call (spec 11.1). */
-void em_yield(bool perform);
-/* RuntimeOp::Hold and Unhold: a release that may suspend is not interrupted (spec 11.4). */
+/* RuntimeOp::Point: a call of a `suspend fn` operation follows, where a pending interruption
+ * takes effect (`[task.interrupt]`). */
+void em_point(void);
+/* RuntimeOp::Hold, Unhold and Released: a release that may suspend is not interrupted (spec 11.4).
+ * `defect` is what the code inside ended with. */
 void em_hold(void);
 void em_unhold(void);
+void em_released(em_ref defect, em_ref name);
+/* RuntimeOp::ReleaseFailed and ReleaseRaised: the pending defect is that of the release of the handler
+ * `name`. Leaves what the with ends with pending. Consumes `defect`. */
+void em_release_failed(em_ref defect, em_ref name);
+void em_release_raised(em_ref name);
 
-/* A call of a `suspend fn` operation: `em_resume_new` makes the resume function value passed as
- * the implementation's last argument (the caller keeps a second reference), and after the call
- * `em_perform_end` returns the value to continue with (or a pending failure or defect), or
- * starts a suspension. Consumes the caller's reference. */
-em_ref em_resume_new(em_ref handler, const char *op, int32_t repr);
-em_word em_perform_end(em_ref resume);
-
-/* ---- Fibers (spec chapter 11) ----
+/* ---- The scheduler (`Rootstock.Scheduler`, spec chapter 11) ----
  *
- * Arguments are borrowed. `repr` is the representation of the value type `A`. */
+ * The functions of the scheduler that the runtime calls (`Scheduler` of emela-core). They consume
+ * their arguments. */
+typedef struct em_scheduler {
+  em_ref (*start)(em_ref run, em_ref done);
+  void (*stalled)(em_ref launch);
+  void (*abandon)(em_ref launch);
+  void (*interrupt_launch)(em_ref launch);
+  int32_t (*is_interrupting)(void);
+  void (*checkpoint)(void);
+  void (*host_wait)(em_ref call, em_ref name);
+  void (*hold)(void);
+  void (*released)(em_ref thrown, em_ref name);
+  em_ref (*release_failed)(em_ref thrown, em_ref failure, em_ref name);
+} em_scheduler;
+/* The generated program defines it: NULL if it neither suspends nor starts tasks. */
+extern const em_scheduler *const em_sched;
 
-em_word em_fiber_scope(em_ref body, int32_t repr, bool background);
-em_ref em_fiber_fork(em_ref scope, em_ref f);
-em_ref em_fiber_deferred(void);
-em_word em_fiber_join(em_ref fiber, int32_t repr);
-em_ref em_fiber_attempt(em_ref f, int32_t repr);
-int32_t em_deferred_complete(em_ref d, em_word value, int32_t repr);
-em_word em_deferred_await(em_ref d, int32_t repr);
-em_ref em_deferred_poll(em_ref d, int32_t repr);
-em_ref em_fiber_semaphore(int32_t permits);
-em_ref em_fiber_queue(int32_t capacity);
-void em_semaphore_acquire(em_ref s, int32_t n);
-int32_t em_semaphore_try_acquire(em_ref s, int32_t n);
-void em_semaphore_release(em_ref s, int32_t n);
-int32_t em_semaphore_available(em_ref s);
-em_word em_queue_offer(em_ref q, em_word value, int32_t repr);
-em_word em_queue_take(em_ref q, int32_t repr);
-int32_t em_queue_try_offer(em_ref q, em_word value, int32_t repr);
-em_ref em_queue_poll(em_ref q, int32_t repr);
-int32_t em_queue_size(em_ref q);
-void em_queue_close(em_ref q);
+/* What the scheduler needs (`Rootstock.Kernel`, `KernelOp`). Arguments are borrowed. The functions
+ * among them take no arguments, or a Bool. `repr` is the representation of the value of `f`. */
+em_ref em_kernel_code(em_ref run);
+void em_kernel_run_code(em_ref code);
+void em_kernel_stop(void);
+em_ref em_kernel_launch(em_ref make);
+void em_kernel_enter(em_ref state);
+em_ref em_kernel_capture(em_ref f, int32_t repr);
+em_ref em_kernel_interruption(void);
+int32_t em_kernel_is_interruption(em_ref c);
+void em_kernel_add_note(em_ref c, em_ref note);
+em_ref em_kernel_marks(em_ref c, em_ref make);
+void em_kernel_when_done(em_ref call, em_ref done);
+void em_kernel_cancel(em_ref call);
+void em_kernel_later(em_ref f);
 int32_t em_cause_kind(em_ref c);
 em_ref em_cause_to_string(em_ref c);
 void em_cause_raise(em_ref c);
 
 /* Runs `entry` (main or a test function, returning a value of representation `repr`) as the
- * root fiber of a run until the run ends (spec 14.5). Afterwards a failure or defect that ended
+ * main code of a launch until it ends (spec 14.5). `suspends`: whether it may wait. Afterwards a failure or defect that ended
  * it is pending (an interruption is a defect of its own kind). */
-void em_run(em_word (*entry)(void), int32_t repr);
+void em_run(em_word (*entry)(void), int32_t repr, bool suspends);
 
 /* ---- The program ---- */
 
@@ -568,6 +708,8 @@ em_ref em_from_export_bytes(const uint8_t *data, size_t len, const char *functio
 em_bytes em_to_export_bytes(em_ref b);
 /* Reports how the test function that just returned ended, as a line of the test runner protocol
  * on stdout, and clears a pending defect or failure. */
+/* Marks the start of the first test, in a profiling build (`[cmd.profile]`). */
+void em_test_start(void);
 void em_test_result(const char *name);
 void em_test_done(void);
 /* Ends the run: reports a pending defect (`defect: ...`, 101) or failure (`error: ...`, 1),

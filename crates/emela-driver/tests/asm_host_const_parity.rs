@@ -140,10 +140,12 @@ fn fixture(name: &str) -> String {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../emela-codegen-c/tests/programs");
     let src = std::fs::read_to_string(dir.join(format!("{name}.emel"))).expect("read a program");
     // `asm` has no external functions of a program: print with `dbg`.
+    // The const probe must stay pure. dbg now requires Io.
+    let src = src.replace("  print(\"probe\")\n", "");
     src.replace("@external(js, \"console.log\")\n", "")
         .replace("@external(c, \"./print.c\", \"emela_test_print\")\n", "")
         .replace(
-            "fn print(s: String) -> () uses {}",
+            "pure fn print(s: String) -> ()",
             "fn print(s: String) -> () { _ = dbg(s) }",
         )
 }
@@ -241,7 +243,7 @@ fn main() {
             &[],
             101,
             "",
-            "\"probe\"\ndefect: const SELF refers to itself while being evaluated\n\
+            "defect: const SELF refers to itself while being evaluated\n\
              note: the release of handler PoolH also failed: release failed\n",
         ),
         case(
@@ -258,17 +260,12 @@ fn main() {
             r##"
 type Point(x: Int, y: Float, tags: List[String])
 
-fn noisy(name: String, n: Int) -> Int {
-  _ = dbg(name)
-  n
-}
-
-const COUNT: Int = noisy("count", 3)
+const COUNT: Int = List.length([1, 2, 3])
 const RATIO: Float = Float.from_int(COUNT) / 2.0
 const ORIGIN: Point = Point(x: COUNT, y: RATIO, tags: List.map([1, 2], |n| "t#{n + COUNT}"))
 const LONG: Int64 = Int64.from_int(COUNT) * 5000000000
-const NOTHING: () = { _ = dbg("nothing") }
-const UNUSED: String = "never #{noisy("unused", 1)}"
+const NOTHING: () = ()
+const UNUSED: String = panic("unused")
 
 fn sum(n: Int, acc: Int) -> Int { if n == 0 { acc } else { sum(n - 1, acc + ORIGIN.x + COUNT) } }
 
@@ -284,7 +281,7 @@ fn main() {
             &[],
             0,
             "",
-            "\"start\"\n\"count\"\n[\"t4\", \"t5\"]\n6000\n\"3 1.5 1.5 15000000000 2\"\n\"nothing\"\n",
+            "\"start\"\n[\"t4\", \"t5\"]\n6000\n\"3 1.5 1.5 15000000000 2\"\n",
         ),
         // The const in the middle adds its name to the message, too.
         case(
@@ -311,16 +308,15 @@ handler Uses: Guard {
   release { _ = dbg(BROKEN) }
 }
 fn divide(n: Int) -> Int {
-  _ = dbg("divide")
   n / List.length(List.map([0], |x| x)) / (n - 7)
 }
 const BROKEN: Int = divide(7)
-fn main() { with Uses { _ = dbg((use Guard).check()) } }
+fn main() { with Uses() { _ = dbg((use Guard).check()) } }
 "##,
             &[],
             101,
             "",
-            "\"divide\"\ndefect: while evaluating const BROKEN: division by zero\n\
+            "defect: while evaluating const BROKEN: division by zero\n\
              note: the release of handler Uses also failed: while evaluating const BROKEN: division by zero\n",
         ),
         // ---- Defects with a value ----
@@ -464,7 +460,7 @@ fn call(by: Int) -> Int {{
   leaf("a#{{n}}", "bc#{{n}}", List.map([1, 2], |v| v + n), List.map([n], |v| v), 2.5, 0.5, by)
 }}
 fn main() {{
-  with Released {{
+  with Released() {{
     (use Guard).check()
     _ = dbg(call({start}))
     _ = dbg(call(-3))
@@ -686,7 +682,7 @@ fn forever(i: Int) -> () uses { Stdout } {
   (use Stdout).print_line("line #{i}")
   forever(i + 1)
 }
-fn main() { with SystemStdout { with Bad { forever(0) } } }
+fn main() { with SystemStdout { with Bad() { forever(0) } } }
 "##
             .to_owned(),
             "",
@@ -735,7 +731,7 @@ fn a_closed_stdout_unwinds_with_141() {
 const ERRORS: &str = r##"
 import Std.Console.{Console, SystemConsole}
 import Std.Process.{Stderr, Stdout, SystemStderr, SystemStdout}
-fn errors(i: Int) -> () uses { Console, Stderr } {
+fn errors(i: Int) -> () uses { Console, Stderr, Io } {
   if i < 20000 {
     (use Stderr).print_line("error #{i}")
     (use Console).print_error_line("console error #{i}")
@@ -915,7 +911,7 @@ fn shift(by: Int) -> Int { Int.shift_left(1, by) }
 const NAMES: List[String] = List.map([1, 2], |n| "n#{n}")
 const BROKEN: Int = List.length(NAMES) / (List.length(NAMES) - 2)
 const CHECKED: Int = checked(List.length(NAMES))
-const SELF: Int = with PoolH { if probe() { SELF } else { 0 } }
+const SELF: Int = with PoolH() { if probe() { SELF } else { 0 } }
 
 fn checked(n: Int) -> Int {
   assert n == 3
@@ -1076,7 +1072,7 @@ handler Both: Two {
   fn used() { 7 }
   fn unused(s) { log(s) }
 }
-fn main() { with Platform, Both { (use Console).print_line("#{(use Two).used()}") } }
+fn main() { with Platform(), Both { (use Console).print_line("#{(use Two).used()}") } }
 "##;
     for optimize in [true, false] {
         let work = tempfile::tempdir().expect("create a directory");

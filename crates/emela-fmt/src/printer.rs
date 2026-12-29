@@ -29,7 +29,7 @@ pub(crate) struct Printer {
     comments: Comments,
     width: usize,
     /// A trailing comment was just printed, so the next separator must be a newline.
-    pending: bool,
+    pub(crate) pending: bool,
     /// The last thing printed ended with a forced newline.
     at_break: bool,
 }
@@ -131,6 +131,13 @@ impl Printer {
             self.pending = true;
         }
         out
+    }
+
+    /// A comment, after which only a newline can follow.
+    pub(crate) fn print_comment(&mut self, comment: &str) -> Doc {
+        self.pending = true;
+        self.at_break = false;
+        text(comment)
     }
 
     pub(crate) fn line(&mut self) -> Doc {
@@ -405,7 +412,10 @@ impl Printer {
             // `Map[K: Eq, V: Eq]` in `impl Map[K: Eq, V: Eq]: Eq`.
             IMPL_TYPE => self.seq(node, |_, cur| cur != TYPE_PARAM_LIST),
             MATCH_GUARD => self.guard(node),
-            RET_TYPE | FAILS_CLAUSE | FAIL_EXPR | ASSERT_EXPR | CAP_TYPE => {
+            // `instead` goes to the next line only after a trailing comment, and the instead
+            // block breaks on its own (`[fmt.block]`).
+            ENSURE_STMT => self.seq(node, |_, _| true),
+            RET_TYPE | FAILS_CLAUSE | FAIL_EXPR | ASSERT_EXPR | FOR_EXPR | CAP_TYPE => {
                 self.seq(node, |_, _| true)
             }
             USES_CLAUSE => self.uses_clause(node),

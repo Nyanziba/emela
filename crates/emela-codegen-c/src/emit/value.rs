@@ -66,11 +66,10 @@ impl Emitter<'_> {
                         cx.w.assign(&var(d), &format!("{}->{}", var(*base), slot(*index, r)));
                     }
                     // The field of an enum value, which holds a box of the value.
-                    CTy::Agg(_) => cx.w.stmt(&format!(
-                        "em_unbox_value(&{}, {}->slots[{index}].p)",
-                        var(d),
-                        var(*base)
-                    )),
+                    CTy::Agg(i) => {
+                        let e = self.unboxed(i, &format!("{}->slots[{index}].p", var(*base)));
+                        cx.w.assign(&var(d), &e);
+                    }
                 }
             }
             Value::Tag(v) => {
@@ -113,7 +112,12 @@ impl Emitter<'_> {
                     let r = Self::operand_repr(f, e) == Repr::Ref;
                     let w = self.word(f, e);
                     let flag = if r { "true" } else { "false" };
-                    cx.w.assign(&var(d), &call("em_cons", [w, flag.to_owned(), var(d)]));
+                    let (flag, rest) = (flag.to_owned(), var(d));
+                    let new = match cx.cell.take() {
+                        Some(cell) => call("em_cons_in", [var(cell), w, flag, rest]),
+                        None => call("em_cons", [w, flag, rest]),
+                    };
+                    cx.w.assign(&var(d), &new);
                 }
             }
             Value::ListIsEmpty(v) => Self::assign(cx, dst, &format!("({} == NULL)", var(*v))),
@@ -123,12 +127,9 @@ impl Emitter<'_> {
                         CTy::Scalar(r) => {
                             cx.w.assign(&var(d), &format!("{}->{}", var(*v), slot(0, r)));
                         }
-                        CTy::Agg(_) => {
-                            cx.w.stmt(&format!(
-                                "em_unbox_value(&{}, {}->slots[0].p)",
-                                var(d),
-                                var(*v)
-                            ));
+                        CTy::Agg(i) => {
+                            let e = self.unboxed(i, &format!("{}->slots[0].p", var(*v)));
+                            cx.w.assign(&var(d), &e);
                         }
                     }
                 }
@@ -169,12 +170,11 @@ impl Emitter<'_> {
                         CTy::Scalar(r) => {
                             cx.w.assign(&var(d), &format!("{}->{}", var(*env), slot(index + 1, r)));
                         }
-                        CTy::Agg(_) => cx.w.stmt(&format!(
-                            "em_unbox_value(&{}, {}->slots[{}].p)",
-                            var(d),
-                            var(*env),
-                            index + 1
-                        )),
+                        CTy::Agg(i) => {
+                            let from = format!("{}->slots[{}].p", var(*env), index + 1);
+                            let e = self.unboxed(i, &from);
+                            cx.w.assign(&var(d), &e);
+                        }
                     }
                 }
             }
@@ -246,15 +246,23 @@ impl Emitter<'_> {
                         ],
                     ),
                     RuntimeOp::DebugPrint => call("em_debug_print", &a[..1]),
-                    RuntimeOp::Retire => call("em_retire", &a[..2]),
                     RuntimeOp::Defect => call("em_raise", &a[..1]),
                     RuntimeOp::DefectAt => call("em_raise_at", &a[..2]),
                     RuntimeOp::DefectTake => call("em_defect_take", [""; 0]),
                     RuntimeOp::DefectResume => call("em_defect_resume", &a[..1]),
                     RuntimeOp::Hold => call("em_hold", [""; 0]),
                     RuntimeOp::Unhold => call("em_unhold", [""; 0]),
-                    RuntimeOp::Yield => call("em_yield", ["false"]),
-                    RuntimeOp::YieldPerform => call("em_yield", ["true"]),
+                    RuntimeOp::Released => call("em_released", &a[..2]),
+                    RuntimeOp::ReleaseFailed => call("em_release_failed", &a[..2]),
+                    RuntimeOp::ReleaseRaised => call("em_release_raised", &a[..1]),
+                    RuntimeOp::Release => unreachable!("releases end before the Heap IR"),
+                    RuntimeOp::Point => call("em_point", [""; 0]),
+                    RuntimeOp::ArrayOwn => call("em_array_own", &a[..1]),
+                    RuntimeOp::ArrayNew => {
+                        let desc = self.array_of(dst.map(|d| f.vars[d].ty));
+                        let count = call("em_range_size", &a[..2]);
+                        call("em_array_new", [count, desc])
+                    }
                 };
                 Self::assign(cx, dst, &e);
             }
@@ -273,12 +281,9 @@ impl Emitter<'_> {
                         let e = call("em_box", [word_of(Repr::Ref, &boxed)]);
                         cx.w.assign(&var(d), &e);
                     }
-                    (CTy::Scalar(Repr::Ref), CTy::Agg(_)) => {
-                        cx.w.stmt(&format!(
-                            "em_unbox_value(&{}, {}->slots[0].p)",
-                            var(d),
-                            var(*v)
-                        ));
+                    (CTy::Scalar(Repr::Ref), CTy::Agg(i)) => {
+                        let e = self.unboxed(i, &format!("{}->slots[0].p", var(*v)));
+                        cx.w.assign(&var(d), &e);
                     }
                     (CTy::Scalar(a), CTy::Scalar(b)) => {
                         let e = if b == Repr::Ref {

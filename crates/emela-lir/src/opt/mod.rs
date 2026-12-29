@@ -3,7 +3,8 @@
 //! Three stages take part, because they see different things:
 //!
 //! - [`run_flow`] works on the Flow IR, after `from_core` and before closure conversion, where
-//!   closures are still nested and values are still variables.
+//!   closures are still nested and values are still variables. `array_loops` runs here, so that
+//!   reference counting sees the loops it makes like any other.
 //! - [`run_mid`] works right after closure conversion, where a closure is a lifted function and a
 //!   [`Value::MakeClosure`](crate::ir::Value::MakeClosure) record, and before the state machines
 //!   make suspension points explicit. SRA and closure devirtualisation run here, because after
@@ -14,8 +15,8 @@
 //!
 //! All are called by [`crate::to_heap_with`], so a build switches all of them off together with
 //! `--no-opt`. There is no generic pass framework: each stage runs a fixed sequence. The stage
-//! wrappers with options ([`run_mid_with`], [`run_heap_with`]) run the same sequence with
-//! individual LIR passes turned off.
+//! wrappers with options ([`run_flow_with`], [`run_mid_with`], [`run_heap_with`]) run the same
+//! sequence with individual LIR passes turned off.
 //!
 //! Every pass preserves the observable behaviour of the program: evaluation order, effects,
 //! failures, the order and count of the releases of `with`, and drop points. It may change memory
@@ -33,13 +34,14 @@
 //! | Pass | Counter | Stage | Status |
 //! |---|---|---|---|
 //! | [`analysis`] (`escape`, `liveness`, `borrow`, `ownership`) | — | every stage | `escape` and its parameter summary implemented (B3/PR-022); the others answer `Unknown` until B4/PR-023 and B6/PR-024 |
+//! | [`array_loops`] | [`Stats::array_loops`], [`Stats::array_fills`], [`Stats::array_loop_deopts`] | [`run_flow`] | the turns of a loop over arrays whose tests are known to hold run in a loop without them; `$Array.map_range` becomes a loop. [`LirRules::array_loops`], on by default |
 //! | borrow inference | [`Stats::borrow_functions`], [`Stats::borrow_params`], [`Stats::borrow_args`] | between `state_machines` and `insert_rc` | [`LirRules::borrow`], on by default (C2/PR-026). Not a rewrite: it writes the calling convention reference counting follows |
 //! | [`sra`] | [`Stats::sra_tuples`], [`Stats::sra_records`] | [`run_mid`] | scalar tuples; scalar records behind [`LirRules::sra_records`], off by default (C5/PR-043) |
 //! | [`devirt`] | [`Stats::devirt`] | [`run_mid`] | closure records only called in their function (E5/PR-037), on by default |
 //! | [`closure_sra`] | [`Stats::sra_closures`] | [`run_mid`] | scalar captures of a closure record that E5 made direct, behind [`LirRules::sra_closures`], on by default (C5/PR-043) |
 //! | [`rc`] cleanup | [`Stats::rc_pairs`], [`Stats::rc_borrow_pairs`] | [`run_heap`] | `dup`/`drop` pairs, with the local-base borrow elision on by default ([`LirRules::rc_borrow`], C1/PR-025) |
 //! | drop specialisation | [`Stats::drop_specialized`], [`Stats::drop_deopts`] | [`run_heap`] | a type-directed block drop for reference-free values behind [`LirRules::drop_spec`], opt-in (C3/PR-027) until its measured size cost pays for a runtime gain |
-//! | reuse / FBIP | [`Stats::reuse`], [`Stats::reuse_deopts`] | [`run_heap`] | a uniquely owned constructor rewritten in place, its old reference fields released first, behind [`LirRules::reuse`], off by default (C4/PR-042) |
+//! | reuse / FBIP ([`defer`], [`reuse`]) | [`Stats::reuse`], [`Stats::unpacked`], [`Stats::rc_deferred`] | [`run_heap`] | the slots a `match` binds are moved out of a value held once, and its cell is written again by a constructor of the same size. [`LirRules::reuse`], on by default (C4) |
 //! | [`dce`] | [`Stats::dce`] | [`run_heap`] | dead pure `let`s with scalar destinations, on by default (C7/PR-028) |
 //! | [`switch`] | [`Stats::switch_cases_merged`], [`Stats::switch_direct`] | [`run_heap`] | canonical switch cases, shared bodies and direct bodies behind [`LirRules::switch`], on by default (E4) |
 //! | [`frame_prune`] | — | — | read-only analysis (C7/PR-028): the corpus has no stale saved slot, so no pass prunes a frame |
@@ -59,23 +61,27 @@
 //!
 //! # Feature flags
 //!
-//! [`LirRules`] has one flag per LIR pass that exists today ([`sra`] with its record half, its
-//! [`devirt`] extension and its closure half ([`LirRules::sra_closures`], [`closure_sra`]), the
-//! `rc` cleanup with its local-base borrow elision ([`LirRules::rc_borrow`]), [`dce`], drop
+//! [`LirRules`] has one flag per LIR pass that exists today ([`array_loops`], [`sra`] with its
+//! record half, its [`devirt`] extension and its closure half ([`LirRules::sra_closures`],
+//! [`closure_sra`]), the `rc` cleanup with its local-base borrow elision ([`LirRules::rc_borrow`]), [`dce`], drop
 //! specialisation ([`LirRules::drop_spec`], [`drop_spec`]), borrow inference
 //! ([`LirRules::borrow`], run by
 //! [`to_heap_with_options`](crate::to_heap_with_options) between `state_machines` and `insert_rc`),
 //! reuse ([`LirRules::reuse`], [`reuse`]), and switch normalisation ([`LirRules::switch`],
-//! [`switch`]), and [`Options`] holds them. [`run_mid_with`] and [`run_heap_with`] take the
-//! options; [`run_mid`] and [`run_heap`] use [`Options::default`], which runs the M3 memory passes
-//! that pay for themselves — SRA, the `rc` cleanup with the local-base borrow elision, DCE and
+//! [`switch`]), and [`Options`] holds them. [`run_flow_with`], [`run_mid_with`] and
+//! [`run_heap_with`] take the options; [`run_flow`], [`run_mid`] and [`run_heap`] use
+//! [`Options::default`], which runs the loops over arrays, the M3 memory passes that pay for
+//! themselves — SRA, the `rc` cleanup with the local-base borrow elision, DCE and
 //! borrow inference — and the switch normalisation, which only joins identical bodies or removes
 //! a dispatch whose arms are all one body.
 //! Drop specialisation stays opt-in: with it on, the default build's native binary grew by up to
 //! 7.5% and its C source by up to 3.7% in the M3 measurement, with no measured runtime gain, and
-//! the plan requires a reason and approval for a size increase over 2%. Reuse is off by default
-//! too: it is the first, conservative slice of C4, and its output must stay what it was until a
-//! later change turns it on. The flags are a programmatic API only: no command-line flag is added.
+//! the plan requires a reason and approval for a size increase over 2%. Reuse is on by default: the
+//! measurement is in `docs/optimization.md`. The flags are a programmatic API only: no command-line flag is added.
+//! The loops over arrays are over that 2% in programs that are mostly such loops: 6.6% of machine
+//! code and 31% of C source in the linear algebra measured in `docs/optimization.md`. The reason
+//! for it is that the matrix product there takes a quarter to a sixth of the time at `n = 64`, and
+//! the programs that existed before the pass grow by about 0.1% of C source together.
 //! Record SRA, closure devirtualisation and closure SRA were off by default until M5/M6. That is
 //! now a default change, not a rule change: closure devirtualisation and closure SRA run by default
 //! because the `effects` benchmark measured 0.892–0.906x on WASM and 0.849–0.852x on C with both
@@ -89,9 +95,11 @@
 //! it removes the record E5 left as the environment of its own calls.
 
 pub mod analysis;
+mod array_loops;
 pub(crate) mod borrow_signature;
 pub mod closure_sra;
 pub mod dce;
+pub(crate) mod defer;
 pub mod devirt;
 pub mod drop_spec;
 pub(crate) mod escape;
@@ -114,6 +122,14 @@ use crate::ir::{Module, Stage};
 /// which is what a test of a pass must not see on the corpus it runs on.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Stats {
+    /// Loops [`array_loops`] made for the turns of a loop over arrays whose tests are known to
+    /// hold, one per loop made.
+    pub array_loops: u32,
+    /// The loops of `array_loops` that stand for a `$Array.map_range`.
+    pub array_fills: u32,
+    /// Loops over arrays that [`array_loops`] left alone, one per loop that reads or writes an
+    /// array itself.
+    pub array_loop_deopts: u32,
     /// Non-escaping tuples replaced by their fields (SRA).
     pub sra_tuples: u32,
     /// Non-escaping records replaced by their fields (SRA, C5/PR-043).
@@ -165,8 +181,8 @@ pub struct Stats {
     /// `drop`s [`drop_spec`] left generic, one per statement: a value whose payload may hold a
     /// reference or whose type has a finalizer.
     pub drop_deopts: u32,
-    /// Constructors [`reuse`] forced a uniquely owned block to be written again instead of
-    /// allocating a new one (C4/PR-042), one per `Make` statement.
+    /// Constructors that [`reuse`] lets write into the cell of a value released before them, one
+    /// per statement. Whether one does is decided at run time.
     pub reuse: u32,
     /// Candidate pairs [`reuse`] left as a drop and an allocation, one per adjacent `drop` and
     /// `Make` of the same constructor whose conditions did not hold.
@@ -179,11 +195,18 @@ pub struct Stats {
     pub deforested_switches: u32,
     /// Common constant-divisor sinking rounds applied by [`scalar_inline`].
     pub sunk_const_divs: u32,
+    /// `drop`s that [`reuse`] made move slots out of the value instead of counting them.
+    pub unpacked: u32,
+    /// `dup`/`drop` pairs of a view that disappeared when [`defer`] moved the `dup` down.
+    pub rc_deferred: u32,
 }
 
 impl Stats {
     /// Adds what `other` changed to these.
     pub fn merge(&mut self, other: Stats) {
+        self.array_loops += other.array_loops;
+        self.array_fills += other.array_fills;
+        self.array_loop_deopts += other.array_loop_deopts;
         self.sra_tuples += other.sra_tuples;
         self.sra_records += other.sra_records;
         self.sra_deopts += other.sra_deopts;
@@ -209,15 +232,22 @@ impl Stats {
         self.specialized_const_divs += other.specialized_const_divs;
         self.deforested_switches += other.deforested_switches;
         self.sunk_const_divs += other.sunk_const_divs;
+        self.unpacked += other.unpacked;
+        self.rc_deferred += other.rc_deferred;
     }
 }
 
-/// The LIR passes [`run_mid_with`] and [`run_heap_with`] may run, one flag per pass.
+/// The LIR passes [`run_flow_with`], [`run_mid_with`] and [`run_heap_with`] may run, one flag per
+/// pass.
 ///
 /// The stages themselves stay in place: a pass flag only decides whether its pass runs, not where
 /// in the stage order it sits. The analyses are not passes and have no flag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LirRules {
+    /// Loops over arrays at [`run_flow`]: the turns whose tests are known to hold run in a loop
+    /// without them, and `$Array.map_range` of a function written in place becomes a loop
+    /// ([`array_loops`]). On by default.
+    pub array_loops: bool,
     /// SRA at [`run_mid`]: non-escaping scalar tuples replaced by their fields.
     pub sra: bool,
     /// SRA of records at [`run_mid`]: a non-escaping record whose fields are scalars is replaced
@@ -262,10 +292,10 @@ pub struct LirRules {
     /// default. This is not a rewrite of the Heap IR: it changes the calling convention the
     /// counting pass follows.
     pub borrow: bool,
-    /// Perceus reuse at [`run_heap`] (C4/PR-042): a `drop` of a uniquely owned object of the same
-    /// constructor as the `Make` right after it is removed, and the `Make` writes its fields into
-    /// the old block instead of allocating, releasing the references the old fields held ([`reuse`]).
-    /// Off by default: the default build's output stays what it was.
+    /// Perceus reuse at [`run_heap`] (C4): what a `match` binds is moved out of a value that is held
+    /// once instead of being counted, and the cell of that value is written again by a constructor
+    /// of the same size ([`defer`], [`reuse`]). Borrow inference then leaves a parameter owned when
+    /// its cell could be reused. On by default.
     pub reuse: bool,
     /// Switch normalisation at [`run_heap`] (E4): cases with the same body are joined into one
     /// case with several sorted keys, duplicate keys are dropped, the cases are ordered by key,
@@ -293,6 +323,7 @@ impl LirRules {
     /// Every flag on.
     pub const fn all() -> Self {
         Self {
+            array_loops: true,
             sra: true,
             sra_records: true,
             devirt: true,
@@ -312,6 +343,7 @@ impl LirRules {
     /// Every flag off: every stage returns without changing the module.
     pub const fn none() -> Self {
         Self {
+            array_loops: false,
             sra: false,
             sra_records: false,
             devirt: false,
@@ -338,13 +370,14 @@ impl Default for LirRules {
     /// on WASM and 0.849–0.852x on C with both on, the WASM output of the other 16 benchmark cases
     /// is byte-identical, and the passes are covered by `tests/opt/closure_sra.rs` end to end. Drop
     /// specialisation stays opt-in because its default-build size cost has no measured runtime
-    /// gain; reuse stays opt-in so that the default build's output is unchanged; record SRA stays
-    /// off because it rewrites nothing on the corpus; frame pruning has no pass, because
+    /// gain; reuse is on because programs that rebuild lists and trees run in 0.2 to 0.7 of
+    /// the time (`docs/optimization.md`); record SRA stays off because it rewrites nothing on the corpus; frame pruning has no pass, because
     /// [`frame_prune::scan`] finds no stale saved slot on the corpus. Reachability function
     /// pruning is off: it changes the C source and the WASM function indices, so the default
     /// output and the byte pins stay what they were.
     fn default() -> Self {
         Self {
+            array_loops: true,
             sra: true,
             sra_records: false,
             devirt: true,
@@ -354,7 +387,7 @@ impl Default for LirRules {
             dce: true,
             drop_spec: false,
             borrow: true,
-            reuse: false,
+            reuse: true,
             switch: true,
             prune: false,
             scalar_inline: false,
@@ -362,12 +395,13 @@ impl Default for LirRules {
     }
 }
 
-/// The options of [`run_mid_with`] and [`run_heap_with`].
+/// The options of [`run_flow_with`], [`run_mid_with`] and [`run_heap_with`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
     /// Which LIR passes to run. [`LirRules::default`] by default: SRA, the `rc` cleanup with the
-    /// borrow elision, DCE, borrow inference, switch normalisation, and closure devirtualisation
-    /// with closure SRA, with record SRA, drop specialisation, reuse and reachability pruning off.
+    /// borrow elision, DCE, borrow inference, reuse, switch normalisation, and closure
+    /// devirtualisation with closure SRA, with record SRA, drop specialisation and reachability
+    /// pruning off.
     pub rules: LirRules,
 }
 
@@ -380,8 +414,36 @@ pub struct Options {
 /// Preserves: evaluation order, effects, failure edges, drop points and the evidence tables.
 ///
 /// Deopt: a pass gives up on a function whose values it cannot place in the Flow IR.
-pub fn run_flow(_m: &mut Module, _optimize: bool) -> Stats {
-    Stats::default()
+///
+/// This is [`run_flow_with`] with [`Options::default`].
+pub fn run_flow(m: &mut Module, optimize: bool) -> Stats {
+    if !optimize {
+        assert_eq!(
+            m.stage,
+            Stage::Flow,
+            "the Flow IR optimisations run before closure conversion"
+        );
+        return Stats::default();
+    }
+    run_flow_with(m, Options::default())
+}
+
+/// Runs the Flow IR passes selected by `options`.
+///
+/// The preconditions, postconditions, preserved behaviour and deopt are those of [`run_flow`]; a
+/// pass whose flag is off does not run and leaves its counters zero.
+pub fn run_flow_with(m: &mut Module, options: Options) -> Stats {
+    assert_eq!(
+        m.stage,
+        Stage::Flow,
+        "the Flow IR optimisations run before closure conversion"
+    );
+    let mut stats = Stats::default();
+    if options.rules.array_loops {
+        stats.merge(array_loops::run(m));
+        check(m);
+    }
+    stats
 }
 
 /// Runs the optimisation passes that need closure conversion but not the state machines.
@@ -473,18 +535,18 @@ pub fn run_mid_with(m: &mut Module, options: Options) -> Stats {
 /// Deopt: [`rc`] leaves a `dup`/`drop` pair alone when the reference it takes may be the only thing
 /// keeping the value alive (a view whose base is not the borrowed environment of the call, or, with
 /// [`LirRules::rc_borrow`], a local base whose uniqueness or liveness is not known), when the
-/// variable is consumed between the two, or when the `drop` is not reached on every path. [`dce`]
-/// leaves a `let` alone when its value is not known to be pure, when its destination is a
-/// reference, when it has a defect landing or a suspension edge, or when liveness answers
-/// `Unknown`. [`switch`] leaves cases with different bodies, landings or suspension edges
-/// unmerged. [`drop_spec`] leaves a `drop` generic when the value's payload may hold a reference
-/// or the type has a finalizer. [`reuse`] leaves a `drop` and its `Make` alone unless the value is
-/// read only by that drop, both are references of the same type, and the constructor has no
-/// error, host handle or finalizer; a reference field is released before it is overwritten (see
-/// [`reuse`]).
+/// variable is consumed between the two, when a path leaves without reaching the `drop`, or when a
+/// path that has reached it meets one that has not. An arm that reaches the `drop` and leaves, such
+/// as the panicking arm of a bounds check, meets none. [`dce`] leaves a `let` alone when its value
+/// is not known to be pure, when its destination is a reference, when it has a defect landing or a
+/// suspension edge, or when liveness answers `Unknown`. [`switch`] leaves cases with different
+/// bodies, landings or suspension edges unmerged. [`drop_spec`] leaves a `drop` generic when the
+/// value's payload may hold a reference or the type has a finalizer. [`reuse`] leaves a `drop`
+/// alone in a function that suspends, and for a value whose constructor is not known or whose type
+/// is an error, a host value, or one a backend may hold by value.
 ///
 /// This is [`run_heap_with`] with [`Options::default`] (the `rc` cleanup with the local-base
-/// borrow elision, DCE and switch normalisation on; drop specialisation and reuse are opt-in).
+/// borrow elision, DCE, switch normalisation and reuse on; drop specialisation is opt-in).
 pub fn run_heap(m: &mut Module, optimize: bool) -> Stats {
     if !optimize {
         assert_eq!(
@@ -527,6 +589,12 @@ pub fn run_heap_with(m: &mut Module, options: Options) -> Stats {
         stats.merge(scalar_inline::run(m));
         check(m);
     }
+    // The first half of reuse moves the references of views down to where they are needed, which is
+    // next to the `drop` of their base ([`defer`]).
+    if options.rules.reuse {
+        stats.rc_deferred += defer::run(m);
+        check(m);
+    }
     // Drop specialisation runs last: the `rc` cleanup and DCE have cut statements and renumbered
     // the ones that remain, so this is the final set of `Drop`s and the statement IDs the backends
     // see (C3/PR-027, [`drop_spec`]).
@@ -534,10 +602,9 @@ pub fn run_heap_with(m: &mut Module, options: Options) -> Stats {
         stats.merge(drop_spec::run(m));
         check(m);
     }
-    // Reuse runs after drop specialisation (C4/PR-042, [`reuse`]): it removes a `drop` and must
-    // not leave the classification of a drop that no longer exists, and the counter of the pass
-    // that saw the pair first is already written. Nothing after it renumbers statements, so the
-    // map it writes is the final statement numbering.
+    // Reuse runs after drop specialisation ([`reuse`]), whose classification it replaces for the
+    // `drop`s it takes apart. Nothing after it renumbers statements, so the maps it writes are the
+    // final statement numbering.
     if options.rules.reuse {
         stats.merge(reuse::run(m));
         check(m);
@@ -691,6 +758,9 @@ mod tests {
     fn merge_adds_the_counters() {
         let mut total = Stats::default();
         total.merge(Stats {
+            array_loops: 3,
+            array_fills: 1,
+            array_loop_deopts: 2,
             sra_tuples: 2,
             sra_records: 1,
             sra_deopts: 1,
@@ -709,7 +779,9 @@ mod tests {
             drop_specialized: 2,
             drop_deopts: 1,
             reuse: 1,
-            reuse_deopts: 2,
+            reuse_deopts: 1,
+            unpacked: 2,
+            rc_deferred: 1,
             switch_cases_merged: 1,
             switch_direct: 1,
             inlined_calls: 2,
@@ -718,6 +790,9 @@ mod tests {
             sunk_const_divs: 1,
         });
         total.merge(Stats {
+            array_loops: 4,
+            array_fills: 2,
+            array_loop_deopts: 5,
             sra_tuples: 3,
             sra_records: 4,
             sra_deopts: 2,
@@ -736,7 +811,9 @@ mod tests {
             drop_specialized: 3,
             drop_deopts: 2,
             reuse: 4,
-            reuse_deopts: 1,
+            reuse_deopts: 2,
+            unpacked: 1,
+            rc_deferred: 2,
             switch_cases_merged: 1,
             switch_direct: 2,
             inlined_calls: 4,
@@ -745,6 +822,9 @@ mod tests {
             sunk_const_divs: 2,
         });
         total.merge(Stats::default());
+        assert_eq!(total.array_loops, 7);
+        assert_eq!(total.array_fills, 3);
+        assert_eq!(total.array_loop_deopts, 7);
         assert_eq!(total.sra_tuples, 5);
         assert_eq!(total.sra_records, 5);
         assert_eq!(total.sra_deopts, 3);
@@ -764,6 +844,8 @@ mod tests {
         assert_eq!(total.dce_deopts, 3);
         assert_eq!(total.reuse, 5);
         assert_eq!(total.reuse_deopts, 3);
+        assert_eq!(total.unpacked, 3);
+        assert_eq!(total.rc_deferred, 3);
         assert_eq!(total.switch_cases_merged, 2);
         assert_eq!(total.switch_direct, 3);
         assert_eq!(total.inlined_calls, 6);
@@ -781,7 +863,8 @@ mod tests {
     fn the_lir_rule_flags_have_the_m3_defaults() {
         let all = LirRules::all();
         assert!(
-            all.sra
+            all.array_loops
+                && all.sra
                 && all.sra_records
                 && all.rc_cleanup
                 && all.rc_borrow
@@ -794,13 +877,15 @@ mod tests {
                 && all.switch
         );
         let default = LirRules::default();
-        assert!(default.sra && default.rc_cleanup);
+        assert!(default.array_loops && default.sra && default.rc_cleanup);
         assert!(default.rc_borrow && default.dce && default.borrow && default.switch);
         assert!(default.devirt && default.sra_closures);
-        assert!(!default.sra_records && !default.drop_spec && !default.reuse);
+        assert!(default.reuse);
+        assert!(!default.sra_records && !default.drop_spec);
         let none = LirRules::none();
         assert!(
-            !none.sra
+            !none.array_loops
+                && !none.sra
                 && !none.sra_records
                 && !none.rc_cleanup
                 && !none.rc_borrow

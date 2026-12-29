@@ -267,6 +267,10 @@ fn compile_for_platform_inner(
     if let Err(errors) = emela_core::verify_monomorphic(&mono) {
         return Err(internal("monomorphisation", errors));
     }
+    let mut scheduler = mono.scheduler.map(|s| {
+        s.functions()
+            .map(|id| emela_lir::FnId::from_raw(la_arena::RawIdx::from(u32::from(id.into_raw()))))
+    });
     let mut lir = emela_lir::from_core(mono).map_err(|errors| internal("from_core", errors))?;
     let flow_reach = emela_lir::analysis::reach::Reachability::walk(&lir, &run.roots());
     let policy_errors = emela_lir::runtime::validate_capabilities_and_scheduler(
@@ -282,6 +286,9 @@ fn compile_for_platform_inner(
             .collect());
     }
     let mut effective_options = lir_options;
+    // The Heap IR reuse pass now moves fields at Drop into nullable cell
+    // variables. The asm emitters instead select reuse on their own RC layout.
+    effective_options.rules.reuse = false;
     if optimize {
         effective_options.rules.scalar_inline = true;
         effective_options.rules.sra_records = true;
@@ -290,28 +297,30 @@ fn compile_for_platform_inner(
     if optimize && effective_options.rules.sra {
         emela_lir::opt::scalarize_record_calls(&mut lir);
     }
-    // Always run Perceus drop specialisation (and constructor reuse when optimizing) AFTER
-    // `scalarize_record_calls` compacts statements so `drop_kinds` and `reuse` IDs are final.
+    // Statement IDs are final only after record scalarization.
     let _ = emela_lir::opt::drop_spec::run(&mut lir);
-    if optimize {
-        let _ = emela_lir::opt::reuse::run(&mut lir);
-    }
     if cfg!(debug_assertions)
         && let Err(errors) = emela_lir::verify(&lir)
     {
         return Err(internal("the Heap IR verifier", errors));
     }
-    let mut heap_reach = emela_lir::analysis::reach::Reachability::walk(&lir, &run.roots());
+    // The runtime calls the scheduler directly. These calls have no LIR call sites.
+    let mut roots = run.roots();
+    let own = roots.len();
+    roots.extend(scheduler.iter().flatten().copied());
+    let mut heap_reach = emela_lir::analysis::reach::Reachability::walk(&lir, &roots);
     if runtime.demand.prune_unreachable_fns {
-        let roots = run.roots();
         let pruned = emela_lir::analysis::reach::prune_functions(&mut lir, &roots, &heap_reach);
-        run.set_roots(&pruned.roots);
+        run.set_roots(&pruned.roots[..own]);
+        if let Some(callbacks) = &mut scheduler {
+            callbacks.copy_from_slice(&pruned.roots[own..]);
+        }
         if cfg!(debug_assertions)
             && let Err(errors) = emela_lir::verify(&lir)
         {
             return Err(internal("the Heap IR verifier", errors));
         }
-        heap_reach = emela_lir::analysis::reach::Reachability::walk(&lir, &run.roots());
+        heap_reach = emela_lir::analysis::reach::Reachability::walk(&lir, &pruned.roots);
     }
     let alloc_errors =
         emela_lir::runtime::validate_no_heap(&lir, &heap_reach, &runtime, false, |_| false);
@@ -335,10 +344,10 @@ fn compile_for_platform_inner(
 
     match platform {
         Platform::MacOsArm64 | Platform::LinuxAarch64 => {
-            emit::emit_aarch64(&lir, &run, platform, leak_check, runtime)
+            emit::emit_aarch64(&lir, &run, scheduler, platform, leak_check, runtime)
         }
         Platform::LinuxX86_64 | Platform::WindowsX86_64 => {
-            emit::x86_64::emit_x86_64(&lir, &run, platform, leak_check, runtime)
+            emit::x86_64::emit_x86_64(&lir, &run, scheduler, platform, leak_check, runtime)
         }
         Platform::Stm32G473Rc | Platform::CortexM4Qemu | Platform::Stm32G473RcObj => {
             emit::thumb2::emit_thumb2(&lir, &run, platform, runtime)

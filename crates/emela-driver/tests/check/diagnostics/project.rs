@@ -8,6 +8,7 @@ use emela_driver::{
     MemoryFiles, ParseOnly, Parsed, Resolve, SourceDb, SourceFile, Span, Typecheck, check, render,
 };
 use emela_resolve::{Import, ModuleId, ModuleName};
+use emela_syntax::SyntaxFeatures;
 use emela_types::{InferCtx, Prim, Ty, TyCons};
 use line_index::{TextRange, TextSize};
 
@@ -62,9 +63,15 @@ struct ImportLines {
 impl Frontend for ImportLines {
     type Program = Vec<ModuleId>;
 
-    fn parse(&mut self, module: ModuleId, file: FileId, source: &SourceFile) -> Parsed {
+    fn parse(
+        &mut self,
+        module: ModuleId,
+        file: FileId,
+        source: &SourceFile,
+        features: SyntaxFeatures,
+    ) -> Parsed {
         // Lexer diagnostics are the frontend's job.
-        let mut parsed = LexOnly.parse(module, file, source);
+        let mut parsed = LexOnly.parse(module, file, source, features);
         let mut offset = 0;
         for line in source.text().split_inclusive('\n') {
             if let Some(path) = line.trim_end().strip_prefix("import ") {
@@ -449,45 +456,6 @@ fn bundled_core_typechecks_cleanly() {
 }
 
 #[test]
-fn internal_fns_are_core_only() {
-    // `@internal` fns can be called from core modules but not from source modules (E2205), and
-    // `@internal` cannot be written in source modules (E2206). The bundled core has no `@internal`
-    // fn, so a test core module is added.
-    let mut core = CoreSource::bundled();
-    core.push(CoreSource {
-        module: "Secret".into(),
-        text: "@internal\npub fn key() -> Int { 42 }\n\npub fn hint() -> Int { key() - 1 }\n"
-            .into(),
-    });
-    core.push(CoreSource {
-        module: "Friend".into(),
-        text: "pub fn peek() -> Int { Secret.key() }\n".into(),
-    });
-    let mut frontend = Typecheck::new(Resolve::default().with_core(core));
-    let analysis = check_files(
-        &[(
-            "home/main.emel",
-            "\
-fn main() {
-  k = Secret.key()
-  f = Secret.key
-  dbg(Secret.hint() + Friend.peek())
-  ()
-}
-
-@internal
-fn mine() -> Int { 1 }
-",
-        )],
-        "home/main.emel",
-        &mut frontend,
-    );
-    let codes: Vec<_> = analysis.diagnostics.iter().map(|d| d.code).collect();
-    assert_eq!(codes, [Some("E2205"), Some("E2205"), Some("E2206")]);
-    insta::assert_snapshot!(render(&analysis.diagnostics, &analysis.sources, false));
-}
-
-#[test]
 fn std_and_core_module_files_are_reserved() {
     // Files named like core modules, and `std.emel` and `std/`, cannot sit directly under the
     // source root (spec 4.1, E2002). Std modules live under `Std`, so `instant.emel` is allowed
@@ -503,6 +471,30 @@ fn std_and_core_module_files_are_reserved() {
             ("app/src/list.emel", "pub fn f() -> Int { 1 }\n"),
             ("app/src/std.emel", "pub fn f() -> Int { 1 }\n"),
             ("app/src/std/console.emel", "pub fn f() -> Int { 1 }\n"),
+        ],
+        "app",
+        &mut Typecheck::default(),
+    );
+    insta::assert_snapshot!(render(&analysis.diagnostics, &analysis.sources, false));
+}
+
+/// `[module.name]`: `rootstock.emel` and `rootstock/` directly under the source root are reserved
+/// (E2002). `Rootstock` elsewhere is not.
+#[test]
+fn rootstock_files_are_reserved() {
+    let analysis = check_files(
+        &[
+            ("app/Pome.toml", ""),
+            (
+                "app/src/main.emel",
+                "import App.Rootstock\n\nfn main() {\n  Rootstock.f()\n  ()\n}\n",
+            ),
+            ("app/src/app/rootstock.emel", "pub fn f() -> Int { 1 }\n"),
+            ("app/src/rootstock.emel", "pub fn f() -> Int { 1 }\n"),
+            (
+                "app/src/rootstock/runtime.emel",
+                "pub fn f() -> Int { 1 }\n",
+            ),
         ],
         "app",
         &mut Typecheck::default(),

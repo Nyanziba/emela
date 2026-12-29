@@ -25,9 +25,9 @@ use smol_str::SmolStr;
 use crate::builtins::{BuiltinKind, BuiltinModules, build_prelude};
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Expected};
 use crate::hir::{
-    DefData, DefId, DefKind, DefModule, Expr, ExprId, ExprKind, Fields, Item, LocalData, LocalId,
-    LocalKind, ModuleItems, NameRef, Pat, PatId, Program, RefTarget, Res, Span, Stmt, TypeId,
-    TypeKind, TypeRef,
+    DefData, DefId, DefKind, DefModule, EffectRef, Expr, ExprId, ExprKind, Fields, Item, LocalData,
+    LocalId, LocalKind, ModuleItems, NameRef, Pat, PatId, Program, RefTarget, Res, Span, Stmt,
+    TypeId, TypeKind, TypeRef,
 };
 use crate::source::{ModuleId, ModuleMap};
 use crate::suggest::best_match;
@@ -100,6 +100,9 @@ pub(crate) struct Pending {
     pub(crate) ctor: Option<DefId>,
 }
 
+/// The names that the effect and the handler `Tasks` of `Std.Task` had (`[task.group]`).
+const OLD_TASKS_NAMES: &[&str] = &["TaskGroup", "Group"];
+
 /// What the name left of `.` resolves to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DotLeft {
@@ -154,6 +157,7 @@ pub fn resolve(
     }
     resolver.declare_externals();
     resolver.use_core_prelude();
+    resolver.keep_old_names();
     for (module, _) in modules.iter() {
         if let Some(file) = files.get(module) {
             resolver.imports(module, file);
@@ -175,6 +179,7 @@ pub fn resolve(
         lower::lower_item(&mut resolver, pending);
     }
     resolver.check_fn_field_names();
+    resolver.reject_old_names(files);
     let Resolver {
         program,
         mut diagnostics,
@@ -368,12 +373,7 @@ impl<'a> Resolver<'a> {
                 items: Vec::new(),
                 is_core: self.modules.is_core(module),
                 traits: Vec::new(),
-                option_error_operators: self.modules.is_core(module)
-                    || self
-                        .modules
-                        .has_feature(module, crate::OPTION_ERROR_OPERATORS),
-                unsigned_int: self.modules.is_core(module)
-                    || self.modules.has_feature(module, crate::UNSIGNED_INT),
+                features: self.modules.features(module).to_vec(),
             },
         );
     }
@@ -383,6 +383,70 @@ impl<'a> Resolver<'a> {
     fn record_visible_traits(&mut self, module: ModuleId) {
         let traits = self.visible_traits(module);
         self.program.modules[module].traits = traits;
+    }
+
+    /// The bundled `Std.Task`, if there is one, with its effect `Tasks` (`[task.group]`).
+    fn tasks_effect(&self) -> Option<(ModuleId, DefId)> {
+        let task = self
+            .modules
+            .lookup(&ModuleName::new([crate::STD, "Task"]))
+            .filter(|&m| self.modules.is_core(m))?;
+        let tasks = self.scopes[task].get(Ns::Type, "Tasks")?.target;
+        Some((task, tasks))
+    }
+
+    /// Makes the removed names `TaskGroup` and `Group` of `Std.Task` refer to `Tasks`, so that a
+    /// program with them gets one error per name (E2115, [`Self::reject_old_names`]) and is checked
+    /// as if it had the new name.
+    fn keep_old_names(&mut self) {
+        let Some((task, tasks)) = self.tasks_effect() else {
+            return;
+        };
+        for old in OLD_TASKS_NAMES {
+            self.scopes[task].names[Ns::Type as usize]
+                .entry((*old).into())
+                .or_insert(Entry {
+                    target: tasks,
+                    range: None,
+                    imported: false,
+                });
+        }
+    }
+
+    /// E2115 for each reference to `Tasks` by an old name.
+    fn reject_old_names(&mut self, files: &ArenaMap<ModuleId, ast::SourceFile>) {
+        let Some((_, tasks)) = self.tasks_effect() else {
+            return;
+        };
+        // The handler of the same name stands for its effect.
+        let handler = self.program.twin_handler(tasks);
+        let mut found: Vec<(ModuleId, TextRange, SmolStr)> = Vec::new();
+        for r in &self.program.refs {
+            let RefTarget::Def(def) = r.target else {
+                continue;
+            };
+            let module = r.span.module;
+            if (def != tasks && Some(def) != handler) || self.modules.is_core(module) {
+                continue;
+            }
+            let token = files.get(module).and_then(|f| {
+                f.syntax()
+                    .token_at_offset(r.span.range.start())
+                    .right_biased()
+            });
+            if let Some(token) = token
+                && OLD_TASKS_NAMES.contains(&token.text())
+            {
+                found.push((module, r.span.range, token.text().into()));
+            }
+        }
+        // An import refers to a name once per namespace.
+        let mut seen = FxHashSet::default();
+        found.retain(|(module, range, _)| seen.insert((*module, *range)));
+        for (module, range, old) in found {
+            let new = "Tasks".into();
+            self.error(module, range, DiagnosticKind::Renamed { old, new });
+        }
     }
 
     /// If the namespace already has the name, reports a duplicate and keeps the earlier one.
@@ -473,7 +537,7 @@ impl<'a> Resolver<'a> {
             .flatten()
             .copied()
             .filter(|&d| target == from || self.program.defs[d].is_pub)
-            .filter(|&d| !self.hidden_experimental(from, d))
+            .filter(|&d| !self.program.hides_experimental(from, d))
             .collect()
     }
 
@@ -486,12 +550,13 @@ impl<'a> Resolver<'a> {
             .find(|&d| self.program.defs[d].name == name)
     }
 
-    /// The names of the variants of the enum `owner`, for a suggestion.
-    pub(crate) fn variant_names(&self, owner: DefId) -> Vec<SmolStr> {
+    /// The names of the variants of the enum `owner` that `from` sees, for a suggestion.
+    pub(crate) fn variant_names(&self, owner: DefId, from: ModuleId) -> Vec<SmolStr> {
         self.variants
             .get(&owner)
             .into_iter()
             .flatten()
+            .filter(|&&d| !self.program.hides_experimental(from, d))
             .map(|&d| self.program.defs[d].name.clone())
             .collect()
     }
@@ -515,9 +580,9 @@ impl<'a> Resolver<'a> {
                 ast::Item::Impl(_) => (DefKind::Impl, None, false, false),
             };
             if !matches!(item, ast::Item::Fn(_)) {
-                // A built-in effect (`TaskGroup`, `[task.group]`) and a built-in type (`Bytes`,
+                // A built-in effect (`Tasks`, `[task.group]`) and a built-in type (`Bytes`,
                 // `[api.std.bytes]`) are marked with `@intrinsic`.
-                // A built-in handler (`Deferred`, `[kw.annotation]`) has no body.
+                // A built-in handler (`Queue`, `[kw.annotation]`) has no body.
                 let allowed = match &item {
                     ast::Item::Effect(_) => true,
                     ast::Item::Type(it) => it.field_list().is_none(),
@@ -620,7 +685,7 @@ impl<'a> Resolver<'a> {
     }
 
     /// `@intrinsic` is allowed only on fns without a body, on effects (built-in effects such
-    /// as `TaskGroup`, spec 8.1) and on types without fields (built-in types such as `Bytes`,
+    /// as `Tasks`, spec 8.1) and on types without fields (built-in types such as `Bytes`,
     /// `[kw.annotation]`) in the bundled core sources. `allowed` tells whether `node` is one of
     /// those. Fns in traits, impls and handlers are checked too (never allowed), although the
     /// parser does not put annotations inside those bodies yet.
@@ -754,17 +819,6 @@ impl<'a> Resolver<'a> {
             let Some(target) = self.modules.lookup_from(module, &name) else {
                 continue;
             };
-            if let [single] = name.segments()
-                && self.modules.is_core(target)
-                && self.hidden_core_module(module, single)
-            {
-                self.error(
-                    module,
-                    path.syntax().text_range(),
-                    DiagnosticKind::UndefinedModule { name },
-                );
-                continue;
-            }
             // Each path prefix points to the module of that name (the `Http` of
             // `import Http.Client`).
             for (i, segment) in segments.iter().enumerate() {
@@ -816,7 +870,7 @@ impl<'a> Resolver<'a> {
             .iter()
             .filter_map(|&ns| {
                 let entry = self.scopes[target].get(ns, &name)?;
-                (!entry.imported && !self.hidden_experimental(module, entry.target))
+                (!entry.imported && !self.program.hides_experimental(module, entry.target))
                     .then_some((ns, entry.target))
             })
             .collect();
@@ -844,7 +898,10 @@ impl<'a> Resolver<'a> {
             }
         }
         if found.is_empty() {
-            let suggestion = best_match(&name, self.exported_names(target));
+            let names = NAMESPACES
+                .iter()
+                .flat_map(|&ns| self.declared_names(target, ns, module));
+            let suggestion = best_match(&name, names);
             self.error(
                 module,
                 range,
@@ -887,17 +944,17 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    fn exported_names(&self, module: ModuleId) -> Vec<&SmolStr> {
-        let scope = &self.scopes[module];
-        NAMESPACES
+    /// The names in `ns` that `target` declares itself and `from` sees, for a suggestion.
+    fn declared_names(
+        &self,
+        target: ModuleId,
+        ns: Ns,
+        from: ModuleId,
+    ) -> impl Iterator<Item = &SmolStr> {
+        self.scopes[target].names[ns as usize]
             .iter()
-            .flat_map(|&ns| {
-                scope.names[ns as usize]
-                    .iter()
-                    .filter(|(_, e)| !e.imported)
-                    .map(|(n, _)| n)
-            })
-            .collect()
+            .filter(move |(_, e)| !e.imported && !self.program.hides_experimental(from, e.target))
+            .map(|(n, _)| n)
     }
 
     /// Declares the External of every module (`[effect.external]`). It is not put in the scope of
@@ -937,7 +994,7 @@ impl<'a> Resolver<'a> {
             for (name, entry) in &self.scopes[module].names[ns as usize] {
                 let shadows = self.prelude[ns as usize]
                     .get(name)
-                    .is_some_and(|&def| !self.hidden_experimental(module, def));
+                    .is_some_and(|&def| !self.program.hides_experimental(module, def));
                 if (shadows || name == EXTERNAL)
                     && let Some(range) = entry.range
                 {
@@ -949,7 +1006,7 @@ impl<'a> Resolver<'a> {
         for (name, variants) in &self.scopes[module].variants {
             let shadows = self.prelude[Ns::Ctor as usize]
                 .get(name)
-                .is_some_and(|&def| !self.hidden_experimental(module, def));
+                .is_some_and(|&def| !self.program.hides_experimental(module, def));
             if shadows {
                 for &v in variants {
                     if let Some(span) = self.program.defs[v].span {
@@ -979,34 +1036,8 @@ impl<'a> Resolver<'a> {
                 self.prelude[ns as usize]
                     .get(name)
                     .copied()
-                    .filter(|&def| !self.hidden_experimental(module, def))
+                    .filter(|&def| !self.program.hides_experimental(module, def))
             })
-    }
-
-    /// Whether `def` is a definition of the bundled core that only an experimental feature
-    /// provides, and `module` does not enable it (`[intro.experimental]`,
-    /// [`crate::experimental_feature`]). The core itself always sees them.
-    pub(crate) fn hidden_experimental(&self, module: ModuleId, def: DefId) -> bool {
-        if self.modules.is_core(module) {
-            return false;
-        }
-        let data = &self.program.defs[def];
-        let feature = match data.module {
-            DefModule::Prelude => crate::experimental_feature(None, &data.name),
-            DefModule::Source(owner) if self.modules.is_core(owner) => {
-                crate::experimental_feature(Some(self.modules[owner].name.segments()), &data.name)
-            }
-            _ => None,
-        };
-        feature.is_some_and(|feature| !self.modules.has_feature(module, feature))
-    }
-
-    /// Whether the bundled core module `name` is one that only `unsigned-int` provides, and
-    /// `module` does not enable it (`[intro.experimental]`).
-    fn hidden_core_module(&self, module: ModuleId, name: &str) -> bool {
-        crate::UNSIGNED_INT_MODULES.contains(&name)
-            && !self.modules.is_core(module)
-            && !self.modules.has_feature(module, crate::UNSIGNED_INT)
     }
 
     /// The External of `module` if `name` is `External` in the type namespace.
@@ -1029,11 +1060,16 @@ impl<'a> Resolver<'a> {
         traits
     }
 
-    /// "Did you mean" candidates: names in the module's namespaces and the Prelude.
+    /// "Did you mean" candidates: names in the module's namespaces, and those of the Prelude that
+    /// the module sees.
     pub(crate) fn candidates(&self, module: ModuleId, ns: Ns) -> Vec<SmolStr> {
+        let prelude = self.prelude[ns as usize]
+            .iter()
+            .filter(|&(_, &def)| !self.program.hides_experimental(module, def))
+            .map(|(name, _)| name);
         self.scopes[module]
             .names(ns)
-            .chain(self.prelude[ns as usize].keys())
+            .chain(prelude)
             .cloned()
             .collect()
     }
@@ -1077,10 +1113,7 @@ impl<'a> Resolver<'a> {
             (Some(m), None) => Some(DotLeft::Module(m)),
             (None, Some(t)) => Some(self.dot_left_def(t, range)),
             (None, None) => {
-                if let Some(core) = self
-                    .core_module(name)
-                    .filter(|_| !self.hidden_core_module(module, name))
-                {
+                if let Some(core) = self.core_module(name) {
                     Some(DotLeft::Module(ModRef::Source(core)))
                 } else if self.builtin_modules.contains(name) {
                     Some(DotLeft::Module(ModRef::Builtin(name.clone())))
@@ -1096,7 +1129,7 @@ impl<'a> Resolver<'a> {
                     self.prelude[Ns::Type as usize]
                         .get(name)
                         .copied()
-                        .filter(|&d| !self.hidden_experimental(module, d))
+                        .filter(|&d| !self.program.hides_experimental(module, d))
                         .and_then(|d| match self.program.defs[d].kind {
                             DefKind::Trait => Some(DotLeft::Trait(d)),
                             // `Ordering.Less` (`[module.resolution]`).
@@ -1130,9 +1163,8 @@ impl<'a> Resolver<'a> {
         candidates.extend(
             self.modules
                 .iter()
-                .filter(|&(id, _)| self.modules.is_core(id))
-                .map(|(_, m)| m.name.last().clone())
-                .filter(|name| !self.hidden_core_module(module, name)),
+                .filter(|&(id, _)| self.modules.is_core(id) && self.modules.can_see(module, id))
+                .map(|(_, m)| m.name.last().clone()),
         );
         candidates.extend(self.candidates(module, Ns::Type).into_iter().filter(|n| {
             self.lookup(module, Ns::Type, n)
@@ -1190,7 +1222,7 @@ impl<'a> Resolver<'a> {
                             .then(|| self.external_named(target, ns, name))
                             .flatten()
                     })
-                    .filter(|&def| !self.hidden_experimental(module, def));
+                    .filter(|&def| !self.program.hides_experimental(module, def));
                 let module_name = self.modules[target].name.clone();
                 match found {
                     Some(def) => {
@@ -1212,9 +1244,7 @@ impl<'a> Resolver<'a> {
                         if self.variant_of_hidden_enum(module, &left, &owner, ns, name, range) {
                             return None;
                         }
-                        let candidates: Vec<SmolStr> =
-                            self.scopes[target].names(ns).cloned().collect();
-                        let suggestion = best_match(name, &candidates);
+                        let suggestion = best_match(name, self.declared_names(target, ns, module));
                         self.error(
                             module,
                             range,
@@ -1298,7 +1328,7 @@ impl<'a> Resolver<'a> {
         };
         if self
             .variant(owner, name)
-            .is_none_or(|v| self.hidden_experimental(module, v))
+            .is_none_or(|v| self.program.hides_experimental(module, v))
         {
             return false;
         }
@@ -1360,9 +1390,6 @@ impl<'a> Resolver<'a> {
         name: &SmolStr,
     ) -> Option<DefId> {
         if let Some(core) = self.core_module(name) {
-            if self.hidden_core_module(module, name) {
-                return None;
-            }
             return self.scopes[core]
                 .get(Ns::Type, name)
                 .filter(|e| !e.imported && self.program.defs[e.target].is_pub)
@@ -1541,6 +1568,16 @@ impl Resolver<'_> {
     /// Records into [`Program::alias_uses`].
     pub(crate) fn set_alias_use(&mut self, expr: ExprId, alias: Option<LocalId>) {
         self.program.alias_uses.insert(expr, alias);
+    }
+
+    /// Records into [`Program::effect_aliases`].
+    pub(crate) fn add_effect_alias(&mut self, effect: EffectRef) {
+        self.program.effect_aliases.push(effect);
+    }
+
+    /// Records into [`Program::instead_pats`].
+    pub(crate) fn set_instead_pat(&mut self, pat: PatId) {
+        self.program.instead_pats.insert(pat, ());
     }
 
     /// Puts `stmts` before the statements of `expr` if it is a block; otherwise hands them back.

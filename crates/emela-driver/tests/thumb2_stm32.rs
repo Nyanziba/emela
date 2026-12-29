@@ -519,6 +519,33 @@ fn main() -> ExitCode { exit_code(boom(-1)) }
 }
 
 #[test]
+fn thumb2_fused_byte_reads_match_js_oracle() {
+    if qemu_arm().is_none() || !js_host_available() {
+        eprintln!("skipping: qemu-system-arm or JS oracle missing");
+        return;
+    }
+    let src = r#"
+import Std.Bytes.{Bytes}
+fn read(s: String) -> Int {
+  bytes = Bytes.encode_utf8(s)
+  loop go(i: -1, sum: 0) {
+    if i > Bytes.size(bytes) { sum } else {
+      go(i + 1, (sum * 7 + Bytes.get(bytes, i).or(17)) % 97)
+    }
+  }
+}
+fn main() {
+  if read("aあ") != 94 || read("") != 39 { panic("bad byte or default") }
+}
+"#;
+    let expected = run_js_oracle("fused-bytes", src, &[]);
+    let (out, code, log) = run_with_runtime("fused-bytes", src, true, standard());
+    assert_not_folded("fused-bytes", &out);
+    assert!(!out.footprint.needs_heap);
+    assert_eq!(code, expected, "{log}");
+}
+
+#[test]
 fn thumb2_heap_adts_lists_arrays_closures_match_js_oracle() {
     if qemu_arm().is_none() || !js_host_available() {
         eprintln!("skipping: qemu-system-arm or JS oracle missing");
@@ -551,8 +578,15 @@ fn main() -> ExitCode {
   sliced = Array.slice(arr, 0, 2)
   asum = Array.fold(sliced, 0, |a, b| a + b)
   # mk_list(3) = [30, 20, 10] -> set(1, 50) = [30, 50, 10] -> slice(0,2) = [30, 50] -> asum = 80
-  # pv = 11, ls = 36, asum = 80 -> 127
-  exit_code(pv + ls + asum)
+  refs = Array.repeat(mk_list(2), 3)
+  sizes = Array.fold(refs, 0, |n, xs| n + List.length(xs))
+  copied = Array.set(refs, 1, [])
+  original = List.length(Array.get(refs, 1).or([]))
+  empty = Array.size(Array.repeat(17, -3))
+  units = Array.size(Array.set(Array.repeat((), 2), 0, ()))
+  squares = Array.from_list(List.range(2, 6).map(|i| i * i))
+  exit_code(pv + ls + asum + sizes + original + empty + units +
+    List.length(Array.get(copied, 1).or([])) + Array.get(squares, 2).or(0))
 }
 "#;
     let js_code = run_js_oracle("heap", src, &[]);
@@ -1383,7 +1417,7 @@ effect Ask {
 }
 
 handler Fixed: Ask {
-  suspend fn next(resume) { resume(42) }
+  fn next() { 42 }
 }
 
 fn main() -> Int {

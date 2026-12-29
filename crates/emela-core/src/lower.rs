@@ -20,6 +20,7 @@
 //! a circle.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use emela_resolve::hir::{
     BinaryOp, DefId, DefKind, DefModule, ExprId, Item, LocalId, Program, Span,
@@ -32,7 +33,7 @@ use rustc_hash::FxHashMap;
 use crate::intrinsics::Builtin;
 use crate::ir::{
     BinOp, BundledFile, Callee, CtorRef, EffectDef, EffectId, EnumId, Expr, FiberOp, FnId,
-    HostExport, Lit, Local, Module, OpDef, OpTy, Pat, Type, TypeId,
+    HostExport, Lit, Local, Module, OpDef, OpTy, Origin, Pat, Type, TypeId,
 };
 use crate::opt::{CoreFn, CoreFns};
 
@@ -42,17 +43,20 @@ mod call;
 mod derive_std;
 mod expr;
 mod fiber;
+mod generator;
 mod handler;
 mod host;
 mod local_fn;
 mod member;
 mod operators;
+mod place;
+mod state;
 mod suspend;
 mod traits;
 mod types;
 mod with;
 
-use fiber::{AttemptCall, OnFailure, StartCall, TaskItem};
+use fiber::{OnFailure, RuntimeCall, StartCall, TaskItem};
 use local_fn::Lifted;
 use suspend::Specialization;
 
@@ -112,8 +116,8 @@ pub struct Lowered {
     /// The IR function for each test function in `LowerInput::tests`, in the same order. Filled
     /// only with `Roots::Tests`.
     pub tests: Vec<FnId>,
-    /// What the Core IR optimisation passes changed (`opt::run`), and what the δ-only stage after
-    /// monomorphisation changed (`opt::delta_after_monomorphization`). The two stages share
+    /// What the Core IR optimisation passes changed (`opt::run`), and what the stage after
+    /// monomorphisation changed (`opt::after_monomorphization`). The two stages share
     /// [`crate::opt::Stats::delta`]; [`crate::opt::Stats::passes`] counts only the sweeps of
     /// `opt::run`. No change counter fires with `lower_with(_, _, false)`, or while no pass has
     /// fired.
@@ -161,9 +165,10 @@ pub struct LowerInput<'a> {
 ///
 /// The Core IR optimisation passes run, `optimize` permitting, after self tail call loopification
 /// and before the IR is checked and monomorphized (`opt::run`); all targets get them. After
-/// monomorphisation one δ-only stage runs on the monomorphic module
-/// (`opt::delta_after_monomorphization`), because a callee that is effect-polymorphic before
-/// monomorphisation (such as a higher-order wrapper) is concrete afterwards; see
+/// monomorphisation one short stage runs on the monomorphic module
+/// (`opt::after_monomorphization`), because a callee that is effect-polymorphic before
+/// monomorphisation (such as a higher-order wrapper) is concrete afterwards, and so is the element
+/// type of an `Array.get` in a generic function; see
 /// `opt::reduce::delta`. Both stages share `opt::Stats::delta`.
 pub fn lower(input: &LowerInput<'_>, roots: Roots) -> Result<Lowered, Vec<LowerError>> {
     lower_with(input, roots, true)
@@ -191,6 +196,8 @@ pub fn lower_with(
         module: Module::new(),
         fns: FxHashMap::default(),
         worklist: Vec::new(),
+        placed: 0,
+        immediate_withs: FxHashMap::default(),
         layer_args: FxHashMap::default(),
         layer_arg_work: Vec::new(),
         current_def: None,
@@ -215,6 +222,8 @@ pub fn lower_with(
         roots,
         local_fns: ArenaMap::default(),
         fn_name: String::new(),
+        fn_origin: None,
+        line_starts: ArenaMap::default(),
         derive_std: derive_std::Lookups::default(),
         core_fns: FxHashMap::default(),
     };
@@ -223,6 +232,7 @@ pub fn lower_with(
         cx.module.http_service = emela_types::is_http_service(hir);
     }
     cx.declare_enums();
+    cx.scheduler_types();
     cx.define_ctors();
     for (_, items) in hir.modules.iter() {
         for &def in &items.items {
@@ -256,7 +266,7 @@ pub fn lower_with(
             cx.define_fn(def, spec);
         } else if let Some((layer, arg)) = cx.layer_arg_work.pop() {
             cx.define_layer_arg(layer, arg);
-        } else {
+        } else if !cx.place_calls() && !cx.add_scheduler() {
             break;
         }
     }
@@ -303,10 +313,18 @@ pub fn lower_with(
             lines.join("\n")
         );
     }
-    let mono_roots = match roots {
+    let mut mono_roots = match roots {
         Roots::Tests => tests.clone(),
         _ => crate::mono::exported(&cx.module),
     };
+    // The target calls them too. They come after the roots of the program.
+    let program_roots = mono_roots.len();
+    mono_roots.extend(
+        cx.module
+            .scheduler
+            .iter()
+            .flat_map(crate::ir::Scheduler::functions),
+    );
     let mut mono = crate::mono::monomorphize_traced(&cx.module, &mono_roots);
     // Until derive generates impls, the type checker counts a `derive` as an impl
     // (`emela_types::Traits::satisfies`), so a call can reach a type without one.
@@ -317,23 +335,25 @@ pub fn lower_with(
         });
     }
     // Every root of a normal build (main and the exported fns) is an entry (spec 12.1).
+    let scheduler = mono.roots.split_off(program_roots);
+    if let Ok(functions) = scheduler.try_into() {
+        mono.module.scheduler = Some(crate::ir::Scheduler::new(functions));
+    }
     let entries: Vec<FnId> = mono.roots.clone();
     cx.check_target(&mono, &entries, target);
     if !cx.errors.is_empty() {
         return Err(cx.errors);
     }
-    // The stage after monomorphisation: δ only, on the monomorphic module, with the identity map
-    // rebuilt through `origins`. This is where an effect-polymorphic wrapper (`fn apply(f, x) {
+    // The stage after monomorphisation, on the monomorphic module, with the identity map rebuilt through `origins`. This is where an effect-polymorphic wrapper (`fn apply(f, x) {
     // f(x) }`) becomes a candidate; δ left it alone before monomorphisation because of its set
     // type parameters. The rule keeps its budget and counter; see `opt::reduce::delta`.
     if optimize {
-        if target == "asm" {
-            stats.handlers += resolve_handlers(&mut mono);
-        }
+        stats.handlers += resolve_handlers(&mut mono);
         let core_fns = post_mono_core_fns(&mono.origins, &cx.core_fns);
-        stats.merge(crate::opt::delta_after_monomorphization(
+        stats.merge(crate::opt::after_monomorphization(
             &mut mono.module,
             &core_fns,
+            crate::opt::Options::default(),
         ));
     }
     let tests = match roots {
@@ -356,7 +376,13 @@ fn resolve_handlers(mono: &mut crate::mono::Monomorphized) -> u32 {
     if resolved == 0 {
         return 0;
     }
-    let mut new = crate::mono::monomorphize_traced(&mono.module, &mono.roots);
+    let mut roots = mono.roots.clone();
+    let program_roots = roots.len();
+    roots.extend((mono.module.scheduler.iter()).flat_map(crate::ir::Scheduler::functions));
+    let mut new = crate::mono::monomorphize_traced(&mono.module, &roots);
+    if let Ok(functions) = new.roots.split_off(program_roots).try_into() {
+        new.module.scheduler = Some(crate::ir::Scheduler::new(functions));
+    }
     // From the new functions to those lowering made. A copy for a handler has none.
     new.origins = (new.origins.iter())
         .filter_map(|(f, &old)| Some((f, *mono.origins.get(old)?)))
@@ -398,6 +424,11 @@ struct Lowerer<'a> {
     fns: FxHashMap<(DefId, Specialization), FnId>,
     /// Fns (and which suspending copy) that have an ID but whose bodies are not lowered yet.
     worklist: Vec<(DefId, Specialization)>,
+    /// How many functions of the module [`Lowerer::place_calls`] has seen.
+    placed: usize,
+    /// The withs whose R is Immediate: each is lowered to `let x = with ...; x`, and this has that
+    /// variable and whether the with may fail. [`Lowerer::place_calls`] removes the binding.
+    immediate_withs: FxHashMap<Local, bool>,
     /// The arguments of init written in layers → IR functions computing them
     /// ([`Lowerer::layer_arg`]). Only that function adds to it.
     layer_args: FxHashMap<ExprId, FnId>,
@@ -456,6 +487,10 @@ struct Lowerer<'a> {
     local_fns: ArenaMap<LocalId, Lifted>,
     /// The IR name of the function being lowered, which names the local fns lifted from it.
     fn_name: String,
+    /// Its origin, whose path the paths of those local fns start with.
+    fn_origin: Option<Arc<Origin>>,
+    /// The offsets of the line starts of the modules that [`Lowerer::source_line`] has read.
+    line_starts: ArenaMap<ModuleId, Vec<usize>>,
     /// What the derived impls of std traits look up, once (`derive_std.rs`).
     derive_std: derive_std::Lookups,
     /// The bundled core functions a Core IR pass recognises by identity (`opt::CoreFn`), by IR
@@ -538,115 +573,12 @@ enum Target {
         ty_args: Vec<TypeId>,
         call: Call,
     },
-    /// `State.run(initial, body)` (spec 8.8). A builtin handler provided by the runtime.
-    StateRun(Box<StateRun>),
     /// A concurrency operation that passes its arguments through (spec chapter 11, `fiber.rs`).
     Fiber(FiberOp),
     /// `tasks.start(f)` (`[task.group]`, `[task.background]`).
     Start(Box<StartCall>),
     /// `Exit.attempt(f)`（11.5）．
-    Attempt(Box<AttemptCall>),
-}
-
-/// What is needed to lower `State.run(initial, body)`. Locals are allocated up front.
-///
-/// Creates a cell holding the initial value (`$cellNew`), adds a handler value that reads and
-/// writes it to the evidence table under the key `State[S]`, calls body, and returns the pair of
-/// body's value and the final state. If body fails, the failure propagates as the call's failure
-/// and the state is discarded. If body suspends, so does the call; the state stays in the cell, so
-/// it carries over when body resumes.
-struct StateRun {
-    /// The IR effect of `State[S]`.
-    effect: EffectId,
-    /// Indices of the operations get, set and update in `EffectDef::ops`.
-    ops: [usize; 3],
-    /// The base evidence table for calling body (the current table).
-    base: Option<Expr>,
-    /// The mark of the body call.
-    call: Call,
-    /// The state type S.
-    state: TypeId,
-    /// The types of the operation implementations get, set and update.
-    op_tys: [TypeId; 3],
-    cell: Local,
-    handler: Local,
-    value: Local,
-    f: Local,
-    result: Local,
-}
-
-impl StateRun {
-    /// Builds the `State.run` expression from positional arguments (initial value, body).
-    fn apply(self, args: Vec<Expr>) -> Expr {
-        let [initial, body]: [Expr; 2] = args.try_into().expect("State.run takes two arguments");
-        let cell = || Expr::Var(self.cell);
-        let get = || Expr::Builtin {
-            op: Builtin::CellGet,
-            ty_args: vec![self.state],
-            args: vec![cell()],
-        };
-        let set = |value: Expr| Expr::Builtin {
-            op: Builtin::CellSet,
-            ty_args: vec![self.state],
-            args: vec![cell(), value],
-        };
-        let lambda = |params: Vec<Local>, ty: TypeId, body: Expr| Expr::Lambda {
-            params,
-            ty,
-            body: Box::new(body),
-            suspends: false,
-        };
-        // The function passed to update is pure (spec 8.8), so read, call and write happen in one
-        // step. Being a function value it takes the evidence table, which is empty for it.
-        let update = set(Expr::Call {
-            callee: Callee::Indirect(Box::new(Expr::Var(self.f))),
-            args: vec![get(), Expr::Lit(Lit::Unit)],
-            fails: false,
-            suspends: false,
-        });
-        let mut ops = vec![None, None, None];
-        let [get_ty, set_ty, update_ty] = self.op_tys;
-        ops[self.ops[0]] = Some(lambda(Vec::new(), get_ty, get()));
-        ops[self.ops[1]] = Some(lambda(vec![self.value], set_ty, set(Expr::Var(self.value))));
-        ops[self.ops[2]] = Some(lambda(vec![self.f], update_ty, update));
-        let handler = Expr::Handler {
-            name: "State".to_owned(),
-            effect: self.effect,
-            ops: ops
-                .into_iter()
-                .map(|o| o.expect("three operations"))
-                .collect(),
-        };
-        let run = Expr::Call {
-            callee: Callee::Indirect(Box::new(body)),
-            args: vec![Expr::Provide {
-                base: self.base.map(Box::new),
-                bindings: vec![(self.effect, Expr::Var(self.handler))],
-            }],
-            fails: self.call.fails,
-            suspends: self.call.suspends,
-        };
-        let lets = [
-            (
-                self.cell,
-                Expr::Builtin {
-                    op: Builtin::CellNew,
-                    ty_args: vec![self.state],
-                    args: vec![initial],
-                },
-            ),
-            (self.handler, handler),
-            (self.result, run),
-        ];
-        let tuple = Expr::Tuple(vec![Expr::Var(self.result), get()]);
-        lets.into_iter()
-            .rev()
-            .fold(tuple, |body, (var, value)| Expr::Let {
-                var,
-                value: Box::new(value),
-                body: Box::new(body),
-            })
-    }
+    Runtime(Box<RuntimeCall>),
 }
 
 /// The mark of a call.
@@ -707,10 +639,9 @@ impl Target {
                 fails: call.fails,
                 suspends: call.suspends,
             },
-            Target::StateRun(run) => run.apply(args),
             Target::Fiber(op) => Expr::Fiber { op, args },
             Target::Start(start) => start.apply(args),
-            Target::Attempt(attempt) => attempt.apply(args),
+            Target::Runtime(call) => call.apply(args),
         }
     }
 }
@@ -734,6 +665,7 @@ impl<'a> Lowerer<'a> {
         if let Some(kind) = self.core_fn(def) {
             self.core_fns.insert(id, kind);
         }
+        self.module.functions[id].origin = Some(self.origin(def));
         self.module.functions[id].suspends = self.fn_suspends(def, spec);
         if spec == 0
             && let Some(exposed) = self.host_exports.iter().find(|e| e.def == def)
@@ -801,6 +733,7 @@ impl<'a> Lowerer<'a> {
         self.locals = ArenaMap::default();
         self.local_fns = ArenaMap::default();
         self.fn_name = self.module.functions[id].name.clone();
+        self.fn_origin = self.module.functions[id].origin.clone();
         self.current_def = Some(def);
         self.spec = spec;
         let (mut params, body) = match hir.item(def) {
@@ -991,6 +924,11 @@ impl<'a> Lowerer<'a> {
             .effect_ops(def)
             .to_vec()
             .into_iter()
+            // `join` of Tasks is a runtime operation on the task (`Scheduler.join`), so the handler
+            // value does not carry it. It is declared after `start`, so no index changes.
+            .filter(|&op| !self.is_join_op(op))
+            .collect::<Vec<_>>()
+            .into_iter()
             .map(|op| self.op_def(owner, op, &op_args))
             .collect();
         // Handler members follow the operations (`lower/member.rs`).
@@ -1017,10 +955,7 @@ impl<'a> Lowerer<'a> {
         let name = self.hir.defs[op].name.to_string();
         let suspend = matches!(self.hir.item(op), Some(Item::Op(o)) if o.sig.is_suspend);
         let types = self.types;
-        let Some((Ty::Fn(f), n)) = types
-            .sigs
-            .get(op)
-            .map(|s| (&s.scheme.ty, s.scheme.params.len()))
+        let Some((Ty::Fn(f), scheme)) = types.sigs.get(op).map(|s| (&s.scheme.ty, &s.scheme))
         else {
             return OpDef {
                 suspend,
@@ -1030,9 +965,20 @@ impl<'a> Lowerer<'a> {
         // The scheme's parameters are the effect's, then the operation's own. A declared type has
         // no type variables, and its set parameters are read as possibly suspending (as in a
         // generic signature).
-        let own = n.saturating_sub(args.len());
+        // The capability sets that the types of a declaration hide (`[type.rules]`) are not among
+        // the operation's own: a call gives no type for them, so they are summarized here.
+        let mut own = 0;
         let mut subst = args.to_vec();
-        subst.extend((0..own).map(|i| self.module.type_param(i)));
+        for p in scheme.params.iter().skip(args.len()) {
+            let arg = match &p.caps {
+                Some(tags) => Type::Set(self.caps_summary(tags)),
+                None => {
+                    own += 1;
+                    Type::Param(own - 1)
+                }
+            };
+            subst.push(self.module.intern(arg));
+        }
         let outer = (self.current_def.take(), self.spec);
         self.spec = Specialization::MAX;
         let mut params: Vec<TypeId> = f.params.iter().map(|t| self.ty(t)).collect();
@@ -1211,8 +1157,9 @@ impl<'a> Lowerer<'a> {
     /// exist yet. Bodies are lowered in `define_fn` together with the function returning the
     /// handler value (`fn_id(def, 0)`).
     ///
-    /// Whether they may suspend is decided by the R of the body expressions (init awaiting an
-    /// `@external suspend fn`, say).
+    /// Whether they may suspend is what the type checker decided for E4303 (`[effect.decl]`): an
+    /// operation that is not a `suspend fn` may open a handler whose init and release do not, and
+    /// its callers do not wait for it.
     fn handler_fns(&mut self, def: DefId) -> (FnId, Option<FnId>) {
         if let Some(&fns) = self.handler_parts.get(&def) {
             return fns;
@@ -1222,27 +1169,21 @@ impl<'a> Lowerer<'a> {
             unreachable!("a handler definition");
         };
         let name = self.ir_name(def);
-        // The init and the release of an inner handler of a handler member without `suspend` do
-        // not suspend (E4303, `[effect.decl]`).
-        let plain = member::implements_plain_member(self.hir, h);
-        let suspends = |cx: &Self, body: ExprId| {
-            !plain
-                && cx
-                    .types
-                    .effects
-                    .get(body)
-                    .is_some_and(|r| r.effect_tags().any(|t| !cx.is_immediate_effect(t.def)))
-        };
+        let suspends = |release| self.types.waiting_parts.contains(&(def, release));
+        let (init_suspends, release_suspends) = (suspends(false), suspends(true));
+        let origin = self.origin(def);
         let init = self.module.declare(&format!("{name}$init"), false);
-        self.module.functions[init].suspends = h.init.is_some_and(|b| suspends(self, b));
+        self.module.functions[init].origin = Some(Arc::clone(&origin));
+        self.module.functions[init].suspends = init_suspends;
         self.module.functions[init].fails = self
             .types
             .handler_fails
             .get(def)
             .is_some_and(|r| !r.is_empty());
-        let release = h.release.map(|(_, body)| {
+        let release = h.release.map(|_| {
             let f = self.module.declare(&format!("{name}$release"), false);
-            self.module.functions[f].suspends = suspends(self, body);
+            self.module.functions[f].origin = Some(origin);
+            self.module.functions[f].suspends = release_suspends;
             f
         });
         self.handler_parts.insert(def, (init, release));
@@ -1400,6 +1341,39 @@ impl<'a> Lowerer<'a> {
             DefModule::Prelude => name,
             DefModule::Builtin(m) => format!("{m}.{name}"),
         }
+    }
+
+    /// The origin of a function made from `def` ([`Origin`]).
+    fn origin(&mut self, def: DefId) -> Arc<Origin> {
+        let name = self.ir_name(def);
+        // `ir_name` leaves out the name of the entry module, and writes a function of an impl as
+        // `User: Show.show`.
+        let name = match self.hir.defs[def].module {
+            DefModule::Source(m) if Some(m) == self.entry => {
+                format!("{}.{name}", self.modules[m].name)
+            }
+            _ => name,
+        };
+        let location = self.hir.defs[def].span.and_then(|s| self.source_line(s));
+        Arc::new(Origin {
+            path: name.replace(": ", "."),
+            location,
+        })
+    }
+
+    /// `<path>:<line>` of the start of `span`, for [`Origin::location`]. It is asked for every
+    /// function of the program, so the line starts of a module are found once.
+    fn source_line(&mut self, span: Span) -> Option<String> {
+        let path = self.shown_paths.get(span.module)?;
+        let source = self.sources.get(span.module)?;
+        if !self.line_starts.contains_idx(span.module) {
+            let ends = source.bytes().enumerate().filter(|&(_, b)| b == b'\n');
+            let starts = std::iter::once(0).chain(ends.map(|(i, _)| i + 1)).collect();
+            self.line_starts.insert(span.module, starts);
+        }
+        let offset = usize::from(span.range.start());
+        let line = self.line_starts[span.module].partition_point(|&start| start <= offset);
+        Some(format!("{path}:{line}"))
     }
 }
 
