@@ -58,6 +58,9 @@ enum Command {
         /// The target [default: `[build].target` of Pome.toml, or js]
         #[arg(long, value_enum)]
         target: Option<TargetArg>,
+        /// Runtime profile for asm and wasm [default: `[build].runtime` of Pome.toml, or standard]
+        #[arg(long, value_enum)]
+        runtime: Option<RuntimeArg>,
         /// Compile without the IR optimisation passes (for differential testing)
         #[arg(long, hide = true)]
         no_opt: bool,
@@ -73,6 +76,9 @@ enum Command {
         /// The target [default: `[build].target` of Pome.toml, or js]
         #[arg(long, value_enum)]
         target: Option<TargetArg>,
+        /// Runtime profile for asm and wasm [default: `[build].runtime` of Pome.toml, or standard]
+        #[arg(long, value_enum)]
+        runtime: Option<RuntimeArg>,
         /// Arguments passed to the program (write them after `--`)
         #[arg(last = true)]
         args: Vec<OsString>,
@@ -92,6 +98,9 @@ enum Command {
         /// The target [default: `[build].target` of Pome.toml, or js]
         #[arg(long, value_enum)]
         target: Option<TargetArg>,
+        /// Runtime profile for asm and wasm [default: `[build].runtime` of Pome.toml, or standard]
+        #[arg(long, value_enum)]
+        runtime: Option<RuntimeArg>,
         /// How results are shown [default: agent inside a coding agent, pretty at a terminal,
         /// plain otherwise]
         #[arg(long, value_enum)]
@@ -167,6 +176,27 @@ impl TargetArg {
     }
 }
 
+/// A selectable 4-layer runtime profile for `asm` and `wasm`.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum RuntimeArg {
+    /// Minimal embedded profile (fixed-pool RC, sync only, no OS host capabilities)
+    Embedded,
+    /// General-purpose standard profile (default)
+    Standard,
+    /// Service/server profile (larger slabs, async reactor policy)
+    Server,
+}
+
+impl RuntimeArg {
+    fn select(self) -> emela_driver::RuntimeProfile {
+        match self {
+            RuntimeArg::Embedded => emela_driver::RuntimeProfile::Embedded,
+            RuntimeArg::Standard => emela_driver::RuntimeProfile::Standard,
+            RuntimeArg::Server => emela_driver::RuntimeProfile::Server,
+        }
+    }
+}
+
 /// How `emela test` shows its results (`[cmd.test.reporter]`).
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum ReporterArg {
@@ -233,11 +263,13 @@ fn main() -> ExitCode {
             path,
             out_dir,
             target,
+            runtime,
             no_opt,
         } => build(
             &path_or_current(path),
             out_dir,
             target,
+            runtime,
             experimental,
             !no_opt,
         ),
@@ -245,12 +277,14 @@ fn main() -> ExitCode {
             path,
             out_dir,
             target,
+            runtime,
             args,
             no_opt,
         } => run(
             &path_or_current(path),
             out_dir,
             target,
+            runtime,
             args,
             experimental,
             !no_opt,
@@ -260,6 +294,7 @@ fn main() -> ExitCode {
             filter,
             out_dir,
             target,
+            runtime,
             reporter,
             no_opt,
         } => test(
@@ -267,6 +302,7 @@ fn main() -> ExitCode {
             filter,
             out_dir,
             target,
+            runtime,
             reporter,
             experimental,
             !no_opt,
@@ -412,7 +448,59 @@ fn check(path: &Path, experimental: Vec<String>) -> ExitCode {
     if let Err(diagnostic) = emela_driver::project_target(&OsFs, &input) {
         analysis.diagnostics.insert(0, diagnostic);
     }
+    if let Err(diagnostic) = emela_driver::project_runtime(&OsFs, &input) {
+        analysis.diagnostics.push(diagnostic);
+    }
     report(&analysis)
+}
+
+fn resolve_runtime(
+    input: &Input,
+    target: Target,
+    flag: Option<RuntimeArg>,
+) -> Option<emela_driver::RuntimeConfig> {
+    let project = match emela_driver::project_runtime(&OsFs, input) {
+        Ok(project) => project,
+        Err(diagnostic) => {
+            print_diagnostics(&[diagnostic], &project_sources(input));
+            return None;
+        }
+    };
+    let rt_target = match target {
+        Target::Asm => emela_driver::RuntimeTarget::Asm,
+        Target::Wasm => emela_driver::RuntimeTarget::Wasm,
+        Target::Js | Target::Native => {
+            let explicit_non_default = flag
+                .is_some_and(|r| r.select() != emela_driver::RuntimeProfile::Standard)
+                || project
+                    .profile
+                    .is_some_and(|p| p != emela_driver::RuntimeProfile::Standard)
+                || !project.overrides.is_empty();
+            if explicit_non_default {
+                print_diagnostics(
+                    &[Diagnostic::error(format!(
+                        "selectable runtime profiles are supported on targets `asm` and `wasm`, not `{}`",
+                        target.name()
+                    ))
+                    .with_code(emela_driver::code::INVALID_BUILD_RUNTIME)],
+                    &project_sources(input),
+                );
+                return None;
+            }
+            return Some(emela_driver::RuntimeConfig::for_profile(
+                emela_driver::RuntimeProfile::Standard,
+                emela_driver::RuntimeTarget::Asm,
+            ));
+        }
+    };
+    let profile = flag
+        .map(RuntimeArg::select)
+        .or(project.profile)
+        .unwrap_or(emela_driver::RuntimeProfile::Standard);
+    Some(
+        emela_driver::RuntimeConfig::for_profile(profile, rt_target)
+            .with_overrides(project.overrides),
+    )
 }
 
 /// The target: `--target`, else `[build].target` of Pome.toml (spec 4.7), else `default`. `None`
@@ -449,6 +537,7 @@ fn build(
     path: &Path,
     out_dir: Option<PathBuf>,
     target: Option<TargetArg>,
+    runtime: Option<RuntimeArg>,
     experimental: Vec<String>,
     optimize: bool,
 ) -> ExitCode {
@@ -456,6 +545,9 @@ fn build(
         return ExitCode::from(DIAGNOSTIC_FAILURE);
     };
     let Some(target) = resolve_target(&input, target, Target::default()) else {
+        return ExitCode::from(DIAGNOSTIC_FAILURE);
+    };
+    let Some(runtime) = resolve_runtime(&input, target, runtime) else {
         return ExitCode::from(DIAGNOSTIC_FAILURE);
     };
     let out_dir = out_dir.unwrap_or_else(|| input.default_out_dir_for(target));
@@ -473,14 +565,18 @@ fn build(
             &OsFs,
             &input,
             &mut frontend,
-            &mut CoreWasm::default().with_optimize(optimize),
+            &mut CoreWasm::default()
+                .with_optimize(optimize)
+                .with_runtime(runtime),
             &out_dir,
         ),
         Target::Asm => emela_driver::build(
             &OsFs,
             &input,
             &mut frontend,
-            &mut CoreAsm::default().with_optimize(optimize),
+            &mut CoreAsm::default()
+                .with_optimize(optimize)
+                .with_runtime(runtime),
             &out_dir,
         ),
     };
@@ -491,6 +587,7 @@ fn run(
     path: &Path,
     out_dir: Option<PathBuf>,
     target: Option<TargetArg>,
+    runtime: Option<RuntimeArg>,
     args: Vec<OsString>,
     experimental: Vec<String>,
     optimize: bool,
@@ -499,6 +596,9 @@ fn run(
         return ExitCode::from(DIAGNOSTIC_FAILURE);
     };
     let Some(target) = resolve_target(&input, target, Target::default()) else {
+        return ExitCode::from(DIAGNOSTIC_FAILURE);
+    };
+    let Some(runtime) = resolve_runtime(&input, target, runtime) else {
         return ExitCode::from(DIAGNOSTIC_FAILURE);
     };
     let options = RunOptions {
@@ -520,14 +620,18 @@ fn run(
             &input,
             &options,
             target,
-            &mut CoreWasm::default().with_optimize(optimize),
+            &mut CoreWasm::default()
+                .with_optimize(optimize)
+                .with_runtime(runtime),
             optimize,
         ),
         Target::Asm => run_with(
             &input,
             &options,
             target,
-            &mut CoreAsm::default().with_optimize(optimize),
+            &mut CoreAsm::default()
+                .with_optimize(optimize)
+                .with_runtime(runtime),
             optimize,
         ),
     }
@@ -575,11 +679,13 @@ fn run_with<B: Backend<emela_driver::CoreModule>>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn test(
     path: &Path,
     filter: Option<String>,
     out_dir: Option<PathBuf>,
     target: Option<TargetArg>,
+    runtime: Option<RuntimeArg>,
     reporter: Option<ReporterArg>,
     experimental: Vec<String>,
     optimize: bool,
@@ -588,6 +694,9 @@ fn test(
         return ExitCode::from(DIAGNOSTIC_FAILURE);
     };
     let Some(target) = resolve_target(&input, target, Target::default()) else {
+        return ExitCode::from(DIAGNOSTIC_FAILURE);
+    };
+    let Some(runtime) = resolve_runtime(&input, target, runtime) else {
         return ExitCode::from(DIAGNOSTIC_FAILURE);
     };
     let options = TestOptions {
@@ -617,14 +726,18 @@ fn test(
             &input,
             &options,
             target,
-            &mut CoreWasm::default().with_optimize(optimize),
+            &mut CoreWasm::default()
+                .with_optimize(optimize)
+                .with_runtime(runtime),
             optimize,
         ),
         Target::Asm => test_with(
             &input,
             &options,
             target,
-            &mut CoreAsm::default().with_optimize(optimize),
+            &mut CoreAsm::default()
+                .with_optimize(optimize)
+                .with_runtime(runtime),
             optimize,
         ),
     }

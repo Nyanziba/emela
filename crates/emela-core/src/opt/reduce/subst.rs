@@ -79,6 +79,37 @@ pub fn is_trivial(e: &Expr) -> bool {
     }
 }
 
+/// Calls `f` with every local that `e` itself binds. What the children of `e` bind is not visited.
+pub fn for_each_binder(e: &Expr, f: &mut impl FnMut(Local)) {
+    match e {
+        Expr::Let { var, .. } => f(*var),
+        Expr::Lambda { params, .. } => params.iter().for_each(|&p| f(p)),
+        Expr::Loop { vars, .. } => vars.iter().for_each(|&x| f(x)),
+        Expr::With { binds, .. } => binds.iter().for_each(|b| f(b.var)),
+        Expr::Match { arms, .. } | Expr::Escape { arms, .. } => {
+            arms.iter().for_each(|arm| for_each_bound(&arm.pat, f));
+        }
+        _ => {}
+    }
+}
+
+/// Calls `f` with every local that `p` binds.
+pub fn for_each_bound(p: &Pat, f: &mut impl FnMut(Local)) {
+    match p {
+        Pat::Bind(x) => f(*x),
+        Pat::Ctor { fields: parts, .. } | Pat::Tuple(parts) => {
+            parts.iter().for_each(|p| for_each_bound(p, f));
+        }
+        Pat::List { elems, rest } => {
+            elems.iter().for_each(|p| for_each_bound(p, f));
+            if let Some(rest) = rest {
+                for_each_bound(rest, f);
+            }
+        }
+        Pat::Wild | Pat::Lit(_) => {}
+    }
+}
+
 /// The number of expression nodes in `e` (patterns are not counted).
 ///
 /// This is the size measure the β and δ budgets read, and the non-increase assertion of the rules
@@ -144,12 +175,21 @@ pub fn rename(e: &mut Expr, map: &FxHashMap<Local, Local>) {
 /// fresh locals allocated.
 pub fn freshen(m: &mut Module, e: &mut Expr) -> u32 {
     let mut map = FxHashMap::default();
-    collect_binders(m, e, &mut map);
-    if map.is_empty() {
-        return 0;
-    }
-    freshen_tree(e, &map);
+    freshen_with(m, e, &mut map);
     map.len() as u32
+}
+
+/// [`freshen`], which also renames the locals in `map` and adds the fresh ones to it: what the
+/// binders of a function's parameters became in a copy of its body.
+pub(in crate::opt) fn freshen_with(
+    m: &mut Module,
+    e: &mut Expr,
+    map: &mut FxHashMap<Local, Local>,
+) {
+    collect_binders(m, e, map);
+    if !map.is_empty() {
+        freshen_tree(e, map);
+    }
 }
 
 fn collect_binders(m: &mut Module, e: &Expr, map: &mut FxHashMap<Local, Local>) {

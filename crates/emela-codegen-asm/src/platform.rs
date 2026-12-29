@@ -15,6 +15,12 @@ pub enum Platform {
     LinuxX86_64,
     /// Windows on x86_64 (x86-64-v1 SSE2 baseline; PE32+ importing `kernel32.dll`).
     WindowsX86_64,
+    /// STMicroelectronics STM32G473RC (Cortex-M4F Thumb-2, standalone Flash ELF32 at `0x0800_0000`).
+    Stm32G473Rc,
+    /// QEMU Cortex-M4 (`mps2-an386`, Thumb-2, standalone Flash ELF32 at `0x0000_0000` with semihosting).
+    CortexM4Qemu,
+    /// STMicroelectronics STM32G473RC relocatable object (`ET_REL` `.o` for linking with C firmware).
+    Stm32G473RcObj,
 }
 
 /// CPU instruction set architecture.
@@ -22,6 +28,7 @@ pub enum Platform {
 pub enum Isa {
     AArch64,
     X86_64,
+    Thumb2,
 }
 
 /// Executable container format.
@@ -30,6 +37,17 @@ pub enum ContainerFormat {
     MachO,
     Elf64,
     Pe32Plus,
+    Elf32Arm,
+    Elf32ArmRel,
+}
+
+/// Bare-metal Flash and SRAM layout for microcontroller targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryMap {
+    pub flash_origin: u32,
+    pub flash_size: u32,
+    pub sram_origin: u32,
+    pub sram_size: u32,
 }
 
 /// Target calling-convention and OS layout parameters used by lowering and container writers.
@@ -84,6 +102,9 @@ impl Platform {
         match self {
             Platform::MacOsArm64 | Platform::LinuxAarch64 => Isa::AArch64,
             Platform::LinuxX86_64 | Platform::WindowsX86_64 => Isa::X86_64,
+            Platform::Stm32G473Rc | Platform::CortexM4Qemu | Platform::Stm32G473RcObj => {
+                Isa::Thumb2
+            }
         }
     }
 
@@ -92,6 +113,30 @@ impl Platform {
             Platform::MacOsArm64 => ContainerFormat::MachO,
             Platform::LinuxAarch64 | Platform::LinuxX86_64 => ContainerFormat::Elf64,
             Platform::WindowsX86_64 => ContainerFormat::Pe32Plus,
+            Platform::Stm32G473Rc | Platform::CortexM4Qemu => ContainerFormat::Elf32Arm,
+            Platform::Stm32G473RcObj => ContainerFormat::Elf32ArmRel,
+        }
+    }
+
+    pub const fn memory_map(self) -> Option<MemoryMap> {
+        match self {
+            Platform::Stm32G473Rc => Some(MemoryMap {
+                flash_origin: 0x0800_0000,
+                flash_size: 256 * 1024,
+                sram_origin: 0x2000_0000,
+                sram_size: 128 * 1024,
+            }),
+            Platform::CortexM4Qemu => Some(MemoryMap {
+                flash_origin: 0x0000_0000,
+                flash_size: 4 * 1024 * 1024,
+                sram_origin: 0x2000_0000,
+                sram_size: 128 * 1024,
+            }),
+            Platform::MacOsArm64
+            | Platform::LinuxAarch64
+            | Platform::LinuxX86_64
+            | Platform::WindowsX86_64
+            | Platform::Stm32G473RcObj => None,
         }
     }
 
@@ -133,6 +178,33 @@ impl Platform {
                 reserve_x18: false,
                 executable_name: "main.exe",
             },
+            Platform::Stm32G473Rc => TargetAbi {
+                isa: Isa::Thumb2,
+                container: ContainerFormat::Elf32Arm,
+                stack_align: 8,
+                shadow_space: 0,
+                segment_align: 0x100,
+                reserve_x18: false,
+                executable_name: "main.elf",
+            },
+            Platform::CortexM4Qemu => TargetAbi {
+                isa: Isa::Thumb2,
+                container: ContainerFormat::Elf32Arm,
+                stack_align: 8,
+                shadow_space: 0,
+                segment_align: 0x100,
+                reserve_x18: false,
+                executable_name: "main.elf",
+            },
+            Platform::Stm32G473RcObj => TargetAbi {
+                isa: Isa::Thumb2,
+                container: ContainerFormat::Elf32ArmRel,
+                stack_align: 8,
+                shadow_space: 0,
+                segment_align: 4,
+                reserve_x18: false,
+                executable_name: "main.o",
+            },
         }
     }
 
@@ -142,6 +214,9 @@ impl Platform {
             Platform::LinuxAarch64 => "linux-aarch64",
             Platform::LinuxX86_64 => "linux-x86_64",
             Platform::WindowsX86_64 => "windows-x86_64",
+            Platform::Stm32G473Rc => "stm32g473rc",
+            Platform::CortexM4Qemu => "cortex-m4-qemu",
+            Platform::Stm32G473RcObj => "stm32g473rc-obj",
         }
     }
 }

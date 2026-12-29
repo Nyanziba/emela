@@ -22,7 +22,18 @@ use crate::container::{elf64, pe32};
 use crate::emit::Run;
 use crate::isa::x86_64::{Cond, Label, Reg, X86_64Buf};
 use crate::platform::Platform;
-use crate::{AsmError, AsmErrorKind, AsmOutput};
+use crate::unicode::{
+    EXT_PICT_COUNT, GCB_COUNT, INCB_COUNT, ext_pict_table_bytes, gcb_table_bytes, incb_table_bytes,
+};
+use crate::unicode_tables::{
+    GCB_CONTROL, GCB_CR, GCB_EXTEND, GCB_L, GCB_LF, GCB_LV, GCB_LVT, GCB_PREPEND,
+    GCB_REGIONAL_INDICATOR, GCB_SPACING_MARK, GCB_T, GCB_V, GCB_ZWJ, INCB_CONSONANT, INCB_EXTEND,
+    INCB_LINKER,
+};
+use crate::{
+    AllocatorPolicy, AsmError, AsmErrorKind, AsmOutput, FIXED_POOL_MIN_BYTES, PlatformSubstrate,
+    RuntimeConfig, RuntimeFootprint,
+};
 
 const WIN_IMPORTS: &[&str] = &[
     "ExitProcess",        // slot 0
@@ -30,72 +41,139 @@ const WIN_IMPORTS: &[&str] = &[
     "WriteFile",          // slot 2
     "VirtualAlloc",       // slot 3
     "SetConsoleOutputCP", // slot 4
+    "VirtualFree",        // slot 5
+    "GetCommandLineW",    // slot 6
+    "GetLastError",       // slot 7
 ];
-const WIN_WS2_IMPORTS: &[&str] = &[
-    "WSAStartup",  // slot 5
-    "socket",      // slot 6
-    "setsockopt",  // slot 7
-    "bind",        // slot 8
-    "listen",      // slot 9
-    "accept",      // slot 10
-    "connect",     // slot 11
-    "recv",        // slot 12
-    "send",        // slot 13
-    "closesocket", // slot 14
-];
-const IAT_EXIT_PROCESS: usize = 0;
-const IAT_GET_STD_HANDLE: usize = 1;
-const IAT_WRITE_FILE: usize = 2;
-const IAT_VIRTUAL_ALLOC: usize = 3;
-const IAT_SET_CONSOLE_OUTPUT_CP: usize = 4;
-const IAT_WSA_STARTUP: usize = 5;
-const IAT_SOCKET: usize = 6;
-const IAT_SETSOCKOPT: usize = 7;
-const IAT_BIND: usize = 8;
-const IAT_LISTEN: usize = 9;
-const IAT_ACCEPT: usize = 10;
-const IAT_CONNECT: usize = 11;
-const IAT_RECV: usize = 12;
-const IAT_SEND: usize = 13;
-const IAT_CLOSESOCKET: usize = 14;
+pub(super) const IAT_EXIT_PROCESS: usize = 0;
+pub(super) const IAT_GET_STD_HANDLE: usize = 1;
+pub(super) const IAT_WRITE_FILE: usize = 2;
+pub(super) const IAT_VIRTUAL_ALLOC: usize = 3;
+pub(super) const IAT_SET_CONSOLE_OUTPUT_CP: usize = 4;
+pub(super) const IAT_VIRTUAL_FREE: usize = 5;
+pub(super) const IAT_GET_COMMAND_LINE_W: usize = 6;
+pub(super) const IAT_GET_LAST_ERROR: usize = 7;
 
-struct X86Emitter<'a> {
-    m: &'a Module,
-    platform: Platform,
-    buf: X86_64Buf,
+const WIN_WS2_IMPORTS: &[&str] = &[
+    "WSAStartup",  // slot 8
+    "socket",      // slot 9
+    "setsockopt",  // slot 10
+    "bind",        // slot 11
+    "listen",      // slot 12
+    "accept",      // slot 13
+    "connect",     // slot 14
+    "recv",        // slot 15
+    "send",        // slot 16
+    "closesocket", // slot 17
+];
+pub(super) const IAT_WSA_STARTUP: usize = 8;
+pub(super) const IAT_SOCKET: usize = 9;
+pub(super) const IAT_SETSOCKOPT: usize = 10;
+pub(super) const IAT_BIND: usize = 11;
+pub(super) const IAT_LISTEN: usize = 12;
+pub(super) const IAT_ACCEPT: usize = 13;
+pub(super) const IAT_CONNECT: usize = 14;
+pub(super) const IAT_RECV: usize = 15;
+pub(super) const IAT_SEND: usize = 16;
+pub(super) const IAT_CLOSESOCKET: usize = 17;
+
+pub(super) struct X86Emitter<'a> {
+    pub(super) m: &'a Module,
+    pub(super) platform: Platform,
+    pub(super) runtime: RuntimeConfig,
+    pub(super) buf: X86_64Buf,
     /// `(patch_offset_of_rel32, next_ip_offset, iat_slot_index)` patched once `.text` size fixes `.rdata` RVA.
     win_iat_fixups: Vec<(usize, usize, usize)>,
-    /// True iff any `WS2_32.DLL` IAT slot was emitted on `Platform::WindowsX86_64`.
     win_uses_ws2: bool,
-    fn_labels: FxHashMap<FnId, Label>,
+    pub(super) fn_labels: FxHashMap<FnId, Label>,
+    pub(super) fn_resume_labels: FxHashMap<FnId, Label>,
     fused_array_labels: FxHashMap<FnId, (Label, super::ConsListBuilder)>,
     strings: FxHashMap<String, Label>,
-    ucd_tables: Option<[Label; 3]>,
+    static_ctors: FxHashMap<u32, Label>,
+    pub(super) static_error_ctors: FxHashMap<(u32, u32), Label>,
+    pub(super) interrupted_obj: Option<Label>,
+    pub(super) leak_check: bool,
     f64_lits: FxHashMap<u64, Label>,
-    defect_div0: Label,
-    defect_shift: Label,
-    defect_float_range: Label,
-    defect_array_bounds: Label,
-    defect_str_helper: Label,
-    write_stderr_helper: Label,
-    write_stdout_helper: Label,
-    exit_helper: Label,
-    alloc_helper: Label,
-    alloc_array_helper: Label,
-    recycle_array_helper: Label,
-    drop_list_helper: Label,
-    drop_list_block_helper: Label,
-    drop_list_of_list_helper: Label,
-    drop_list_fn_helper: Label,
-    drop_array_fn_helper: Label,
-    array_set_rc_helper: Label,
-    deep_drop_plans: FxHashMap<emela_core::TypeId, super::DeepDropPlan>,
-    deep_drop_labels: FxHashMap<emela_core::TypeId, Label>,
-    int_to_str_helper: Label,
-    uint_to_str_helper: Label,
-    concat2_helper: Label,
-    concat_n_helper: Label,
+    pub(super) defect_div0: Label,
+    pub(super) defect_shift: Label,
+    pub(super) defect_float_range: Label,
+    pub(super) defect_array_bounds: Label,
+    pub(super) defect_str_helper: Label,
+    pub(super) write_stderr_helper: Label,
+    pub(super) write_stdout_helper: Label,
+    pub(super) exit_helper: Label,
+    pub(super) alloc_helper: Label,
+    pub(super) alloc_rc_helper: Label,
+    pub(super) free_helper: Label,
+    pub(super) int_to_str_helper: Label,
+    pub(super) uint_to_str_helper: Label,
+    pub(super) concat2_helper: Label,
+    pub(super) concat_n_helper: Label,
     string_join_helper: Label,
+    string_length_helper: Label,
+    string_chars_helper: Label,
+    string_split_helper: Label,
+    string_contains_helper: Label,
+    string_starts_with_helper: Label,
+    string_ends_with_helper: Label,
+    string_trim_helper: Label,
+    ascii_case_helper: Label,
+    string_code_points_helper: Label,
+    string_from_code_point_helper: Label,
+    str_eq_helper: Label,
+    str_cmp_helper: Label,
+    pub(super) float_to_str_helper: Label,
+    show_string_helper: Label,
+    string_needs: super::StringRuntimeNeeds,
+    pub(super) numeric_needs: super::NumericRuntimeNeeds,
+    pub(super) host_needs: super::HostRuntimeNeeds,
+    pub(super) bytes_needs: super::BytesRuntimeNeeds,
+    pub(super) effect_needs: super::EffectRuntimeNeeds,
+    uses_fmod: bool,
+    fmod_helper: Label,
+    pub(super) int_parse_helper: Label,
+    pub(super) uint_parse_helper: Label,
+    pub(super) float_parse_helper: Label,
+    pub(super) const_enter_helper: Label,
+    pub(super) const_leave_helper: Label,
+    pub(super) const_cleanup_helper: Label,
+    pub(super) defect_neg_shift_val_helper: Label,
+    pub(super) defect_float_range_val_helper: Label,
+    pub(super) write_stdout_checked_helper: Label,
+    pub(super) write_stderr_checked_helper: Label,
+    pub(super) bytes_from_list_helper: Label,
+    pub(super) bytes_to_list_helper: Label,
+    pub(super) bytes_get_helper: Label,
+    pub(super) bytes_slice_helper: Label,
+    pub(super) bytes_concat_helper: Label,
+    pub(super) ensure_rt_state_helper: Label,
+    pub(super) frame_free_helper: Label,
+    pub(super) raise_helper: Label,
+    pub(super) defect_take_helper: Label,
+    pub(super) defect_resume_helper: Label,
+    pub(super) retire_helper: Label,
+    pub(super) show_error_helper: Label,
+    pub(super) ev_new_helper: Label,
+    pub(super) ev_lookup_helper: Label,
+    pub(super) frame_push_helper: Label,
+    pub(super) suspend_on_helper: Label,
+    pub(super) wait_link_helper: Label,
+    pub(super) wait_unlink_helper: Label,
+    pub(super) queue_push_helper: Label,
+    pub(super) queue_pop_helper: Label,
+    pub(super) resume_new_helper: Label,
+    pub(super) resume_entry_helper: Label,
+    pub(super) pass_helper: Label,
+    pub(super) cont_helper: Label,
+    pub(super) settled_helper: Label,
+    pub(super) run_fails_helper: Label,
+    pub(super) perform_end_helper: Label,
+    pub(super) sync_leave_helper: Label,
+    pub(super) step_helper: Label,
+    pub(super) run_helper: Label,
+    pub(super) root_finish_helper: Label,
+    #[allow(dead_code)]
+    pub(super) fiber_labels: [Label; 32],
     array_from_list_helper: Label,
     array_to_list_helper: Label,
     array_get_helper: Label,
@@ -103,27 +181,33 @@ struct X86Emitter<'a> {
     array_slice_helper: Label,
     array_concat_helper: Label,
     array_map_range_helper: Label,
-    errors: Vec<AsmError>,
+    pub(super) errors: Vec<AsmError>,
 }
 
-struct FnCtx {
-    slots: FxHashMap<VarId, i32>,
+pub(super) struct FnCtx {
+    pub(super) fn_id: FnId,
+    pub(super) slots: FxHashMap<VarId, i32>,
     /// Hot non-F64 `VarId`s pinned to callee-saved `rbx, r12, r13` (+ leaf-only `r8, r9, r10, rsi, rdi`).
-    gprs: FxHashMap<VarId, Reg>,
+    pub(super) gprs: FxHashMap<VarId, Reg>,
     /// Hot `Repr::F64` `VarId`s pinned to leaf-only `xmm3..=xmm15` (never overlaps `xmm0..=xmm2` scratch!).
-    fprs: FxHashMap<VarId, u8>,
+    pub(super) fprs: FxHashMap<VarId, u8>,
     /// Leaf-function loop-invariant F64 constants (`f64::to_bits()`) hoisted into unused `xmm` regs.
     f64_consts: FxHashMap<u64, u8>,
-    saved_gprs: Vec<Reg>,
-    frame_size: u32,
+    pub(super) saved_gprs: Vec<Reg>,
+    pub(super) frame_size: u32,
     blocks: FxHashMap<LabelId, (Label, Option<VarId>)>,
     loops: Vec<(Label, Vec<VarId>)>,
-    epilogue: Label,
+    pub(super) epilogue: Label,
     use_counts: FxHashMap<VarId, u32>,
     uses_caller_saved_pins: bool,
     in_bounds_iv: Option<VarId>,
     in_bounds_arrays: Vec<VarId>,
     fused_builder: Option<super::ConsListBuilder>,
+    pub(super) has_control_edges: bool,
+    pub(super) resumes: Vec<(u32, Vec<VarId>, Option<VarId>, Label)>,
+    pub(super) temp_rs_slot: Option<i32>,
+    pub(super) resume_fr_slot: Option<i32>,
+    pub(super) resume_in_slot: Option<i32>,
 }
 
 fn imm32_const(op: &Operand) -> Option<i32> {
@@ -139,31 +223,19 @@ pub(crate) fn emit_x86_64(
     m: &Module,
     run: &Run,
     platform: Platform,
+    leak_check: bool,
+    runtime: RuntimeConfig,
 ) -> Result<AsmOutput, Vec<AsmError>> {
-    let mut e = X86Emitter::new(m, platform);
+    let mut e = X86Emitter::new(m, platform, leak_check, runtime);
     let entry_label = e.buf.new_label();
 
     for (id, f) in m.functions.iter() {
-        if f.external.is_some() {
-            if f.name == "Std.Process.set_exit_code" || f.name.starts_with(crate::ASM_RT_PREFIX) {
-                let lbl = e.buf.new_label();
-                e.fn_labels.insert(id, lbl);
-                continue;
-            }
-            let name = f.name.split(['$', '[']).next().unwrap_or(&f.name);
-            e.errors.push(AsmError::new(
-                AsmErrorKind::ExternalUnsupported,
-                format!(
-                    "external function `{name}` has no binding for target `asm` (user `@external` is not supported on `asm` yet)"
-                ),
-            ));
-            continue;
-        }
         let lbl = e.buf.new_label();
         e.fn_labels.insert(id, lbl);
-    }
-    if !e.errors.is_empty() {
-        return Err(e.errors);
+        if super::is_machine(f) {
+            let rlbl = e.buf.new_label();
+            e.fn_resume_labels.insert(id, rlbl);
+        }
     }
 
     let fused_builders = super::collect_fused_array_builders(m);
@@ -172,33 +244,33 @@ pub(crate) fn emit_x86_64(
         e.fused_array_labels.insert(*cid, (lbl, fb.clone()));
     }
 
-    let deep_drop_plans = super::build_deep_drop_plans(m);
-    let needed_deep_types = super::collect_needed_deep_drop_types(m, &deep_drop_plans);
-    for &ty in &needed_deep_types {
-        let lbl = e.buf.new_label();
-        e.deep_drop_labels.insert(ty, lbl);
-    }
-    e.deep_drop_plans = deep_drop_plans;
-
     let entry_offset = e.buf.len();
     e.buf.bind(entry_label);
     e.emit_entry(run);
+    let rt_start = e.buf.len();
     e.emit_runtime_helpers();
-    e.emit_deep_drop_helpers(&needed_deep_types);
+    let runtime_bytes = e.buf.len() - rt_start;
+    let footprint_needs_heap = e.runtime.core.allocator != AllocatorPolicy::NoHeap;
+    let footprint_needs_strings = e.string_needs.any();
+    let footprint_uses_effects = e.effect_needs.needs_effects_runtime;
 
     for (id, f) in m.functions.iter() {
         let lbl = e.fn_labels[&id];
         e.buf.bind(lbl);
+        if let Some(sym) = f.name.strip_prefix(crate::ASM_RT_PREFIX) {
+            e.emit_asm_rt_intrinsic(sym);
+            continue;
+        }
         if f.external.is_some() {
-            if f.name == "Std.Process.set_exit_code" {
-                // Arg 0 is in `rdi`; jump directly to `_em_exit`.
-                e.buf.jmp(e.exit_helper);
-                continue;
-            }
-            if let Some(rt_name) = f.name.strip_prefix(crate::ASM_RT_PREFIX) {
-                e.emit_asm_rt_intrinsic(rt_name);
-                continue;
-            }
+            e.emit_host_external_fn(id, f);
+            continue;
+        }
+        if f.constant {
+            let body_lbl = e.buf.new_label();
+            e.emit_const_wrapper(id, f, body_lbl);
+            e.buf.bind(body_lbl);
+            e.emit_function(id, f, None);
+            continue;
         }
         e.emit_function(id, f, None);
         if let Some(fb) = fused_builders.get(&id) {
@@ -242,7 +314,11 @@ pub(crate) fn emit_x86_64(
             }
             pe32::emit_pe32_executable(&code, entry_offset as u32, &imports)
         }
-        Platform::MacOsArm64 | Platform::LinuxAarch64 => {
+        Platform::MacOsArm64
+        | Platform::LinuxAarch64
+        | Platform::Stm32G473Rc
+        | Platform::CortexM4Qemu
+        | Platform::Stm32G473RcObj => {
             return Err(vec![AsmError::new(
                 AsmErrorKind::Unsupported,
                 format!("x86_64 emitter cannot target {}", platform.name()),
@@ -254,11 +330,22 @@ pub(crate) fn emit_x86_64(
         executable,
         executable_name: platform.abi().executable_name,
         platform,
+        footprint: RuntimeFootprint {
+            needs_heap: footprint_needs_heap,
+            needs_defects: true,
+            needs_strings: footprint_needs_strings,
+            needs_arrays: true,
+            needs_semihosting_io: false,
+            uses_dynamic_effects: footprint_uses_effects,
+            uses_suspension: footprint_uses_effects,
+            runtime_bytes,
+            code_bytes: code.len(),
+        },
     })
 }
 
 impl<'a> X86Emitter<'a> {
-    fn new(m: &'a Module, platform: Platform) -> Self {
+    fn new(m: &'a Module, platform: Platform, leak_check: bool, runtime: RuntimeConfig) -> Self {
         let mut buf = X86_64Buf::new();
         let defect_div0 = buf.new_label();
         let defect_shift = buf.new_label();
@@ -269,19 +356,76 @@ impl<'a> X86Emitter<'a> {
         let write_stdout_helper = buf.new_label();
         let exit_helper = buf.new_label();
         let alloc_helper = buf.new_label();
-        let alloc_array_helper = buf.new_label();
-        let recycle_array_helper = buf.new_label();
-        let drop_list_helper = buf.new_label();
-        let drop_list_block_helper = buf.new_label();
-        let drop_list_of_list_helper = buf.new_label();
-        let drop_list_fn_helper = buf.new_label();
-        let drop_array_fn_helper = buf.new_label();
-        let array_set_rc_helper = buf.new_label();
+        let alloc_rc_helper = buf.new_label();
+        let free_helper = buf.new_label();
         let int_to_str_helper = buf.new_label();
         let uint_to_str_helper = buf.new_label();
         let concat2_helper = buf.new_label();
         let concat_n_helper = buf.new_label();
         let string_join_helper = buf.new_label();
+        let string_length_helper = buf.new_label();
+        let string_chars_helper = buf.new_label();
+        let string_split_helper = buf.new_label();
+        let string_contains_helper = buf.new_label();
+        let string_starts_with_helper = buf.new_label();
+        let string_ends_with_helper = buf.new_label();
+        let string_trim_helper = buf.new_label();
+        let ascii_case_helper = buf.new_label();
+        let string_code_points_helper = buf.new_label();
+        let string_from_code_point_helper = buf.new_label();
+        let str_eq_helper = buf.new_label();
+        let str_cmp_helper = buf.new_label();
+        let float_to_str_helper = buf.new_label();
+        let show_string_helper = buf.new_label();
+        let string_needs = super::collect_string_runtime_needs(m);
+        let numeric_needs = super::collect_numeric_runtime_needs(m);
+        let host_needs = super::collect_host_runtime_needs(m);
+        let bytes_needs = super::collect_bytes_runtime_needs(m);
+        let effect_needs = super::collect_effect_runtime_needs(m);
+        let uses_fmod = super::module_uses_fmod(m);
+        let fmod_helper = buf.new_label();
+        let int_parse_helper = buf.new_label();
+        let uint_parse_helper = buf.new_label();
+        let float_parse_helper = buf.new_label();
+        let const_enter_helper = buf.new_label();
+        let const_leave_helper = buf.new_label();
+        let const_cleanup_helper = buf.new_label();
+        let defect_neg_shift_val_helper = buf.new_label();
+        let defect_float_range_val_helper = buf.new_label();
+        let write_stdout_checked_helper = buf.new_label();
+        let write_stderr_checked_helper = buf.new_label();
+        let bytes_from_list_helper = buf.new_label();
+        let bytes_to_list_helper = buf.new_label();
+        let bytes_get_helper = buf.new_label();
+        let bytes_slice_helper = buf.new_label();
+        let bytes_concat_helper = buf.new_label();
+        let ensure_rt_state_helper = buf.new_label();
+        let frame_free_helper = buf.new_label();
+        let raise_helper = buf.new_label();
+        let defect_take_helper = buf.new_label();
+        let defect_resume_helper = buf.new_label();
+        let retire_helper = buf.new_label();
+        let show_error_helper = buf.new_label();
+        let ev_new_helper = buf.new_label();
+        let ev_lookup_helper = buf.new_label();
+        let frame_push_helper = buf.new_label();
+        let suspend_on_helper = buf.new_label();
+        let wait_link_helper = buf.new_label();
+        let wait_unlink_helper = buf.new_label();
+        let queue_push_helper = buf.new_label();
+        let queue_pop_helper = buf.new_label();
+        let resume_new_helper = buf.new_label();
+        let resume_entry_helper = buf.new_label();
+        let pass_helper = buf.new_label();
+        let cont_helper = buf.new_label();
+        let settled_helper = buf.new_label();
+        let run_fails_helper = buf.new_label();
+        let perform_end_helper = buf.new_label();
+        let sync_leave_helper = buf.new_label();
+        let step_helper = buf.new_label();
+        let run_helper = buf.new_label();
+        let root_finish_helper = buf.new_label();
+        let fiber_labels = std::array::from_fn(|_| buf.new_label());
         let array_from_list_helper = buf.new_label();
         let array_to_list_helper = buf.new_label();
         let array_get_helper = buf.new_label();
@@ -292,13 +436,18 @@ impl<'a> X86Emitter<'a> {
         Self {
             m,
             platform,
+            runtime,
             buf,
             win_iat_fixups: Vec::new(),
             win_uses_ws2: false,
             fn_labels: FxHashMap::default(),
+            fn_resume_labels: FxHashMap::default(),
             fused_array_labels: FxHashMap::default(),
             strings: FxHashMap::default(),
-            ucd_tables: None,
+            static_ctors: FxHashMap::default(),
+            static_error_ctors: FxHashMap::default(),
+            interrupted_obj: None,
+            leak_check,
             f64_lits: FxHashMap::default(),
             defect_div0,
             defect_shift,
@@ -309,21 +458,76 @@ impl<'a> X86Emitter<'a> {
             write_stdout_helper,
             exit_helper,
             alloc_helper,
-            alloc_array_helper,
-            recycle_array_helper,
-            drop_list_helper,
-            drop_list_block_helper,
-            drop_list_of_list_helper,
-            drop_list_fn_helper,
-            drop_array_fn_helper,
-            array_set_rc_helper,
-            deep_drop_plans: FxHashMap::default(),
-            deep_drop_labels: FxHashMap::default(),
+            alloc_rc_helper,
+            free_helper,
             int_to_str_helper,
             uint_to_str_helper,
             concat2_helper,
             concat_n_helper,
             string_join_helper,
+            string_length_helper,
+            string_chars_helper,
+            string_split_helper,
+            string_contains_helper,
+            string_starts_with_helper,
+            string_ends_with_helper,
+            string_trim_helper,
+            ascii_case_helper,
+            string_code_points_helper,
+            string_from_code_point_helper,
+            str_eq_helper,
+            str_cmp_helper,
+            float_to_str_helper,
+            show_string_helper,
+            string_needs,
+            numeric_needs,
+            host_needs,
+            bytes_needs,
+            effect_needs,
+            uses_fmod,
+            fmod_helper,
+            int_parse_helper,
+            uint_parse_helper,
+            float_parse_helper,
+            const_enter_helper,
+            const_leave_helper,
+            const_cleanup_helper,
+            defect_neg_shift_val_helper,
+            defect_float_range_val_helper,
+            write_stdout_checked_helper,
+            write_stderr_checked_helper,
+            bytes_from_list_helper,
+            bytes_to_list_helper,
+            bytes_get_helper,
+            bytes_slice_helper,
+            bytes_concat_helper,
+            ensure_rt_state_helper,
+            frame_free_helper,
+            raise_helper,
+            defect_take_helper,
+            defect_resume_helper,
+            retire_helper,
+            show_error_helper,
+            ev_new_helper,
+            ev_lookup_helper,
+            frame_push_helper,
+            suspend_on_helper,
+            wait_link_helper,
+            wait_unlink_helper,
+            queue_push_helper,
+            queue_pop_helper,
+            resume_new_helper,
+            resume_entry_helper,
+            pass_helper,
+            cont_helper,
+            settled_helper,
+            run_fails_helper,
+            perform_end_helper,
+            sync_leave_helper,
+            step_helper,
+            run_helper,
+            root_finish_helper,
+            fiber_labels,
             array_from_list_helper,
             array_to_list_helper,
             array_get_helper,
@@ -335,7 +539,7 @@ impl<'a> X86Emitter<'a> {
         }
     }
 
-    fn intern_string(&mut self, s: &str) -> Label {
+    pub(super) fn intern_string(&mut self, s: &str) -> Label {
         if let Some(&lbl) = self.strings.get(s) {
             return lbl;
         }
@@ -343,9 +547,157 @@ impl<'a> X86Emitter<'a> {
         blob.extend_from_slice(&(s.len() as u64).to_le_bytes());
         blob.extend_from_slice(s.as_bytes());
         blob.push(0);
-        let lbl = self.buf.add_rodata(blob);
+        let lbl = self.buf.add_static_obj(blob);
         self.strings.insert(s.to_owned(), lbl);
         lbl
+    }
+
+    pub(super) fn intern_static_ctor(&mut self, variant: u32) -> Label {
+        if let Some(&lbl) = self.static_ctors.get(&variant) {
+            return lbl;
+        }
+        let lbl = self
+            .buf
+            .add_static_obj((variant as u64).to_le_bytes().to_vec());
+        self.static_ctors.insert(variant, lbl);
+        lbl
+    }
+
+    pub(super) fn intern_ext_desc_blob(&mut self, blob: Vec<u8>) -> Label {
+        self.buf.add_rodata(blob)
+    }
+
+    /// Emits `rc += 1` inline for a non-null, non-static pointer in `reg`.
+    pub(super) fn emit_inline_dup(&mut self, reg: Reg) {
+        let tmp = if reg == Reg::Rcx { Reg::Rdx } else { Reg::Rcx };
+        let done = self.buf.new_label();
+        self.buf.test_rr(true, reg, reg);
+        self.buf.jcc(Cond::E, done);
+        self.buf.mov_rm32_disp32(tmp, reg, -16);
+        self.buf.test_rr(false, tmp, tmp);
+        self.buf.jcc(Cond::E, done);
+        self.buf.add_r_imm32_sized(false, tmp, 1);
+        self.buf.mov_mr32_disp32(reg, -16, tmp);
+        self.buf.bind(done);
+    }
+
+    /// Emits `rc -= 1; if rc == 0 { _em_free(reg) }` inline for a non-null, non-static pointer.
+    pub(super) fn emit_inline_drop(&mut self, reg: Reg) {
+        let tmp = if reg == Reg::Rcx { Reg::Rdx } else { Reg::Rcx };
+        let done = self.buf.new_label();
+        self.buf.test_rr(true, reg, reg);
+        self.buf.jcc(Cond::E, done);
+        self.buf.mov_rm32_disp32(tmp, reg, -16);
+        self.buf.test_rr(false, tmp, tmp);
+        self.buf.jcc(Cond::E, done);
+        self.buf.sub_r_imm32_sized(false, tmp, 1);
+        self.buf.mov_mr32_disp32(reg, -16, tmp);
+        self.buf.jcc(Cond::Ne, done);
+        if reg != Reg::Rdi {
+            self.buf.mov_rr(Reg::Rdi, reg);
+        }
+        self.buf.call(self.free_helper);
+        self.buf.bind(done);
+    }
+
+    pub(super) fn slab_chunk_bytes(&self) -> u32 {
+        match self.runtime.core.allocator {
+            AllocatorPolicy::NoHeap => 0,
+            AllocatorPolicy::FixedPoolRc { max_bytes } => {
+                (max_bytes.max(FIXED_POOL_MIN_BYTES) + 4095) & !4095
+            }
+            AllocatorPolicy::PerceusRc => match self.runtime.platform {
+                PlatformSubstrate::ServiceHost => super::SERVER_SLAB_CHUNK_BYTES,
+                PlatformSubstrate::Minimal | PlatformSubstrate::StandardHost => {
+                    super::SLAB_CHUNK_BYTES
+                }
+            },
+        }
+    }
+
+    pub(super) fn emit_leak_check_and_exit(&mut self, status_reg: Reg) {
+        if self.leak_check && self.runtime.core.allocator != AllocatorPolicy::NoHeap {
+            let clean = self.buf.new_label();
+            self.buf.test_rr(true, Reg::R15, Reg::R15);
+            self.buf.jcc(Cond::E, clean);
+            self.buf
+                .mov_rm_disp32(Reg::R12, Reg::R15, super::RT_STATE_LIVE_OFF as i32);
+            self.buf.test_rr(true, Reg::R12, Reg::R12);
+            self.buf.jcc(Cond::E, clean);
+            let pfx = self.intern_string("emela-asm: memory leak detected (");
+            let sfx = self.intern_string(" live objects)\n");
+            self.buf.lea_rip_label(Reg::Rdi, pfx);
+            self.buf.call(self.write_stderr_helper);
+            self.buf.mov_rr(Reg::Rdi, Reg::R12);
+            self.buf.call(self.uint_to_str_helper);
+            self.buf.mov_rr(Reg::Rdi, Reg::Rax);
+            self.buf.call(self.write_stderr_helper);
+            self.buf.lea_rip_label(Reg::Rdi, sfx);
+            self.buf.call(self.write_stderr_helper);
+            self.buf.mov_imm32(Reg::Rdi, 99);
+            self.buf.call(self.exit_helper);
+            self.buf.bind(clean);
+        }
+        if status_reg != Reg::Rdi {
+            self.buf.mov_rr(Reg::Rdi, status_reg);
+        }
+        self.buf.call(self.exit_helper);
+    }
+
+    pub(super) fn emit_os_mmap_imm(&mut self, len_bytes: u32) {
+        self.buf.mov_imm32(Reg::Rsi, len_bytes);
+        self.emit_os_mmap_reg(Reg::Rsi);
+    }
+
+    pub(super) fn emit_os_mmap_reg(&mut self, len_reg: Reg) {
+        match self.platform {
+            Platform::LinuxX86_64 => {
+                if len_reg != Reg::Rsi {
+                    self.buf.mov_rr(Reg::Rsi, len_reg);
+                }
+                self.buf.mov_imm32(Reg::Rdi, 0);
+                self.buf.mov_imm32(Reg::Rdx, 3);
+                self.buf.mov_imm32(Reg::R10, 0x22);
+                self.buf.mov_imm64(Reg::R8, u64::MAX);
+                self.buf.mov_imm32(Reg::R9, 0);
+                self.buf.mov_imm32(Reg::Rax, 9);
+                self.buf.syscall();
+            }
+            Platform::WindowsX86_64 => {
+                if len_reg != Reg::Rdx {
+                    self.buf.mov_rr(Reg::Rdx, len_reg);
+                }
+                self.buf.sub_rsp_imm32(32);
+                self.buf.mov_imm32(Reg::Rcx, 0);
+                self.buf.mov_imm32(Reg::R8, 0x3000);
+                self.buf.mov_imm32(Reg::R9, 0x04);
+                self.emit_win_iat_call(IAT_VIRTUAL_ALLOC);
+                self.buf.add_rsp_imm32(32);
+            }
+            Platform::MacOsArm64
+            | Platform::LinuxAarch64
+            | Platform::Stm32G473Rc
+            | Platform::CortexM4Qemu
+            | Platform::Stm32G473RcObj => {
+                unreachable!("x86_64 emitter only handles x86_64 platforms")
+            }
+        }
+    }
+
+    /// Decrements `child_reg`'s RC inside `_em_free`; if 0, pushes onto `worklist_reg` via `[child - 16]`.
+    pub(super) fn emit_free_push_child(&mut self, child_reg: Reg, worklist_reg: Reg) {
+        let skip = self.buf.new_label();
+        self.buf.test_rr(true, child_reg, child_reg);
+        self.buf.jcc(Cond::E, skip);
+        self.buf.mov_rm32_disp32(Reg::R11, child_reg, -16);
+        self.buf.test_rr(false, Reg::R11, Reg::R11);
+        self.buf.jcc(Cond::E, skip);
+        self.buf.sub_r_imm32_sized(false, Reg::R11, 1);
+        self.buf.mov_mr32_disp32(child_reg, -16, Reg::R11);
+        self.buf.jcc(Cond::Ne, skip);
+        self.buf.mov_mr_disp32(child_reg, -16, worklist_reg);
+        self.buf.mov_rr(worklist_reg, child_reg);
+        self.buf.bind(skip);
     }
 
     /// Interns an 8-byte IEEE-754 f64 constant in `.rodata` for 1-instruction `movsd xmm, [rip + rel32]`.
@@ -358,625 +710,7 @@ impl<'a> X86Emitter<'a> {
         lbl
     }
 
-    fn emit_asm_rt_intrinsic(&mut self, name: &str) {
-        match name {
-            "__asm_rt_float_to_bits" | "__asm_rt_ptr_to_string" | "__asm_rt_string_to_ptr" => {
-                self.buf.mov_rr(Reg::Rax, Reg::Rdi);
-                self.buf.ret();
-            }
-            "__asm_rt_ucd_table" => {
-                let tables = *self.ucd_tables.get_or_insert_with(|| {
-                    let gcb = self.buf.add_rodata(crate::unicode_tables::pack_ucd_table(
-                        crate::unicode_tables::GCB,
-                    ));
-                    let ep = self.buf.add_rodata(crate::unicode_tables::pack_ucd_table(
-                        crate::unicode_tables::EXTENDED_PICTOGRAPHIC,
-                    ));
-                    let incb = self.buf.add_rodata(crate::unicode_tables::pack_ucd_table(
-                        crate::unicode_tables::INCB,
-                    ));
-                    [gcb, ep, incb]
-                });
-                let l_ep = self.buf.new_label();
-                let l_incb = self.buf.new_label();
-                self.buf.cmp_r_imm32(false, Reg::Rdi, 1);
-                self.buf.jcc(Cond::E, l_ep);
-                self.buf.cmp_r_imm32(false, Reg::Rdi, 2);
-                self.buf.jcc(Cond::E, l_incb);
-                self.buf.lea_rip_label(Reg::Rax, tables[0]);
-                self.buf.ret();
-                self.buf.bind(l_ep);
-                self.buf.lea_rip_label(Reg::Rax, tables[1]);
-                self.buf.ret();
-                self.buf.bind(l_incb);
-                self.buf.lea_rip_label(Reg::Rax, tables[2]);
-                self.buf.ret();
-            }
-            "__asm_rt_os_read" => {
-                match self.platform {
-                    Platform::LinuxX86_64 => {
-                        self.buf.movsxd(Reg::Rdi, Reg::Rdi);
-                        self.buf.movsxd(Reg::Rdx, Reg::Rdx);
-                        self.buf.mov_imm32(Reg::Rax, 0); // SYS_read
-                        self.buf.syscall();
-                    }
-                    Platform::WindowsX86_64 => {
-                        self.buf.mov_imm64(Reg::Rax, (-1i64) as u64);
-                    }
-                    Platform::MacOsArm64 | Platform::LinuxAarch64 => unreachable!(),
-                }
-                self.buf.ret();
-            }
-            "__asm_rt_os_write" => {
-                match self.platform {
-                    Platform::LinuxX86_64 => {
-                        self.buf.movsxd(Reg::Rdi, Reg::Rdi);
-                        self.buf.movsxd(Reg::Rdx, Reg::Rdx);
-                        self.buf.mov_imm32(Reg::Rax, 1); // SYS_write
-                        self.buf.syscall();
-                    }
-                    Platform::WindowsX86_64 => {
-                        // Write to stdout (fd=1 -> -11) or stderr (fd=2 -> -12) via WriteFile.
-                        self.buf.push(Reg::Rbp);
-                        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
-                        self.buf.push(Reg::Rbx);
-                        self.buf.push(Reg::R12);
-                        self.buf.push(Reg::R13);
-                        self.buf.sub_rsp_imm32(56); // 32 shadow + 8 arg5 + 8 written + 8 pad (rsp%16==0)
-                        self.buf.mov_rr32(Reg::Rbx, Reg::Rdi);
-                        self.buf.mov_rr(Reg::R12, Reg::Rsi);
-                        self.buf.mov_rr32(Reg::R13, Reg::Rdx);
-                        let is_stderr = self.buf.new_label();
-                        let have_std = self.buf.new_label();
-                        let write_ok = self.buf.new_label();
-                        self.buf.cmp_r_imm32(false, Reg::Rbx, 2);
-                        self.buf.jcc(Cond::E, is_stderr);
-                        self.buf.mov_imm32(Reg::Rcx, (-11i32) as u32); // STD_OUTPUT_HANDLE
-                        self.buf.jmp(have_std);
-                        self.buf.bind(is_stderr);
-                        self.buf.mov_imm32(Reg::Rcx, (-12i32) as u32); // STD_ERROR_HANDLE
-                        self.buf.bind(have_std);
-                        self.emit_win_iat_call(IAT_GET_STD_HANDLE);
-                        // Zero 8-byte `written` slot at [rsp+40] so 64-bit load yields u32 count.
-                        self.buf.mov_imm32(Reg::Rcx, 0);
-                        self.buf.mov_mr_disp32(Reg::Rsp, 40, Reg::Rcx);
-                        self.buf.mov_mr_disp32(Reg::Rsp, 32, Reg::Rcx); // lpOverlapped = NULL
-                        self.buf.mov_rr(Reg::Rcx, Reg::Rax); // hFile
-                        self.buf.mov_rr(Reg::Rdx, Reg::R12); // lpBuffer
-                        self.buf.mov_rr32(Reg::R8, Reg::R13); // nNumberOfBytesToWrite
-                        self.buf.lea_rm_disp32(Reg::R9, Reg::Rsp, 40); // lpNumberOfBytesWritten
-                        self.emit_win_iat_call(IAT_WRITE_FILE);
-                        self.buf.test_rr(false, Reg::Rax, Reg::Rax);
-                        self.buf.jcc(Cond::Ne, write_ok);
-                        self.buf.mov_imm64(Reg::Rax, (-1i64) as u64);
-                        let done = self.buf.new_label();
-                        self.buf.jmp(done);
-                        self.buf.bind(write_ok);
-                        self.buf.mov_rm_disp32(Reg::Rax, Reg::Rsp, 40);
-                        self.buf.bind(done);
-                        self.buf.add_rsp_imm32(56);
-                        self.buf.pop(Reg::R13);
-                        self.buf.pop(Reg::R12);
-                        self.buf.pop(Reg::Rbx);
-                        self.buf.pop(Reg::Rbp);
-                    }
-                    Platform::MacOsArm64 | Platform::LinuxAarch64 => unreachable!(),
-                }
-                self.buf.ret();
-            }
-            "__asm_rt_tcp_read" => {
-                match self.platform {
-                    Platform::LinuxX86_64 => {
-                        self.buf.movsxd(Reg::Rdi, Reg::Rdi);
-                        self.buf.movsxd(Reg::Rdx, Reg::Rdx);
-                        self.buf.mov_imm32(Reg::Rax, 0); // SYS_read
-                        self.buf.syscall();
-                    }
-                    Platform::WindowsX86_64 => {
-                        // recv(rcx=sock, rdx=buf, r8d=len, r9d=0)
-                        self.buf.push(Reg::Rbp);
-                        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
-                        self.buf.sub_rsp_imm32(32);
-                        self.buf.mov_rr32(Reg::R8, Reg::Rdx);
-                        self.buf.mov_rr(Reg::Rdx, Reg::Rsi);
-                        self.buf.mov_rr32(Reg::Rcx, Reg::Rdi);
-                        self.buf.mov_imm32(Reg::R9, 0);
-                        self.emit_win_iat_call(IAT_RECV);
-                        self.buf.movsxd(Reg::Rax, Reg::Rax);
-                        self.buf.add_rsp_imm32(32);
-                        self.buf.pop(Reg::Rbp);
-                    }
-                    Platform::MacOsArm64 | Platform::LinuxAarch64 => unreachable!(),
-                }
-                self.buf.ret();
-            }
-            "__asm_rt_tcp_write" => {
-                match self.platform {
-                    Platform::LinuxX86_64 => {
-                        // sendto(fd, buf, len, MSG_NOSIGNAL=0x4000, NULL, 0) -> SYS_sendto(44)
-                        self.buf.movsxd(Reg::Rdi, Reg::Rdi);
-                        self.buf.movsxd(Reg::Rdx, Reg::Rdx);
-                        self.buf.mov_imm32(Reg::R10, 0x4000);
-                        self.buf.mov_imm32(Reg::R8, 0);
-                        self.buf.mov_imm32(Reg::R9, 0);
-                        self.buf.mov_imm32(Reg::Rax, 44);
-                        self.buf.syscall();
-                    }
-                    Platform::WindowsX86_64 => {
-                        // send(rcx=sock, rdx=buf, r8d=len, r9d=0) — Winsock never raises SIGPIPE.
-                        self.buf.push(Reg::Rbp);
-                        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
-                        self.buf.sub_rsp_imm32(32);
-                        self.buf.mov_rr32(Reg::R8, Reg::Rdx);
-                        self.buf.mov_rr(Reg::Rdx, Reg::Rsi);
-                        self.buf.mov_rr32(Reg::Rcx, Reg::Rdi);
-                        self.buf.mov_imm32(Reg::R9, 0);
-                        self.emit_win_iat_call(IAT_SEND);
-                        self.buf.movsxd(Reg::Rax, Reg::Rax);
-                        self.buf.add_rsp_imm32(32);
-                        self.buf.pop(Reg::Rbp);
-                    }
-                    Platform::MacOsArm64 | Platform::LinuxAarch64 => unreachable!(),
-                }
-                self.buf.ret();
-            }
-            "__asm_rt_os_close" => {
-                match self.platform {
-                    Platform::LinuxX86_64 => {
-                        self.buf.movsxd(Reg::Rdi, Reg::Rdi);
-                        self.buf.mov_imm32(Reg::Rax, 3); // SYS_close
-                        self.buf.syscall();
-                    }
-                    Platform::WindowsX86_64 => {
-                        self.buf.mov_imm32(Reg::Rax, 0);
-                    }
-                    Platform::MacOsArm64 | Platform::LinuxAarch64 => unreachable!(),
-                }
-                self.buf.ret();
-            }
-            "__asm_rt_tcp_close" => {
-                match self.platform {
-                    Platform::LinuxX86_64 => {
-                        self.buf.movsxd(Reg::Rdi, Reg::Rdi);
-                        self.buf.mov_imm32(Reg::Rax, 3); // SYS_close
-                        self.buf.syscall();
-                    }
-                    Platform::WindowsX86_64 => {
-                        self.buf.push(Reg::Rbp);
-                        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
-                        self.buf.sub_rsp_imm32(32);
-                        self.buf.mov_rr32(Reg::Rcx, Reg::Rdi);
-                        self.emit_win_iat_call(IAT_CLOSESOCKET);
-                        self.buf.movsxd(Reg::Rax, Reg::Rax);
-                        self.buf.add_rsp_imm32(32);
-                        self.buf.pop(Reg::Rbp);
-                    }
-                    Platform::MacOsArm64 | Platform::LinuxAarch64 => unreachable!(),
-                }
-                self.buf.ret();
-            }
-            "__asm_rt_tcp_accept" => {
-                match self.platform {
-                    Platform::LinuxX86_64 => {
-                        self.buf.movsxd(Reg::Rdi, Reg::Rdi);
-                        self.buf.mov_imm32(Reg::Rsi, 0);
-                        self.buf.mov_imm32(Reg::Rdx, 0);
-                        self.buf.mov_imm32(Reg::Rax, 43); // SYS_accept
-                        self.buf.syscall();
-                    }
-                    Platform::WindowsX86_64 => {
-                        self.buf.push(Reg::Rbp);
-                        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
-                        self.buf.sub_rsp_imm32(32);
-                        self.buf.mov_rr32(Reg::Rcx, Reg::Rdi);
-                        self.buf.mov_imm32(Reg::Rdx, 0);
-                        self.buf.mov_imm32(Reg::R8, 0);
-                        self.emit_win_iat_call(IAT_ACCEPT);
-                        self.buf.add_rsp_imm32(32);
-                        self.buf.pop(Reg::Rbp);
-                    }
-                    Platform::MacOsArm64 | Platform::LinuxAarch64 => unreachable!(),
-                }
-                self.buf.ret();
-            }
-            "__asm_rt_tcp_listen" => {
-                match self.platform {
-                    Platform::LinuxX86_64 => {
-                        self.buf.push(Reg::Rbp);
-                        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
-                        self.buf.push(Reg::Rbx);
-                        self.buf.push(Reg::R12);
-                        self.buf.sub_rsp_imm32(32); // [rsp+0..16]=sockaddr_in, [rsp+16..24]=one
-                        self.buf.movsxd(Reg::R12, Reg::Rdi); // port
-                        let fail_no_close = self.buf.new_label();
-                        let fail_close = self.buf.new_label();
-                        let bad_port = self.buf.new_label();
-                        // Validate 0 <= port <= 65535; return -EINVAL (-22) if out of range.
-                        self.buf.test_rr(true, Reg::R12, Reg::R12);
-                        self.buf.jcc(Cond::L, bad_port);
-                        self.buf.cmp_r_imm32(true, Reg::R12, 65535);
-                        self.buf.jcc(Cond::G, bad_port);
-                        // 1. socket(AF_INET=2, SOCK_STREAM=1, 0)
-                        self.buf.mov_imm32(Reg::Rdi, 2);
-                        self.buf.mov_imm32(Reg::Rsi, 1);
-                        self.buf.mov_imm32(Reg::Rdx, 0);
-                        self.buf.mov_imm32(Reg::Rax, 41); // SYS_socket
-                        self.buf.syscall();
-                        self.buf.test_rr(true, Reg::Rax, Reg::Rax);
-                        self.buf.jcc(Cond::L, fail_no_close);
-                        self.buf.mov_rr(Reg::Rbx, Reg::Rax); // fd
-                        // 2. setsockopt(fd, SOL_SOCKET=1, SO_REUSEADDR=2, &one, 4)
-                        self.buf.mov_imm32(Reg::Rax, 1);
-                        self.buf.mov_mr_disp32(Reg::Rsp, 16, Reg::Rax);
-                        self.buf.mov_rr(Reg::Rdi, Reg::Rbx);
-                        self.buf.mov_imm32(Reg::Rsi, 1);
-                        self.buf.mov_imm32(Reg::Rdx, 2);
-                        self.buf.lea_rm_disp32(Reg::R10, Reg::Rsp, 16);
-                        self.buf.mov_imm32(Reg::R8, 4);
-                        self.buf.mov_imm32(Reg::Rax, 54); // SYS_setsockopt
-                        self.buf.syscall();
-                        // 3. Build sockaddr_in at [rsp+0..16]: AF_INET(2) | htons(port)<<16 | 127.0.0.1<<32
-                        self.buf.mov_rr(Reg::Rax, Reg::R12);
-                        self.buf.and_u8_mask(Reg::Rax);
-                        self.buf.shl_imm(true, Reg::Rax, 8);
-                        self.buf.mov_rr(Reg::Rcx, Reg::R12);
-                        self.buf.shr_imm(true, Reg::Rcx, 8);
-                        self.buf.and_u8_mask(Reg::Rcx);
-                        self.buf.or_rr(true, Reg::Rax, Reg::Rcx); // htons(port)
-                        self.buf.shl_imm(true, Reg::Rax, 16);
-                        self.buf.mov_imm32(Reg::Rcx, 2); // AF_INET
-                        self.buf.or_rr(true, Reg::Rax, Reg::Rcx);
-                        self.buf.mov_imm64(Reg::Rcx, 0x0100_007Fu64 << 32); // 127.0.0.1
-                        self.buf.or_rr(true, Reg::Rax, Reg::Rcx);
-                        self.buf.mov_mr_disp32(Reg::Rsp, 0, Reg::Rax);
-                        self.buf.mov_imm32(Reg::Rcx, 0);
-                        self.buf.mov_mr_disp32(Reg::Rsp, 8, Reg::Rcx);
-                        // 4. bind(fd, rsp, 16)
-                        self.buf.mov_rr(Reg::Rdi, Reg::Rbx);
-                        self.buf.mov_rr(Reg::Rsi, Reg::Rsp);
-                        self.buf.mov_imm32(Reg::Rdx, 16);
-                        self.buf.mov_imm32(Reg::Rax, 49); // SYS_bind
-                        self.buf.syscall();
-                        self.buf.test_rr(true, Reg::Rax, Reg::Rax);
-                        self.buf.jcc(Cond::L, fail_close);
-                        // 5. listen(fd, 128)
-                        self.buf.mov_rr(Reg::Rdi, Reg::Rbx);
-                        self.buf.mov_imm32(Reg::Rsi, 128);
-                        self.buf.mov_imm32(Reg::Rax, 50); // SYS_listen
-                        self.buf.syscall();
-                        self.buf.test_rr(true, Reg::Rax, Reg::Rax);
-                        self.buf.jcc(Cond::L, fail_close);
-                        self.buf.mov_rr(Reg::Rax, Reg::Rbx);
-                        self.buf.add_rsp_imm32(32);
-                        self.buf.pop(Reg::R12);
-                        self.buf.pop(Reg::Rbx);
-                        self.buf.pop(Reg::Rbp);
-                        self.buf.ret();
-
-                        self.buf.bind(bad_port);
-                        self.buf.mov_imm64(Reg::Rax, (-22i64) as u64); // -EINVAL
-                        self.buf.jmp(fail_no_close);
-
-                        self.buf.bind(fail_close);
-                        self.buf.mov_rr(Reg::R12, Reg::Rax);
-                        self.buf.mov_rr(Reg::Rdi, Reg::Rbx);
-                        self.buf.mov_imm32(Reg::Rax, 3); // SYS_close
-                        self.buf.syscall();
-                        self.buf.mov_rr(Reg::Rax, Reg::R12);
-                        self.buf.bind(fail_no_close);
-                        self.buf.add_rsp_imm32(32);
-                        self.buf.pop(Reg::R12);
-                        self.buf.pop(Reg::Rbx);
-                        self.buf.pop(Reg::Rbp);
-                        self.buf.ret();
-                    }
-                    Platform::WindowsX86_64 => {
-                        // Winsock2: WSAStartup(0x0202) -> socket -> setsockopt(SO_REUSEADDR) -> bind(127.0.0.1:port) -> listen
-                        self.buf.push(Reg::Rbp);
-                        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
-                        self.buf.push(Reg::Rbx);
-                        self.buf.push(Reg::R12);
-                        // 496B (%16==0): [0..32]=shadow, [32..40]=arg5, [48..64]=sockaddr_in, [64..72]=one, [80..496]=WSADATA(416B)
-                        self.buf.sub_rsp_imm32(496);
-                        self.buf.movsxd(Reg::R12, Reg::Rdi); // port
-                        let fail_no_close = self.buf.new_label();
-                        let fail_close = self.buf.new_label();
-                        let bad_port = self.buf.new_label();
-                        self.buf.test_rr(true, Reg::R12, Reg::R12);
-                        self.buf.jcc(Cond::L, bad_port);
-                        self.buf.cmp_r_imm32(true, Reg::R12, 65535);
-                        self.buf.jcc(Cond::G, bad_port);
-                        // 1. WSAStartup(0x0202, &wsaData)
-                        self.buf.mov_imm32(Reg::Rcx, 0x0202);
-                        self.buf.lea_rm_disp32(Reg::Rdx, Reg::Rsp, 80);
-                        self.emit_win_iat_call(IAT_WSA_STARTUP);
-                        self.buf.test_rr(false, Reg::Rax, Reg::Rax);
-                        self.buf.jcc(Cond::Ne, fail_no_close);
-                        // 2. socket(AF_INET=2, SOCK_STREAM=1, IPPROTO_TCP=6)
-                        self.buf.mov_imm32(Reg::Rcx, 2);
-                        self.buf.mov_imm32(Reg::Rdx, 1);
-                        self.buf.mov_imm32(Reg::R8, 6);
-                        self.emit_win_iat_call(IAT_SOCKET);
-                        self.buf.cmp_r_imm32(true, Reg::Rax, -1); // INVALID_SOCKET
-                        self.buf.jcc(Cond::E, fail_no_close);
-                        self.buf.mov_rr(Reg::Rbx, Reg::Rax); // sock
-                        // 3. setsockopt(sock, SOL_SOCKET=0xFFFF, SO_REUSEADDR=4, &one, 4)
-                        self.buf.mov_imm32(Reg::Rax, 1);
-                        self.buf.mov_mr_disp32(Reg::Rsp, 64, Reg::Rax);
-                        self.buf.mov_imm32(Reg::Rax, 4);
-                        self.buf.mov_mr_disp32(Reg::Rsp, 32, Reg::Rax); // arg5: optlen = 4
-                        self.buf.mov_rr(Reg::Rcx, Reg::Rbx);
-                        self.buf.mov_imm32(Reg::Rdx, 0xFFFF);
-                        self.buf.mov_imm32(Reg::R8, 0x0004);
-                        self.buf.lea_rm_disp32(Reg::R9, Reg::Rsp, 64);
-                        self.emit_win_iat_call(IAT_SETSOCKOPT);
-                        // 4. Build sockaddr_in at [rsp+48..64]: AF_INET(2) | htons(port)<<16 | 127.0.0.1<<32
-                        self.buf.mov_rr(Reg::Rax, Reg::R12);
-                        self.buf.and_u8_mask(Reg::Rax);
-                        self.buf.shl_imm(true, Reg::Rax, 8);
-                        self.buf.mov_rr(Reg::Rcx, Reg::R12);
-                        self.buf.shr_imm(true, Reg::Rcx, 8);
-                        self.buf.and_u8_mask(Reg::Rcx);
-                        self.buf.or_rr(true, Reg::Rax, Reg::Rcx);
-                        self.buf.shl_imm(true, Reg::Rax, 16);
-                        self.buf.mov_imm32(Reg::Rcx, 2);
-                        self.buf.or_rr(true, Reg::Rax, Reg::Rcx);
-                        self.buf.mov_imm64(Reg::Rcx, 0x0100_007Fu64 << 32);
-                        self.buf.or_rr(true, Reg::Rax, Reg::Rcx);
-                        self.buf.mov_mr_disp32(Reg::Rsp, 48, Reg::Rax);
-                        self.buf.mov_imm32(Reg::Rcx, 0);
-                        self.buf.mov_mr_disp32(Reg::Rsp, 56, Reg::Rcx);
-                        // 5. bind(sock, &addr, 16)
-                        self.buf.mov_rr(Reg::Rcx, Reg::Rbx);
-                        self.buf.lea_rm_disp32(Reg::Rdx, Reg::Rsp, 48);
-                        self.buf.mov_imm32(Reg::R8, 16);
-                        self.emit_win_iat_call(IAT_BIND);
-                        self.buf.test_rr(false, Reg::Rax, Reg::Rax);
-                        self.buf.jcc(Cond::Ne, fail_close);
-                        // 6. listen(sock, 128)
-                        self.buf.mov_rr(Reg::Rcx, Reg::Rbx);
-                        self.buf.mov_imm32(Reg::Rdx, 128);
-                        self.emit_win_iat_call(IAT_LISTEN);
-                        self.buf.test_rr(false, Reg::Rax, Reg::Rax);
-                        self.buf.jcc(Cond::Ne, fail_close);
-                        self.buf.mov_rr(Reg::Rax, Reg::Rbx);
-                        let done = self.buf.new_label();
-                        self.buf.jmp(done);
-
-                        self.buf.bind(bad_port);
-                        self.buf.mov_imm64(Reg::Rax, (-22i64) as u64);
-                        self.buf.jmp(done);
-
-                        self.buf.bind(fail_close);
-                        self.buf.mov_rr(Reg::Rcx, Reg::Rbx);
-                        self.emit_win_iat_call(IAT_CLOSESOCKET);
-                        self.buf.bind(fail_no_close);
-                        self.buf.mov_imm64(Reg::Rax, (-1i64) as u64);
-                        self.buf.bind(done);
-                        self.buf.add_rsp_imm32(496);
-                        self.buf.pop(Reg::R12);
-                        self.buf.pop(Reg::Rbx);
-                        self.buf.pop(Reg::Rbp);
-                        self.buf.ret();
-                    }
-                    Platform::MacOsArm64 | Platform::LinuxAarch64 => unreachable!(),
-                }
-            }
-            "__asm_rt_tcp_connect" => {
-                match self.platform {
-                    Platform::LinuxX86_64 => {
-                        self.buf.push(Reg::Rbp);
-                        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
-                        self.buf.push(Reg::Rbx);
-                        self.buf.push(Reg::R12);
-                        self.buf.push(Reg::R13);
-                        self.buf.sub_rsp_imm32(24); // [rsp+0..16]=sockaddr_in, rsp%16==0
-                        self.buf.mov_rr32(Reg::R13, Reg::Rdi); // ipv4_be zero-extended
-                        self.buf.mov_rr(Reg::R12, Reg::Rsi); // port
-                        let fail_no_close = self.buf.new_label();
-                        let fail_close = self.buf.new_label();
-                        self.buf.mov_imm32(Reg::Rdi, 2);
-                        self.buf.mov_imm32(Reg::Rsi, 1);
-                        self.buf.mov_imm32(Reg::Rdx, 0);
-                        self.buf.mov_imm32(Reg::Rax, 41); // SYS_socket
-                        self.buf.syscall();
-                        self.buf.test_rr(true, Reg::Rax, Reg::Rax);
-                        self.buf.jcc(Cond::L, fail_no_close);
-                        self.buf.mov_rr(Reg::Rbx, Reg::Rax);
-                        // sockaddr_in: AF_INET(2) | (htons(port) << 16) | (ipv4_be << 32)
-                        self.buf.mov_rr(Reg::Rax, Reg::R12);
-                        self.buf.and_u8_mask(Reg::Rax);
-                        self.buf.shl_imm(true, Reg::Rax, 8);
-                        self.buf.mov_rr(Reg::Rcx, Reg::R12);
-                        self.buf.shr_imm(true, Reg::Rcx, 8);
-                        self.buf.and_u8_mask(Reg::Rcx);
-                        self.buf.or_rr(true, Reg::Rax, Reg::Rcx);
-                        self.buf.shl_imm(true, Reg::Rax, 16);
-                        self.buf.mov_imm32(Reg::Rcx, 2);
-                        self.buf.or_rr(true, Reg::Rax, Reg::Rcx);
-                        self.buf.mov_rr(Reg::Rcx, Reg::R13);
-                        self.buf.shl_imm(true, Reg::Rcx, 32);
-                        self.buf.or_rr(true, Reg::Rax, Reg::Rcx);
-                        self.buf.mov_mr_disp32(Reg::Rsp, 0, Reg::Rax);
-                        self.buf.mov_imm32(Reg::Rcx, 0);
-                        self.buf.mov_mr_disp32(Reg::Rsp, 8, Reg::Rcx);
-                        self.buf.mov_rr(Reg::Rdi, Reg::Rbx);
-                        self.buf.mov_rr(Reg::Rsi, Reg::Rsp);
-                        self.buf.mov_imm32(Reg::Rdx, 16);
-                        self.buf.mov_imm32(Reg::Rax, 42); // SYS_connect
-                        self.buf.syscall();
-                        self.buf.test_rr(true, Reg::Rax, Reg::Rax);
-                        self.buf.jcc(Cond::L, fail_close);
-                        self.buf.mov_rr(Reg::Rax, Reg::Rbx);
-                        self.buf.add_rsp_imm32(24);
-                        self.buf.pop(Reg::R13);
-                        self.buf.pop(Reg::R12);
-                        self.buf.pop(Reg::Rbx);
-                        self.buf.pop(Reg::Rbp);
-                        self.buf.ret();
-
-                        self.buf.bind(fail_close);
-                        self.buf.mov_rr(Reg::R12, Reg::Rax);
-                        self.buf.mov_rr(Reg::Rdi, Reg::Rbx);
-                        self.buf.mov_imm32(Reg::Rax, 3);
-                        self.buf.syscall();
-                        self.buf.mov_rr(Reg::Rax, Reg::R12);
-                        self.buf.bind(fail_no_close);
-                        self.buf.add_rsp_imm32(24);
-                        self.buf.pop(Reg::R13);
-                        self.buf.pop(Reg::R12);
-                        self.buf.pop(Reg::Rbx);
-                        self.buf.pop(Reg::Rbp);
-                        self.buf.ret();
-                    }
-                    Platform::WindowsX86_64 => {
-                        // Winsock2: WSAStartup -> socket -> connect(ipv4_be, port)
-                        self.buf.push(Reg::Rbp);
-                        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
-                        self.buf.push(Reg::Rbx);
-                        self.buf.push(Reg::R12);
-                        self.buf.push(Reg::R13);
-                        // 3 pushes (rsp%16==8) + 488B (%16==8) => rsp%16==0! [48..64]=sockaddr_in, [72..488]=WSADATA
-                        self.buf.sub_rsp_imm32(488);
-                        self.buf.mov_rr32(Reg::R13, Reg::Rdi); // ipv4_be
-                        self.buf.movsxd(Reg::R12, Reg::Rsi); // port
-                        let fail_no_close = self.buf.new_label();
-                        let fail_close = self.buf.new_label();
-                        self.buf.mov_imm32(Reg::Rcx, 0x0202);
-                        self.buf.lea_rm_disp32(Reg::Rdx, Reg::Rsp, 72);
-                        self.emit_win_iat_call(IAT_WSA_STARTUP);
-                        self.buf.test_rr(false, Reg::Rax, Reg::Rax);
-                        self.buf.jcc(Cond::Ne, fail_no_close);
-                        self.buf.mov_imm32(Reg::Rcx, 2);
-                        self.buf.mov_imm32(Reg::Rdx, 1);
-                        self.buf.mov_imm32(Reg::R8, 6);
-                        self.emit_win_iat_call(IAT_SOCKET);
-                        self.buf.cmp_r_imm32(true, Reg::Rax, -1);
-                        self.buf.jcc(Cond::E, fail_no_close);
-                        self.buf.mov_rr(Reg::Rbx, Reg::Rax);
-                        self.buf.mov_rr(Reg::Rax, Reg::R12);
-                        self.buf.and_u8_mask(Reg::Rax);
-                        self.buf.shl_imm(true, Reg::Rax, 8);
-                        self.buf.mov_rr(Reg::Rcx, Reg::R12);
-                        self.buf.shr_imm(true, Reg::Rcx, 8);
-                        self.buf.and_u8_mask(Reg::Rcx);
-                        self.buf.or_rr(true, Reg::Rax, Reg::Rcx);
-                        self.buf.shl_imm(true, Reg::Rax, 16);
-                        self.buf.mov_imm32(Reg::Rcx, 2);
-                        self.buf.or_rr(true, Reg::Rax, Reg::Rcx);
-                        self.buf.mov_rr(Reg::Rcx, Reg::R13);
-                        self.buf.shl_imm(true, Reg::Rcx, 32);
-                        self.buf.or_rr(true, Reg::Rax, Reg::Rcx);
-                        self.buf.mov_mr_disp32(Reg::Rsp, 48, Reg::Rax);
-                        self.buf.mov_imm32(Reg::Rcx, 0);
-                        self.buf.mov_mr_disp32(Reg::Rsp, 56, Reg::Rcx);
-                        self.buf.mov_rr(Reg::Rcx, Reg::Rbx);
-                        self.buf.lea_rm_disp32(Reg::Rdx, Reg::Rsp, 48);
-                        self.buf.mov_imm32(Reg::R8, 16);
-                        self.emit_win_iat_call(IAT_CONNECT);
-                        self.buf.test_rr(false, Reg::Rax, Reg::Rax);
-                        self.buf.jcc(Cond::Ne, fail_close);
-                        self.buf.mov_rr(Reg::Rax, Reg::Rbx);
-                        let done = self.buf.new_label();
-                        self.buf.jmp(done);
-
-                        self.buf.bind(fail_close);
-                        self.buf.mov_rr(Reg::Rcx, Reg::Rbx);
-                        self.emit_win_iat_call(IAT_CLOSESOCKET);
-                        self.buf.bind(fail_no_close);
-                        self.buf.mov_imm64(Reg::Rax, (-1i64) as u64);
-                        self.buf.bind(done);
-                        self.buf.add_rsp_imm32(488);
-                        self.buf.pop(Reg::R13);
-                        self.buf.pop(Reg::R12);
-                        self.buf.pop(Reg::Rbx);
-                        self.buf.pop(Reg::Rbp);
-                        self.buf.ret();
-                    }
-                    Platform::MacOsArm64 | Platform::LinuxAarch64 => unreachable!(),
-                }
-            }
-            "__asm_rt_mem_load64" => {
-                self.buf.movsxd(Reg::Rsi, Reg::Rsi);
-                self.buf.add_rr(Reg::Rdi, Reg::Rsi);
-                self.buf.mov_rm_disp32(Reg::Rax, Reg::Rdi, 0);
-                self.buf.ret();
-            }
-            "__asm_rt_mem_store64" => {
-                self.buf.movsxd(Reg::Rsi, Reg::Rsi);
-                self.buf.add_rr(Reg::Rdi, Reg::Rsi);
-                self.buf.mov_mr_disp32(Reg::Rdi, 0, Reg::Rdx);
-                self.buf.ret();
-            }
-            "__asm_rt_mem_load8" => {
-                self.buf.movsxd(Reg::Rsi, Reg::Rsi);
-                self.buf.movzx_rm8_indexed(Reg::Rax, Reg::Rdi, Reg::Rsi);
-                self.buf.ret();
-            }
-            "__asm_rt_mem_store8" => {
-                self.buf.movsxd(Reg::Rsi, Reg::Rsi);
-                self.buf.mov_mr8_indexed(Reg::Rdi, Reg::Rsi, Reg::Rdx);
-                self.buf.ret();
-            }
-            "__asm_rt_alloc_string" => {
-                self.buf.push(Reg::Rbp);
-                self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
-                self.buf.push(Reg::Rbx);
-                self.buf.sub_rsp_imm32(8); // rsp%16==0
-                self.buf.movsxd(Reg::Rbx, Reg::Rdi);
-                self.buf.lea_rm_disp32(Reg::Rdi, Reg::Rbx, 16);
-                self.buf.call(self.alloc_helper);
-                self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::Rbx);
-                self.buf.mov_rr(Reg::Rcx, Reg::Rbx);
-                self.buf.add_r_imm32(Reg::Rcx, 8);
-                self.buf.mov_imm32(Reg::Rdx, 0);
-                self.buf.mov_mr8_indexed(Reg::Rax, Reg::Rcx, Reg::Rdx);
-                self.buf.add_rsp_imm32(8);
-                self.buf.pop(Reg::Rbx);
-                self.buf.pop(Reg::Rbp);
-                self.buf.ret();
-            }
-            "__asm_rt_alloc_scratch" => {
-                let bump = self.buf.new_label();
-                self.buf.test_rr(true, Reg::R15, Reg::R15);
-                self.buf.jcc(Cond::E, bump);
-                self.buf.mov_rm_disp32(Reg::Rax, Reg::R15, 19 * 8);
-                self.buf.test_rr(true, Reg::Rax, Reg::Rax);
-                self.buf.jcc(Cond::E, bump);
-                self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rax, 0);
-                self.buf.mov_mr_disp32(Reg::R15, 19 * 8, Reg::Rcx);
-                self.buf.ret();
-                self.buf.bind(bump);
-                self.buf.push(Reg::Rbp);
-                self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
-                self.buf.mov_imm32(Reg::Rdi, 2056);
-                self.buf.call(self.alloc_helper);
-                self.buf.mov_imm32(Reg::Rcx, 1);
-                self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::Rcx);
-                self.buf.add_r_imm32(Reg::Rax, 8);
-                self.buf.pop(Reg::Rbp);
-                self.buf.ret();
-            }
-            "__asm_rt_free_scratch" => {
-                let done = self.buf.new_label();
-                self.buf.test_rr(true, Reg::R15, Reg::R15);
-                self.buf.jcc(Cond::E, done);
-                self.buf.mov_rm_disp32(Reg::Rcx, Reg::R15, 19 * 8);
-                self.buf.mov_mr_disp32(Reg::Rdi, 0, Reg::Rcx);
-                self.buf.mov_mr_disp32(Reg::R15, 19 * 8, Reg::Rdi);
-                self.buf.bind(done);
-                self.buf.ret();
-            }
-            _ => {
-                self.errors.push(AsmError::new(
-                    AsmErrorKind::Internal,
-                    format!("unknown internal asm runtime intrinsic `{name}`"),
-                ));
-            }
-        }
-    }
-
-    fn emit_win_iat_call(&mut self, slot: usize) {
+    pub(super) fn emit_win_iat_call(&mut self, slot: usize) {
         if slot >= WIN_IMPORTS.len() {
             self.win_uses_ws2 = true;
         }
@@ -987,15 +721,38 @@ impl<'a> X86Emitter<'a> {
     }
 
     fn emit_entry(&mut self, run: &Run) {
+        if self.host_needs.uses_args && self.platform == Platform::LinuxX86_64 {
+            // Capture raw `(argc, argv)` from initial Linux `_start` stack before modifying `rsp`.
+            self.buf.mov_rm_disp32(Reg::Rbx, Reg::Rsp, 0);
+            self.buf.lea_rm_disp32(Reg::R12, Reg::Rsp, 8);
+        }
         // Align stack to 16 bytes for both Linux `_start` (rsp%16==0) and Win64 entry (rsp%16==8):
         // push rbp; mov rbp, rsp; and rsp, -16 -> guaranteed 16-byte aligned!
         self.buf.push(Reg::Rbp);
         self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
         self.buf.mov_imm64(Reg::Rax, !15u64);
         self.buf.and_rr(true, Reg::Rsp, Reg::Rax);
-        // Initialize global bump-pointer arena registers (r14 = cur, r15 = end; 0 = refill on first alloc).
+        // Initialize global allocator registers (r14 = arena_cur, r15 = rt_state; 0 until first alloc).
         self.buf.mov_imm32(Reg::R14, 0);
         self.buf.mov_imm32(Reg::R15, 0);
+        if self.runtime.core.allocator == AllocatorPolicy::NoHeap
+            && (self.effect_needs.needs_rt_state
+                || self.host_needs.uses_args
+                || self.host_needs.const_count > 0)
+        {
+            // Reserve a zeroed 512-byte stack-backed `rt_state` so `NoHeap` programs with
+            // `panic`/`assert` or test runners never invoke `mmap` or `VirtualAlloc`.
+            self.buf.sub_rsp_imm32(512);
+            self.buf.mov_rr(Reg::R15, Reg::Rsp);
+            self.buf.xor_rr(false, Reg::Rax, Reg::Rax);
+            self.buf.mov_imm32(Reg::Rcx, 0);
+            let zero_loop = self.buf.new_label();
+            self.buf.bind(zero_loop);
+            self.buf.mov_mr_indexed8(Reg::R15, Reg::Rcx, Reg::Rax);
+            self.buf.add_r_imm32(Reg::Rcx, 1);
+            self.buf.cmp_r_imm32(true, Reg::Rcx, 64);
+            self.buf.jcc(Cond::L, zero_loop);
+        }
 
         // On Windows, enable UTF-8 console output (`SetConsoleOutputCP(65001)`).
         if self.platform == Platform::WindowsX86_64 {
@@ -1003,6 +760,10 @@ impl<'a> X86Emitter<'a> {
             self.buf.mov_imm32(Reg::Rcx, 65001);
             self.emit_win_iat_call(IAT_SET_CONSOLE_OUTPUT_CP);
             self.buf.add_rsp_imm32(32);
+        }
+        self.emit_host_entry_init();
+        if self.emit_m7_entry(run) {
+            return;
         }
 
         match run {
@@ -1013,32 +774,46 @@ impl<'a> X86Emitter<'a> {
             Run::Main(Some(main_id)) => {
                 let main_lbl = self.fn_labels[main_id];
                 let ret_ty = self.m.functions[*main_id].ret;
+                let ret_is_ref = emela_lir::repr_of(&self.m.core, ret_ty) == Repr::Ref;
                 self.buf.call(main_lbl);
-                let ok_lbl = self.buf.new_label();
-                self.buf.test_rr(true, Reg::Rdx, Reg::Rdx);
-                self.buf.jcc(Cond::E, ok_lbl);
-                self.emit_uncaught_error_exit();
-                self.buf.bind(ok_lbl);
                 let is_exit_code = matches!(
                     self.m.core.ty(ret_ty),
                     emela_core::Type::Enum(id, _) if self.m.core.enums[*id].name.ends_with("ExitCode")
                 );
                 if is_exit_code {
-                    self.buf.mov_rr(Reg::Rdi, Reg::Rax);
+                    if ret_is_ref {
+                        self.buf.mov_rm_disp32(Reg::Rbx, Reg::Rax, 8);
+                        self.emit_inline_drop(Reg::Rax);
+                    } else {
+                        self.buf.mov_rr(Reg::Rbx, Reg::Rax);
+                    }
                 } else {
-                    self.buf.mov_imm32(Reg::Rdi, 0);
+                    if ret_is_ref {
+                        self.emit_inline_drop(Reg::Rax);
+                    }
+                    let no_state = self.buf.new_label();
+                    self.buf.mov_imm32(Reg::Rbx, 0);
+                    self.buf.test_rr(true, Reg::R15, Reg::R15);
+                    self.buf.jcc(Cond::E, no_state);
+                    self.buf.mov_rm_disp32(
+                        Reg::Rbx,
+                        Reg::R15,
+                        super::RT_STATE_EXIT_CODE_OFF as i32,
+                    );
+                    self.buf.bind(no_state);
                 }
-                self.buf.call(self.exit_helper);
+                self.emit_const_cleanup();
+                self.emit_leak_check_and_exit(Reg::Rbx);
             }
             Run::Tests(tests) => {
                 for (name, fn_id) in tests {
                     let fn_lbl = self.fn_labels[fn_id];
+                    let ret_is_ref =
+                        emela_lir::repr_of(&self.m.core, self.m.functions[*fn_id].ret) == Repr::Ref;
                     self.buf.call(fn_lbl);
-                    let ok_lbl = self.buf.new_label();
-                    self.buf.test_rr(true, Reg::Rdx, Reg::Rdx);
-                    self.buf.jcc(Cond::E, ok_lbl);
-                    self.emit_uncaught_error_exit();
-                    self.buf.bind(ok_lbl);
+                    if ret_is_ref {
+                        self.emit_inline_drop(Reg::Rax);
+                    }
                     let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
                     let line = format!(
                         "\u{1e}emela-test {{\"event\":\"result\",\"name\":\"{escaped}\",\"outcome\":\"ok\"}}\n"
@@ -1050,43 +825,11 @@ impl<'a> X86Emitter<'a> {
                 let done = self.intern_string("\u{1e}emela-test {\"event\":\"done\"}\n");
                 self.buf.lea_rip_label(Reg::Rdi, done);
                 self.buf.call(self.write_stdout_helper);
-                self.buf.mov_imm32(Reg::Rdi, 0);
-                self.buf.call(self.exit_helper);
+                self.buf.mov_imm32(Reg::Rbx, 0);
+                self.emit_const_cleanup();
+                self.emit_leak_check_and_exit(Reg::Rbx);
             }
         }
-    }
-
-    /// Formats an uncaught checked error in `rdx` via `m.error_shows` ("error: <shown>\n") and exits 1.
-    fn emit_uncaught_error_exit(&mut self) {
-        let prefix = self.intern_string("error: ");
-        let nl = self.intern_string("\n");
-        let fallback = self.intern_string("error");
-        self.buf.mov_rr(Reg::Rbx, Reg::Rdx); // save error ref in rbx
-        self.buf.mov_rm_disp32(Reg::R12, Reg::Rbx, 0);
-        self.buf.shr_imm(true, Reg::R12, 32); // r12 = enum_id
-        let print_msg = self.buf.new_label();
-        for &(enum_id, show_fn) in &self.m.error_shows {
-            let next = self.buf.new_label();
-            let raw_id = u32::from(enum_id.into_raw()) as i32;
-            self.buf.cmp_r_imm32(false, Reg::R12, raw_id);
-            self.buf.jcc(Cond::Ne, next);
-            self.buf.mov_rr(Reg::Rdi, Reg::Rbx);
-            let show_lbl = self.fn_labels[&show_fn];
-            self.buf.call(show_lbl);
-            self.buf.jmp(print_msg);
-            self.buf.bind(next);
-        }
-        self.buf.lea_rip_label(Reg::Rax, fallback);
-        self.buf.bind(print_msg);
-        self.buf.mov_rr(Reg::Rbx, Reg::Rax); // save formatted string ptr
-        self.buf.lea_rip_label(Reg::Rdi, prefix);
-        self.buf.call(self.write_stderr_helper);
-        self.buf.mov_rr(Reg::Rdi, Reg::Rbx);
-        self.buf.call(self.write_stderr_helper);
-        self.buf.lea_rip_label(Reg::Rdi, nl);
-        self.buf.call(self.write_stderr_helper);
-        self.buf.mov_imm32(Reg::Rdi, 1);
-        self.buf.call(self.exit_helper);
     }
 
     fn emit_write_helper(&mut self, label: Label, fd: u32) {
@@ -1129,7 +872,11 @@ impl<'a> X86Emitter<'a> {
                 self.buf.add_rsp_imm32(56);
                 self.buf.pop(Reg::Rbx);
             }
-            Platform::MacOsArm64 | Platform::LinuxAarch64 => {
+            Platform::MacOsArm64
+            | Platform::LinuxAarch64
+            | Platform::Stm32G473Rc
+            | Platform::CortexM4Qemu
+            | Platform::Stm32G473RcObj => {
                 unreachable!("x86_64 emitter only handles x86_64 platforms")
             }
         }
@@ -1159,7 +906,11 @@ impl<'a> X86Emitter<'a> {
                 self.buf.mov_rr32(Reg::Rcx, Reg::Rdi);
                 self.emit_win_iat_call(IAT_EXIT_PROCESS);
             }
-            Platform::MacOsArm64 | Platform::LinuxAarch64 => {
+            Platform::MacOsArm64
+            | Platform::LinuxAarch64
+            | Platform::Stm32G473Rc
+            | Platform::CortexM4Qemu
+            | Platform::Stm32G473RcObj => {
                 unreachable!("x86_64 emitter only handles x86_64 platforms")
             }
         }
@@ -1203,88 +954,406 @@ impl<'a> X86Emitter<'a> {
         self.buf.lea_rip_label(Reg::Rdi, arr_msg);
         self.buf.jmp(self.defect_str_helper);
 
-        // _em_alloc(rdi = byte_size) -> rax = 8-byte aligned RW memory
-        // Fast path: 8-instruction zero-syscall bump-pointer allocation from 2 MiB OS chunks
-        // held in global callee-saved registers (r14 = cur, r15 = end; preserved by SysV & Win64 ABIs).
+        // _em_alloc(rdi = byte_size) -> rax = 16-byte aligned RW memory (desc_flags = 0).
+        // Falls straight through into `_em_alloc_rc(rdi = byte_size, rsi = desc_flags)`.
         self.buf.bind(self.alloc_helper);
-        self.buf.add_r_imm32(Reg::Rdi, 7);
-        self.buf.and_r_imm8(true, Reg::Rdi, -8);
-        let alloc_non_zero = self.buf.new_label();
-        self.buf.test_rr(true, Reg::Rdi, Reg::Rdi);
-        self.buf.jcc(Cond::Ne, alloc_non_zero);
-        self.buf.mov_imm32(Reg::Rdi, 8);
-        self.buf.bind(alloc_non_zero);
-        self.buf.mov_rr(Reg::Rax, Reg::R14); // result = cur
-        self.buf.mov_rr(Reg::Rcx, Reg::R14);
-        self.buf.add_rr(Reg::Rcx, Reg::Rdi); // next = cur + aligned_size
-        let alloc_slow = self.buf.new_label();
-        self.buf.cmp_rr(Reg::Rcx, Reg::R15);
-        self.buf.jcc(Cond::A, alloc_slow); // unsigned > -> refill chunk
-        self.buf.mov_rr(Reg::R14, Reg::Rcx);
-        self.buf.ret();
+        self.buf.mov_imm32(Reg::Rsi, 0);
 
-        // Slow path: allocate max(aligned_size + 256, 2 MiB) chunk via OS mmap / VirtualAlloc.
-        // Final 256 bytes at `[r15 + 0..248]` hold the 32-slot LIFO free-list table:
-        // slots 0..12 = 1..=12-word objects & List cons (slot 1),
-        // slots 12..32 = 20 power-of-2 Array slab classes (cap = 2^1..2^20 words).
-        self.buf.bind(alloc_slow);
-        self.buf.push(Reg::Rbp);
-        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
-        self.buf.push(Reg::Rbx);
-        self.buf.push(Reg::R12); // 2 callee-saved -> rsp%16==0
-        self.buf.mov_rr(Reg::Rbx, Reg::Rdi); // rbx = aligned_size
-        self.buf.mov_rr(Reg::Rcx, Reg::Rbx);
-        self.buf.add_r_imm32(Reg::Rcx, 256); // room for 256-byte free-list table at chunk tail
-        self.buf.mov_imm32(Reg::R12, 0x20_0000); // 2 MiB default chunk
-        let alloc_chunk_ok = self.buf.new_label();
-        self.buf.cmp_rr(Reg::Rcx, Reg::R12);
-        self.buf.jcc(Cond::Be, alloc_chunk_ok);
-        self.buf.mov_rr(Reg::R12, Reg::Rcx);
-        self.buf.bind(alloc_chunk_ok);
-        match self.platform {
-            Platform::LinuxX86_64 => {
-                // mmap(0, chunk_size, PROT_READ|PROT_WRITE=3, MAP_PRIVATE|MAP_ANON=0x22, -1, 0)
-                self.buf.mov_rr(Reg::Rsi, Reg::R12); // len
-                self.buf.mov_imm32(Reg::Rdi, 0); // addr = NULL
-                self.buf.mov_imm32(Reg::Rdx, 3); // PROT_READ | PROT_WRITE
-                self.buf.mov_imm32(Reg::R10, 0x22); // MAP_PRIVATE | MAP_ANONYMOUS
-                self.buf.mov_imm64(Reg::R8, u64::MAX); // fd = -1
-                self.buf.mov_imm32(Reg::R9, 0); // offset = 0
-                self.buf.mov_imm32(Reg::Rax, 9); // SYS_mmap
-                self.buf.syscall();
+        match self.runtime.core.allocator {
+            AllocatorPolicy::NoHeap => {
+                let no_heap_msg = self.intern_string("out of memory: runtime allocator is none");
+                self.buf.bind(self.alloc_rc_helper);
+                self.buf.lea_rip_label(Reg::Rdi, no_heap_msg);
+                self.buf.jmp(self.defect_str_helper);
+                self.buf.bind(self.free_helper);
+                self.buf.ret();
             }
-            Platform::WindowsX86_64 => {
-                self.buf.sub_rsp_imm32(32);
-                self.buf.mov_rr(Reg::Rdx, Reg::R12); // dwSize
-                self.buf.mov_imm32(Reg::Rcx, 0); // lpAddress = NULL
-                self.buf.mov_imm32(Reg::R8, 0x3000); // MEM_COMMIT | MEM_RESERVE
-                self.buf.mov_imm32(Reg::R9, 0x04); // PAGE_READWRITE
-                self.emit_win_iat_call(IAT_VIRTUAL_ALLOC);
-                self.buf.add_rsp_imm32(32);
-            }
-            Platform::MacOsArm64 | Platform::LinuxAarch64 => {
-                unreachable!("x86_64 emitter only handles x86_64 platforms")
+            AllocatorPolicy::FixedPoolRc { .. } | AllocatorPolicy::PerceusRc => {
+                let is_fixed_pool = matches!(
+                    self.runtime.core.allocator,
+                    AllocatorPolicy::FixedPoolRc { .. }
+                );
+                let slab_bytes = self.slab_chunk_bytes();
+                let oom_fixed_pool = self.buf.new_label();
+
+                // _em_alloc_rc(rdi = byte_size, rsi = desc_flags) -> rax = 16-byte aligned payload ptr
+                // with initialized negative-offset header `[rax - 16] = { rc: u32 = 1, aux: u32 = 0, desc: u64 }`.
+                // Preserves rbx, rbp, r12, r13; updates r14 (arena_cur) and r15 (rt_state).
+                self.buf.bind(self.alloc_rc_helper);
+                let alloc_min_ok = self.buf.new_label();
+                self.buf.cmp_r_imm32(true, Reg::Rdi, 16);
+                self.buf.jcc(Cond::Ae, alloc_min_ok);
+                self.buf.mov_imm32(Reg::Rdi, 16);
+                self.buf.bind(alloc_min_ok);
+                self.buf.mov_rr(Reg::R9, Reg::Rdi);
+                self.buf.add_r_imm32_sized(true, Reg::R9, 31);
+                self.buf.and_r_imm8(true, Reg::R9, -16); // r9 = total = align16(16 + max(size, 16))
+
+                let alloc_huge = self.buf.new_label();
+                let alloc_large_bin = self.buf.new_label();
+                let alloc_have_bin = self.buf.new_label();
+                let alloc_bump = self.buf.new_label();
+                let alloc_refill = self.buf.new_label();
+                let alloc_init = self.buf.new_label();
+
+                self.buf.mov_imm32(Reg::Rax, 0x10_0000); // 1 MiB
+                self.buf.cmp_rr(Reg::R9, Reg::Rax);
+                self.buf.jcc(Cond::A, alloc_huge);
+
+                self.buf.cmp_r_imm32(true, Reg::R9, 272);
+                self.buf.jcc(Cond::A, alloc_large_bin);
+                // Small bin 0..=15: exact 16-byte increments 32..=272.
+                self.buf.mov_rr(Reg::R10, Reg::R9);
+                self.buf.shr_imm(true, Reg::R10, 4);
+                self.buf.sub_r_imm32_sized(true, Reg::R10, 2); // r10 = bin_idx
+                self.buf.mov_rr(Reg::R11, Reg::R9); // r11 = block_size
+                self.buf.jmp(alloc_have_bin);
+
+                // Power-of-2 bin 16..=27: 512 B .. 1 MiB.
+                self.buf.bind(alloc_large_bin);
+                self.buf.mov_rr(Reg::Rcx, Reg::R9);
+                self.buf.sub_r_imm32_sized(true, Reg::Rcx, 1);
+                self.buf.bsr_rr(Reg::Rcx, Reg::Rcx);
+                self.buf.add_r_imm32_sized(true, Reg::Rcx, 1); // pow = bsr(total - 1) + 1 in 9..=20
+                self.buf.mov_rr(Reg::R10, Reg::Rcx);
+                self.buf.add_r_imm32_sized(true, Reg::R10, 7); // bin_idx = pow + 7
+                self.buf.mov_imm32(Reg::R11, 1);
+                self.buf.shl_cl(true, Reg::R11); // block_size = 1 << pow
+
+                self.buf.bind(alloc_have_bin);
+                self.buf.test_rr(true, Reg::R15, Reg::R15);
+                self.buf.jcc(Cond::E, alloc_refill);
+                // Try LIFO free-list bin pop first.
+                self.buf
+                    .lea_rm_disp32(Reg::Rcx, Reg::R15, super::RT_STATE_BINS_OFF as i32);
+                self.buf.mov_rm_indexed8(Reg::Rdx, Reg::Rcx, Reg::R10); // head
+                self.buf.test_rr(true, Reg::Rdx, Reg::Rdx);
+                self.buf.jcc(Cond::E, alloc_bump);
+                self.buf.mov_rm_disp32(Reg::R8, Reg::Rdx, 0); // next
+                self.buf.mov_mr_indexed8(Reg::Rcx, Reg::R10, Reg::R8);
+                self.buf.mov_rr(Reg::Rcx, Reg::Rdx); // raw = head
+                self.buf.jmp(alloc_init);
+
+                // Try bump from current slab.
+                self.buf.bind(alloc_bump);
+                self.buf.mov_rr(Reg::Rcx, Reg::R14); // raw = arena_cur
+                self.buf.mov_rr(Reg::Rdx, Reg::R14);
+                self.buf.add_rr(Reg::Rdx, Reg::R11); // next_cur
+                self.buf.mov_rm_disp32(Reg::R8, Reg::R15, 0); // arena_end
+                self.buf.cmp_rr(Reg::Rdx, Reg::R8);
+                self.buf.jcc(Cond::A, alloc_refill);
+                self.buf.mov_rr(Reg::R14, Reg::Rdx);
+
+                self.buf.bind(alloc_init);
+                self.buf.mov_imm32(Reg::Rdx, 1);
+                self.buf.mov_mr_disp32(Reg::Rcx, 0, Reg::Rdx); // rc = 1, aux = 0
+                self.buf
+                    .shl_imm(true, Reg::R10, super::DESC_BIN_SHIFT as u8);
+                self.buf.or_rr(true, Reg::R10, Reg::Rsi);
+                self.buf.mov_mr_disp32(Reg::Rcx, 8, Reg::R10);
+                self.buf
+                    .mov_rm_disp32(Reg::R8, Reg::R15, super::RT_STATE_LIVE_OFF as i32);
+                self.buf.add_r_imm32_sized(true, Reg::R8, 1);
+                self.buf
+                    .mov_mr_disp32(Reg::R15, super::RT_STATE_LIVE_OFF as i32, Reg::R8);
+                self.buf.lea_rm_disp32(Reg::Rax, Reg::Rcx, 16);
+                self.buf.ret();
+
+                // Slow path: refill OS slab (first chunk reserves initial 4 KiB as zeroed rt_state).
+                self.buf.bind(alloc_refill);
+                if is_fixed_pool {
+                    self.buf.test_rr(true, Reg::R15, Reg::R15);
+                    self.buf.jcc(Cond::Ne, oom_fixed_pool);
+                }
+                self.buf.push(Reg::Rbp);
+                self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+                self.buf.push(Reg::Rbx);
+                self.buf.push(Reg::R12);
+                self.buf.push(Reg::R13);
+                self.buf.sub_rsp_imm32(8); // 3 regs(24) + 8 = 32 -> rsp%16==0
+                self.buf.mov_rr(Reg::Rbx, Reg::R10); // bin_idx
+                self.buf.mov_rr(Reg::R12, Reg::R11); // block_size
+                self.buf.mov_rr(Reg::R13, Reg::Rsi); // desc_flags
+                self.emit_os_mmap_imm(slab_bytes);
+                let refill_has_state = self.buf.new_label();
+                let refill_done_raw = self.buf.new_label();
+                let refill_oom = self.buf.new_label();
+                self.buf.test_rr(true, Reg::R15, Reg::R15);
+                self.buf.jcc(Cond::Ne, refill_has_state);
+                self.buf.mov_rr(Reg::R15, Reg::Rax); // rt_state = base
+                self.buf
+                    .lea_rm_disp32(Reg::Rcx, Reg::Rax, super::RT_STATE_INIT_SKIP as i32);
+                self.buf.jmp(refill_done_raw);
+                self.buf.bind(refill_has_state);
+                self.buf.mov_rr(Reg::Rcx, Reg::Rax);
+                self.buf.bind(refill_done_raw);
+                self.buf.mov_rr(Reg::R14, Reg::Rcx);
+                self.buf.add_rr(Reg::R14, Reg::R12); // arena_cur = raw + block_size
+                self.buf
+                    .lea_rm_disp32(Reg::Rdx, Reg::Rax, slab_bytes as i32);
+                self.buf.mov_mr_disp32(Reg::R15, 0, Reg::Rdx); // arena_end = base + slab_bytes
+                if is_fixed_pool {
+                    self.buf.cmp_rr(Reg::R14, Reg::Rdx);
+                    self.buf.jcc(Cond::A, refill_oom);
+                }
+                self.buf.mov_imm32(Reg::Rdx, 1);
+                self.buf.mov_mr_disp32(Reg::Rcx, 0, Reg::Rdx);
+                self.buf
+                    .shl_imm(true, Reg::Rbx, super::DESC_BIN_SHIFT as u8);
+                self.buf.or_rr(true, Reg::Rbx, Reg::R13);
+                self.buf.mov_mr_disp32(Reg::Rcx, 8, Reg::Rbx);
+                self.buf
+                    .mov_rm_disp32(Reg::R8, Reg::R15, super::RT_STATE_LIVE_OFF as i32);
+                self.buf.add_r_imm32_sized(true, Reg::R8, 1);
+                self.buf
+                    .mov_mr_disp32(Reg::R15, super::RT_STATE_LIVE_OFF as i32, Reg::R8);
+                self.buf.lea_rm_disp32(Reg::Rax, Reg::Rcx, 16);
+                self.buf.add_rsp_imm32(8);
+                self.buf.pop(Reg::R13);
+                self.buf.pop(Reg::R12);
+                self.buf.pop(Reg::Rbx);
+                self.buf.pop(Reg::Rbp);
+                self.buf.ret();
+                if is_fixed_pool {
+                    self.buf.bind(refill_oom);
+                    self.buf.add_rsp_imm32(8);
+                    self.buf.pop(Reg::R13);
+                    self.buf.pop(Reg::R12);
+                    self.buf.pop(Reg::Rbx);
+                    self.buf.pop(Reg::Rbp);
+                    self.buf.jmp(oom_fixed_pool);
+                }
+
+                // Huge OS-mapped path (`total > 1 MiB`, `bin_idx = 63`).
+                self.buf.bind(alloc_huge);
+                if is_fixed_pool {
+                    let fixed_oom_msg =
+                        self.intern_string("out of memory: fixed pool limit exceeded");
+                    self.buf.bind(oom_fixed_pool);
+                    self.buf.lea_rip_label(Reg::Rdi, fixed_oom_msg);
+                    self.buf.jmp(self.defect_str_helper);
+                } else {
+                    self.buf.push(Reg::Rbp);
+                    self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+                    self.buf.push(Reg::Rbx);
+                    self.buf.push(Reg::R12);
+                    self.buf.push(Reg::R13);
+                    self.buf.sub_rsp_imm32(8); // 3 regs(24) + 8 = 32 -> rsp%16==0
+                    self.buf.mov_rr(Reg::Rbx, Reg::Rdi); // payload_bytes
+                    self.buf.mov_rr(Reg::R12, Reg::Rsi); // desc_flags
+                    let huge_has_state = self.buf.new_label();
+                    self.buf.test_rr(true, Reg::R15, Reg::R15);
+                    self.buf.jcc(Cond::Ne, huge_has_state);
+                    self.emit_os_mmap_imm(slab_bytes);
+                    self.buf.mov_rr(Reg::R15, Reg::Rax);
+                    self.buf
+                        .lea_rm_disp32(Reg::R14, Reg::Rax, super::RT_STATE_INIT_SKIP as i32);
+                    self.buf
+                        .lea_rm_disp32(Reg::Rdx, Reg::Rax, slab_bytes as i32);
+                    self.buf.mov_mr_disp32(Reg::R15, 0, Reg::Rdx);
+                    self.buf.bind(huge_has_state);
+                    // chunk_size = align_up(32 + payload_bytes, 65536)
+                    self.buf.lea_rm_disp32(Reg::R13, Reg::Rbx, 32);
+                    self.buf.mov_imm64(Reg::Rax, 65535);
+                    self.buf.add_rr(Reg::R13, Reg::Rax);
+                    self.buf.mov_imm64(Reg::Rax, !0xFFFFu64);
+                    self.buf.and_rr(true, Reg::R13, Reg::Rax);
+                    self.emit_os_mmap_reg(Reg::R13);
+                    self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::R13); // chunk_size
+                    self.buf.mov_imm32(Reg::Rdx, 0);
+                    self.buf.mov_mr_disp32(Reg::Rax, 8, Reg::Rdx);
+                    self.buf.mov_imm32(Reg::Rdx, 1);
+                    self.buf.mov_mr_disp32(Reg::Rax, 16, Reg::Rdx); // rc = 1, aux = 0
+                    self.buf
+                        .mov_imm64(Reg::Rcx, super::DESC_BIN_HUGE << super::DESC_BIN_SHIFT);
+                    self.buf.or_rr(true, Reg::Rcx, Reg::R12);
+                    self.buf.mov_mr_disp32(Reg::Rax, 24, Reg::Rcx); // desc
+                    self.buf
+                        .mov_rm_disp32(Reg::R8, Reg::R15, super::RT_STATE_LIVE_OFF as i32);
+                    self.buf.add_r_imm32_sized(true, Reg::R8, 1);
+                    self.buf
+                        .mov_mr_disp32(Reg::R15, super::RT_STATE_LIVE_OFF as i32, Reg::R8);
+                    self.buf.lea_rm_disp32(Reg::Rax, Reg::Rax, 32);
+                    self.buf.add_rsp_imm32(8);
+                    self.buf.pop(Reg::R13);
+                    self.buf.pop(Reg::R12);
+                    self.buf.pop(Reg::Rbx);
+                    self.buf.pop(Reg::Rbp);
+                    self.buf.ret();
+                }
+
+                // _em_free(rdi = obj_ptr whose rc just reached 0).
+                // Strictly iterative intrusive worklist using `[cur - 16]` as next pointer.
+                // Preserves rbx, rbp, r12, r13, r14, r15.
+                // Slots: [rbp-32]=ext_desc_ptr, [rbp-40]=n_words, [rbp-48]=word_idx, [rbp-56]=mask, [rbp-64]=base_slot.
+                self.buf.bind(self.free_helper);
+                self.buf.push(Reg::Rbp);
+                self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+                self.buf.push(Reg::Rbx);
+                self.buf.push(Reg::R12);
+                self.buf.push(Reg::R13);
+                self.buf.sub_rsp_imm32(40); // 3 regs(24) + 40 = 64 -> rsp%16==0
+                self.buf.mov_rr(Reg::Rbx, Reg::Rdi); // worklist = obj
+                self.buf.mov_imm32(Reg::Rax, 0);
+                self.buf.mov_mr_disp32(Reg::Rbx, -16, Reg::Rax); // next = NULL
+
+                let fr_outer = self.buf.new_label();
+                let fr_done = self.buf.new_label();
+                let fr_not_arr = self.buf.new_label();
+                let fr_arr_lp = self.buf.new_label();
+                let fr_reclaim = self.buf.new_label();
+                let fr_inline = self.buf.new_label();
+                let fr_ext_outer = self.buf.new_label();
+                let fr_ext_inner = self.buf.new_label();
+                let fr_ext_next = self.buf.new_label();
+                let fr_inl_lp = self.buf.new_label();
+                let fr_huge = self.buf.new_label();
+
+                self.buf.bind(fr_outer);
+                self.buf.test_rr(true, Reg::Rbx, Reg::Rbx);
+                self.buf.jcc(Cond::E, fr_done);
+                self.buf.mov_rr(Reg::R12, Reg::Rbx); // cur
+                self.buf.mov_rm_disp32(Reg::Rbx, Reg::R12, -16); // worklist = cur->next
+                // live_count--
+                self.buf
+                    .mov_rm_disp32(Reg::Rax, Reg::R15, super::RT_STATE_LIVE_OFF as i32);
+                self.buf.sub_r_imm32_sized(true, Reg::Rax, 1);
+                self.buf
+                    .mov_mr_disp32(Reg::R15, super::RT_STATE_LIVE_OFF as i32, Reg::Rax);
+                self.buf.mov_rm_disp32(Reg::R13, Reg::R12, -8); // desc
+                self.emit_m7_free_evidence_check(Reg::R12, Reg::Rbx, fr_reclaim);
+
+                // Check bit 63 (is_ref_array).
+                self.buf.mov_rr(Reg::Rax, Reg::R13);
+                self.buf.shr_imm(true, Reg::Rax, 63);
+                self.buf.test_rr(true, Reg::Rax, Reg::Rax);
+                self.buf.jcc(Cond::E, fr_not_arr);
+                self.buf.mov_rm_disp32(Reg::R8, Reg::R12, 0); // len
+                self.buf.mov_imm32(Reg::Rcx, 1);
+                self.buf.bind(fr_arr_lp);
+                self.buf.cmp_rr(Reg::Rcx, Reg::R8);
+                self.buf.jcc(Cond::G, fr_reclaim);
+                self.buf.mov_rr(Reg::Rsi, Reg::R12);
+                self.buf.mov_rm_indexed8(Reg::Rdi, Reg::Rsi, Reg::Rcx); // child
+                self.emit_free_push_child(Reg::Rdi, Reg::Rbx);
+                self.buf.add_r_imm32_sized(true, Reg::Rcx, 1);
+                self.buf.jmp(fr_arr_lp);
+
+                // Check bit 62 (is_ext_desc).
+                self.buf.bind(fr_not_arr);
+                self.buf.mov_rr(Reg::Rax, Reg::R13);
+                self.buf.shr_imm(true, Reg::Rax, 62);
+                self.buf.and_r_imm8(true, Reg::Rax, 1);
+                self.buf.test_rr(true, Reg::Rax, Reg::Rax);
+                self.buf.jcc(Cond::E, fr_inline);
+                self.buf.mov_imm64(Reg::Rax, super::DESC_MASK_BITS);
+                self.buf.and_rr(true, Reg::Rax, Reg::R13);
+                self.buf.mov_mr_disp32(Reg::Rbp, -32, Reg::Rax); // ext_desc_ptr
+                self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rax, 0);
+                self.buf.mov_mr_disp32(Reg::Rbp, -40, Reg::Rcx); // n_words
+                self.buf.mov_imm32(Reg::Rcx, 0);
+                self.buf.mov_mr_disp32(Reg::Rbp, -48, Reg::Rcx); // word_idx = 0
+                self.buf.bind(fr_ext_outer);
+                self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbp, -48);
+                self.buf.mov_rm_disp32(Reg::Rdx, Reg::Rbp, -40);
+                self.buf.cmp_rr(Reg::Rcx, Reg::Rdx);
+                self.buf.jcc(Cond::Ae, fr_reclaim);
+                self.buf.mov_rm_disp32(Reg::Rsi, Reg::Rbp, -32);
+                self.buf.lea_rm_disp32(Reg::Rsi, Reg::Rsi, 8);
+                self.buf.mov_rm_indexed8(Reg::Rax, Reg::Rsi, Reg::Rcx); // mask
+                self.buf.mov_mr_disp32(Reg::Rbp, -56, Reg::Rax);
+                self.buf.shl_imm(true, Reg::Rcx, 6);
+                self.buf.mov_mr_disp32(Reg::Rbp, -64, Reg::Rcx); // base_slot
+                self.buf.bind(fr_ext_inner);
+                self.buf.mov_rm_disp32(Reg::Rax, Reg::Rbp, -56);
+                self.buf.test_rr(true, Reg::Rax, Reg::Rax);
+                self.buf.jcc(Cond::E, fr_ext_next);
+                self.buf.bsf_rr(Reg::Rcx, Reg::Rax); // bit
+                self.buf.mov_rr(Reg::Rdx, Reg::Rax);
+                self.buf.sub_r_imm32_sized(true, Reg::Rdx, 1);
+                self.buf.and_rr(true, Reg::Rax, Reg::Rdx);
+                self.buf.mov_mr_disp32(Reg::Rbp, -56, Reg::Rax);
+                self.buf.mov_rm_disp32(Reg::Rdx, Reg::Rbp, -64);
+                self.buf.add_rr(Reg::Rcx, Reg::Rdx); // slot
+                self.buf.mov_rr(Reg::Rsi, Reg::R12);
+                self.buf.mov_rm_indexed8(Reg::Rdi, Reg::Rsi, Reg::Rcx);
+                self.emit_free_push_child(Reg::Rdi, Reg::Rbx);
+                self.buf.jmp(fr_ext_inner);
+                self.buf.bind(fr_ext_next);
+                self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbp, -48);
+                self.buf.add_r_imm32_sized(true, Reg::Rcx, 1);
+                self.buf.mov_mr_disp32(Reg::Rbp, -48, Reg::Rcx);
+                self.buf.jmp(fr_ext_outer);
+
+                // Inline 56-bit ref-mask.
+                self.buf.bind(fr_inline);
+                self.buf.mov_imm64(Reg::Rax, super::DESC_MASK_BITS);
+                self.buf.and_rr(true, Reg::Rax, Reg::R13);
+                self.buf.bind(fr_inl_lp);
+                self.buf.test_rr(true, Reg::Rax, Reg::Rax);
+                self.buf.jcc(Cond::E, fr_reclaim);
+                self.buf.bsf_rr(Reg::Rcx, Reg::Rax); // slot
+                self.buf.mov_rr(Reg::Rdx, Reg::Rax);
+                self.buf.sub_r_imm32_sized(true, Reg::Rdx, 1);
+                self.buf.and_rr(true, Reg::Rax, Reg::Rdx);
+                self.buf.mov_rr(Reg::Rsi, Reg::R12);
+                self.buf.mov_rm_indexed8(Reg::Rdi, Reg::Rsi, Reg::Rcx);
+                self.emit_free_push_child(Reg::Rdi, Reg::Rbx);
+                self.buf.jmp(fr_inl_lp);
+
+                // Reclaim block (`bin = (desc >> 56) & 0x3F`).
+                self.buf.bind(fr_reclaim);
+                self.buf.mov_rr(Reg::Rcx, Reg::R13);
+                self.buf
+                    .shr_imm(true, Reg::Rcx, super::DESC_BIN_SHIFT as u8);
+                self.buf.and_r_imm8(true, Reg::Rcx, 0x3F);
+                self.buf
+                    .cmp_r_imm32(true, Reg::Rcx, super::DESC_BIN_HUGE as i32);
+                self.buf.jcc(Cond::E, fr_huge);
+                self.buf.lea_rm_disp32(Reg::Rdx, Reg::R12, -16); // raw
+                self.buf
+                    .lea_rm_disp32(Reg::Rsi, Reg::R15, super::RT_STATE_BINS_OFF as i32);
+                self.buf.mov_rm_indexed8(Reg::R8, Reg::Rsi, Reg::Rcx); // old head
+                self.buf.mov_mr_disp32(Reg::Rdx, 0, Reg::R8);
+                self.buf.mov_mr_indexed8(Reg::Rsi, Reg::Rcx, Reg::Rdx);
+                self.buf.jmp(fr_outer);
+
+                // Huge allocation: munmap(cur - 32, [cur - 32]) / VirtualFree(cur - 32, 0, MEM_RELEASE).
+                self.buf.bind(fr_huge);
+                self.buf.lea_rm_disp32(Reg::Rdi, Reg::R12, -32);
+                match self.platform {
+                    Platform::LinuxX86_64 => {
+                        self.buf.mov_rm_disp32(Reg::Rsi, Reg::Rdi, 0);
+                        self.buf.mov_imm32(Reg::Rax, 11); // SYS_munmap
+                        self.buf.syscall();
+                    }
+                    Platform::WindowsX86_64 => {
+                        self.buf.sub_rsp_imm32(32);
+                        self.buf.mov_rr(Reg::Rcx, Reg::Rdi); // lpAddress
+                        self.buf.mov_imm32(Reg::Rdx, 0); // dwSize = 0
+                        self.buf.mov_imm32(Reg::R8, 0x8000); // MEM_RELEASE
+                        self.emit_win_iat_call(IAT_VIRTUAL_FREE);
+                        self.buf.add_rsp_imm32(32);
+                    }
+                    Platform::MacOsArm64
+                    | Platform::LinuxAarch64
+                    | Platform::Stm32G473Rc
+                    | Platform::CortexM4Qemu
+                    | Platform::Stm32G473RcObj => {
+                        unreachable!("x86_64 emitter only handles x86_64 platforms")
+                    }
+                }
+                self.buf.jmp(fr_outer);
+
+                self.buf.bind(fr_done);
+                self.buf.add_rsp_imm32(40);
+                self.buf.pop(Reg::R13);
+                self.buf.pop(Reg::R12);
+                self.buf.pop(Reg::Rbx);
+                self.buf.pop(Reg::Rbp);
+                self.buf.ret();
             }
         }
-        // rax = chunk base; update arena_cur (r14) and arena_end (r15 = raw_end - 256)
-        self.buf.mov_rr(Reg::R14, Reg::Rax);
-        self.buf.add_rr(Reg::R14, Reg::Rbx);
-        self.buf.mov_rr(Reg::Rcx, Reg::Rax);
-        self.buf.add_rr(Reg::Rcx, Reg::R12);
-        self.buf.sub_r_imm32(Reg::Rcx, 256); // new_end (OS-zeroed free-list table!)
-        let fl_copy_done = self.buf.new_label();
-        self.buf.test_rr(true, Reg::R15, Reg::R15);
-        self.buf.jcc(Cond::E, fl_copy_done);
-        for slot in 0..32i32 {
-            self.buf.mov_rm_disp32(Reg::Rdx, Reg::R15, slot * 8);
-            self.buf.mov_mr_disp32(Reg::Rcx, slot * 8, Reg::Rdx);
-        }
-        self.buf.bind(fl_copy_done);
-        self.buf.mov_rr(Reg::R15, Reg::Rcx);
-        self.buf.pop(Reg::R12);
-        self.buf.pop(Reg::Rbx);
-        self.buf.pop(Reg::Rbp);
-        self.buf.ret();
 
         // _em_uint_to_str(rdi = unsigned u64) / _em_int_to_str(rdi = signed i64) -> rax = string_obj_ptr
         let fmt_int_common = self.buf.new_label();
@@ -1363,23 +1432,13 @@ impl<'a> X86Emitter<'a> {
         self.buf.add_r_imm32_sized(true, Reg::R11, 1);
         self.buf.bind(no_minus);
 
-        // Inline 32-byte bump allocation (max 64-bit int string = 20 bytes + 8B len + 1B NUL <= 32B).
-        self.buf.mov_rr(Reg::Rax, Reg::R14);
-        self.buf.lea_rm_disp32(Reg::Rcx, Reg::R14, 32);
-        let fmt_alloc_slow = self.buf.new_label();
-        let fmt_alloc_ok = self.buf.new_label();
-        self.buf.cmp_rr(Reg::Rcx, Reg::R15);
-        self.buf.jcc(Cond::A, fmt_alloc_slow);
-        self.buf.mov_rr(Reg::R14, Reg::Rcx);
-        self.buf.jmp(fmt_alloc_ok);
-        self.buf.bind(fmt_alloc_slow);
+        // Allocate 32-byte RC string object via `_em_alloc` (uses LIFO bin 1 / slab).
         self.buf.mov_mr_disp32(Reg::Rsp, 48, Reg::R9);
         self.buf.mov_mr_disp32(Reg::Rsp, 56, Reg::R11);
         self.buf.mov_imm32(Reg::Rdi, 32);
         self.buf.call(self.alloc_helper);
         self.buf.mov_rm_disp32(Reg::R9, Reg::Rsp, 48);
         self.buf.mov_rm_disp32(Reg::R11, Reg::Rsp, 56);
-        self.buf.bind(fmt_alloc_ok);
 
         // Store len and unrolled 24-byte copy (zero loop, includes trailing NUL!).
         self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::R11);
@@ -1550,11 +1609,8 @@ impl<'a> X86Emitter<'a> {
         self.buf.pop(Reg::Rbp);
         self.buf.ret();
 
-        // Static rodata Option::None object ([rc = 0u64 (immortal), tag = 1u64])
-        let mut none_blob = Vec::with_capacity(16);
-        none_blob.extend_from_slice(&0u64.to_le_bytes());
-        none_blob.extend_from_slice(&1u64.to_le_bytes());
-        let option_none = self.buf.add_rodata(none_blob);
+        // Static rodata Option::None object (16-byte zeroed RC header, payload [tag = 1u64])
+        let option_none = self.intern_static_ctor(1);
 
         // _em_string_join(rdi = List[String], rsi = sep_str) -> rax = String
         self.buf.bind(self.string_join_helper);
@@ -1672,1198 +1728,2860 @@ impl<'a> X86Emitter<'a> {
         self.buf.pop(Reg::Rbp);
         self.buf.ret();
 
-        // _em_alloc_array(rdi = u64 len) -> rax = Array[A] ([rc=1@-8, u64 len@0, elem_0@8..])
-        // Pops from power-of-2 slab free-list `[r15 + (12 + k)*8]` when available; else bumps!
-        self.buf.bind(self.alloc_array_helper);
-        self.buf.push(Reg::Rbp);
-        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
-        self.buf.push(Reg::Rbx);
-        self.buf.push(Reg::R12); // 2 regs -> rsp%16==0
-        self.buf.mov_rr(Reg::Rbx, Reg::Rdi); // rbx = len
-        self.buf.mov_rr(Reg::Rcx, Reg::Rbx);
-        self.buf.add_r_imm32(Reg::Rcx, 1); // rcx = need = len + 1
-        self.buf.mov_imm32(Reg::Rdx, 2); // rdx = cap = 2 words
-        self.buf.mov_imm32(Reg::R11, 12); // r11 = slot (12..32)
-        let aa_lp = self.buf.new_label();
-        let aa_found = self.buf.new_label();
-        let aa_bump = self.buf.new_label();
-        self.buf.bind(aa_lp);
-        self.buf.cmp_rr(Reg::Rdx, Reg::Rcx);
-        self.buf.jcc(Cond::Ae, aa_found);
-        self.buf.shl_imm(true, Reg::Rdx, 1);
-        self.buf.add_r_imm32(Reg::R11, 1);
-        self.buf.cmp_r_imm32(true, Reg::R11, 32);
-        self.buf.jcc(Cond::L, aa_lp);
-        // Huge array (> 2^20 words): not pooled, allocate exact `(need + 1) * 8`.
-        self.buf.mov_rr(Reg::Rdx, Reg::Rcx);
-        self.buf.jmp(aa_bump);
-
-        self.buf.bind(aa_found);
-        self.buf.test_rr(true, Reg::R15, Reg::R15);
-        self.buf.jcc(Cond::E, aa_bump);
-        self.buf.mov_rm_indexed8(Reg::Rax, Reg::R15, Reg::R11);
-        self.buf.test_rr(true, Reg::Rax, Reg::Rax);
-        self.buf.jcc(Cond::E, aa_bump);
-        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rax, 0);
-        self.buf.mov_mr_indexed8(Reg::R15, Reg::R11, Reg::Rcx);
-        self.buf.mov_imm32(Reg::Rcx, 1);
-        self.buf.mov_mr_disp32(Reg::Rax, -8, Reg::Rcx);
-        self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::Rbx);
-        self.buf.pop(Reg::R12);
-        self.buf.pop(Reg::Rbx);
-        self.buf.pop(Reg::Rbp);
-        self.buf.ret();
-
-        self.buf.bind(aa_bump);
-        self.buf.mov_rr(Reg::Rdi, Reg::Rdx);
-        self.buf.add_r_imm32(Reg::Rdi, 1); // [rc, cap words...]
-        self.buf.shl_imm(true, Reg::Rdi, 3);
-        self.buf.call(self.alloc_helper);
-        self.buf.mov_imm32(Reg::Rcx, 1);
-        self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::Rcx);
-        self.buf.add_r_imm32(Reg::Rax, 8);
-        self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::Rbx);
-        self.buf.pop(Reg::R12);
-        self.buf.pop(Reg::Rbx);
-        self.buf.pop(Reg::Rbp);
-        self.buf.ret();
-
-        // _em_recycle_array(rax = arr_ptr with rc == 1) — SCRATCH-ONLY (rax, rcx, rdx, r11), leaf-safe!
-        self.buf.bind(self.recycle_array_helper);
-        let ra_done = self.buf.new_label();
-        let ra_lp = self.buf.new_label();
-        let ra_found = self.buf.new_label();
-        self.buf.test_rr(true, Reg::R15, Reg::R15);
-        self.buf.jcc(Cond::E, ra_done);
-        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rax, 0); // len
-        self.buf.add_r_imm32(Reg::Rcx, 1); // need = len + 1
-        self.buf.mov_imm32(Reg::Rdx, 2); // cap
-        self.buf.mov_imm32(Reg::R11, 12); // slot
-        self.buf.bind(ra_lp);
-        self.buf.cmp_rr(Reg::Rdx, Reg::Rcx);
-        self.buf.jcc(Cond::Ae, ra_found);
-        self.buf.shl_imm(true, Reg::Rdx, 1);
-        self.buf.add_r_imm32(Reg::R11, 1);
-        self.buf.cmp_r_imm32(true, Reg::R11, 32);
-        self.buf.jcc(Cond::L, ra_lp);
-        self.buf.ret();
-        self.buf.bind(ra_found);
-        self.buf.mov_rm_indexed8(Reg::Rcx, Reg::R15, Reg::R11);
-        self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::Rcx);
-        self.buf.mov_mr_indexed8(Reg::R15, Reg::R11, Reg::Rax);
-        self.buf.bind(ra_done);
-        self.buf.ret();
-
-        // _em_drop_list(rax = list_ptr) — SCRATCH-ONLY (rax, rcx, rdx), iterative O(1) stack, leaf-safe!
-        self.buf.bind(self.drop_list_helper);
-        let dl_done = self.buf.new_label();
-        let dl_dec = self.buf.new_label();
-        let dl_next_only = self.buf.new_label();
-        self.buf.test_rr(true, Reg::Rax, Reg::Rax);
-        self.buf.jcc(Cond::E, dl_done);
-        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rax, -8); // rc
-        self.buf.test_rr(true, Reg::Rcx, Reg::Rcx);
-        self.buf.jcc(Cond::Le, dl_done); // rc == 0 (immortal) or rc < 0 (sticky-pinned)
-        self.buf.cmp_r_imm32(true, Reg::Rcx, 1);
-        self.buf.jcc(Cond::Ne, dl_dec);
-        self.buf.mov_rm_disp32(Reg::Rdx, Reg::Rax, 8); // tail
-        self.buf.test_rr(true, Reg::R15, Reg::R15);
-        self.buf.jcc(Cond::E, dl_next_only);
-        self.buf.mov_rm_disp32(Reg::Rcx, Reg::R15, 8); // slot 1 (2-word cons cell)
-        self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::Rcx);
-        self.buf.mov_mr_disp32(Reg::R15, 8, Reg::Rax);
-        self.buf.bind(dl_next_only);
-        self.buf.mov_rr(Reg::Rax, Reg::Rdx);
-        self.buf.jmp(self.drop_list_helper);
-        self.buf.bind(dl_dec);
-        self.buf.sub_r_imm32(Reg::Rcx, 1);
-        self.buf.mov_mr_disp32(Reg::Rax, -8, Reg::Rcx);
-        self.buf.bind(dl_done);
-        self.buf.ret();
-
-        // _em_drop_list_block(rax = list_ptr, r11 = elem_slot_idx) — leaf-safe (preserves r8/r9)!
-        self.buf.bind(self.drop_list_block_helper);
-        let dlb_done = self.buf.new_label();
-        let dlb_lp = self.buf.new_label();
-        let dlb_dec = self.buf.new_label();
-        let dlb_ret = self.buf.new_label();
-        let dlb_elem_done = self.buf.new_label();
-        let dlb_elem_dec = self.buf.new_label();
-        let dlb_next_only = self.buf.new_label();
-        self.buf.test_rr(true, Reg::Rax, Reg::Rax);
-        self.buf.jcc(Cond::E, dlb_done);
-        self.buf.push(Reg::R8);
-        self.buf.push(Reg::R9);
-        self.buf.mov_rr(Reg::R8, Reg::Rax);
-        self.buf.bind(dlb_lp);
-        self.buf.test_rr(true, Reg::R8, Reg::R8);
-        self.buf.jcc(Cond::E, dlb_ret);
-        self.buf.mov_rm_disp32(Reg::Rcx, Reg::R8, -8);
-        self.buf.test_rr(true, Reg::Rcx, Reg::Rcx);
-        self.buf.jcc(Cond::Le, dlb_ret);
-        self.buf.cmp_r_imm32(true, Reg::Rcx, 1);
-        self.buf.jcc(Cond::Ne, dlb_dec);
-        self.buf.mov_rm_disp32(Reg::Rax, Reg::R8, 0); // head = Block elem
-        self.buf.mov_rm_disp32(Reg::R9, Reg::R8, 8); // tail
-        self.buf.test_rr(true, Reg::Rax, Reg::Rax);
-        self.buf.jcc(Cond::E, dlb_elem_done);
-        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rax, -8);
-        self.buf.test_rr(true, Reg::Rcx, Reg::Rcx);
-        self.buf.jcc(Cond::Le, dlb_elem_done);
-        self.buf.cmp_r_imm32(true, Reg::Rcx, 1);
-        self.buf.jcc(Cond::Ne, dlb_elem_dec);
-        self.buf.test_rr(true, Reg::R15, Reg::R15);
-        self.buf.jcc(Cond::E, dlb_elem_done);
-        self.buf.mov_rm_indexed8(Reg::Rdx, Reg::R15, Reg::R11);
-        self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::Rdx);
-        self.buf.mov_mr_indexed8(Reg::R15, Reg::R11, Reg::Rax);
-        self.buf.jmp(dlb_elem_done);
-        self.buf.bind(dlb_elem_dec);
-        self.buf.sub_r_imm32(Reg::Rcx, 1);
-        self.buf.mov_mr_disp32(Reg::Rax, -8, Reg::Rcx);
-        self.buf.bind(dlb_elem_done);
-        // Recycle cons cell r8 onto slot 1
-        self.buf.test_rr(true, Reg::R15, Reg::R15);
-        self.buf.jcc(Cond::E, dlb_next_only);
-        self.buf.mov_rm_disp32(Reg::Rcx, Reg::R15, 8);
-        self.buf.mov_mr_disp32(Reg::R8, 0, Reg::Rcx);
-        self.buf.mov_mr_disp32(Reg::R15, 8, Reg::R8);
-        self.buf.bind(dlb_next_only);
-        self.buf.mov_rr(Reg::R8, Reg::R9);
-        self.buf.jmp(dlb_lp);
-        self.buf.bind(dlb_dec);
-        self.buf.sub_r_imm32(Reg::Rcx, 1);
-        self.buf.mov_mr_disp32(Reg::R8, -8, Reg::Rcx);
-        self.buf.bind(dlb_ret);
-        self.buf.pop(Reg::R9);
-        self.buf.pop(Reg::R8);
-        self.buf.bind(dlb_done);
-        self.buf.ret();
-
-        // _em_drop_list_of_list(rax = outer_list, r11 = inner_block_slot or u64::MAX) — leaf-safe!
-        self.buf.bind(self.drop_list_of_list_helper);
-        let dll_done = self.buf.new_label();
-        let dll_lp = self.buf.new_label();
-        let dll_dec = self.buf.new_label();
-        let dll_ret = self.buf.new_label();
-        let dll_plain = self.buf.new_label();
-        let dll_after_inner = self.buf.new_label();
-        let dll_next_only = self.buf.new_label();
-        self.buf.test_rr(true, Reg::Rax, Reg::Rax);
-        self.buf.jcc(Cond::E, dll_done);
-        self.buf.push(Reg::R8);
-        self.buf.push(Reg::R9);
-        self.buf.mov_rr(Reg::R8, Reg::Rax);
-        self.buf.bind(dll_lp);
-        self.buf.test_rr(true, Reg::R8, Reg::R8);
-        self.buf.jcc(Cond::E, dll_ret);
-        self.buf.mov_rm_disp32(Reg::Rcx, Reg::R8, -8);
-        self.buf.test_rr(true, Reg::Rcx, Reg::Rcx);
-        self.buf.jcc(Cond::Le, dll_ret);
-        self.buf.cmp_r_imm32(true, Reg::Rcx, 1);
-        self.buf.jcc(Cond::Ne, dll_dec);
-        self.buf.mov_rm_disp32(Reg::Rax, Reg::R8, 0); // head = inner list
-        self.buf.mov_rm_disp32(Reg::R9, Reg::R8, 8); // tail
-        self.buf.cmp_r_imm32(true, Reg::R11, 32);
-        self.buf.jcc(Cond::Ae, dll_plain);
-        self.buf.call(self.drop_list_block_helper);
-        self.buf.jmp(dll_after_inner);
-        self.buf.bind(dll_plain);
-        self.buf.call(self.drop_list_helper);
-        self.buf.bind(dll_after_inner);
-        self.buf.test_rr(true, Reg::R15, Reg::R15);
-        self.buf.jcc(Cond::E, dll_next_only);
-        self.buf.mov_rm_disp32(Reg::Rcx, Reg::R15, 8);
-        self.buf.mov_mr_disp32(Reg::R8, 0, Reg::Rcx);
-        self.buf.mov_mr_disp32(Reg::R15, 8, Reg::R8);
-        self.buf.bind(dll_next_only);
-        self.buf.mov_rr(Reg::R8, Reg::R9);
-        self.buf.jmp(dll_lp);
-        self.buf.bind(dll_dec);
-        self.buf.sub_r_imm32(Reg::Rcx, 1);
-        self.buf.mov_mr_disp32(Reg::R8, -8, Reg::Rcx);
-        self.buf.bind(dll_ret);
-        self.buf.pop(Reg::R9);
-        self.buf.pop(Reg::R8);
-        self.buf.bind(dll_done);
-        self.buf.ret();
-
-        // _em_drop_list_fn(rdi = list_ptr, rsi = elem_drop_fn_ptr) — iterative O(1) stack!
-        self.buf.bind(self.drop_list_fn_helper);
-        let dlf_done = self.buf.new_label();
-        let dlf_lp = self.buf.new_label();
-        let dlf_dec = self.buf.new_label();
-        let dlf_ret = self.buf.new_label();
-        let dlf_next_only = self.buf.new_label();
-        self.buf.test_rr(true, Reg::Rdi, Reg::Rdi);
-        self.buf.jcc(Cond::E, dlf_done);
-        self.buf.push(Reg::Rbp);
-        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
-        self.buf.push(Reg::Rbx);
-        self.buf.push(Reg::R12);
-        self.buf.push(Reg::R13);
-        self.buf.sub_rsp_imm32(8); // 3 regs(24) + 8 = 32 -> rsp%16==0
-        self.buf.mov_rr(Reg::Rbx, Reg::Rdi); // cur
-        self.buf.mov_rr(Reg::R12, Reg::Rsi); // elem_drop_fn_ptr
-        self.buf.bind(dlf_lp);
-        self.buf.test_rr(true, Reg::Rbx, Reg::Rbx);
-        self.buf.jcc(Cond::E, dlf_ret);
-        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbx, -8); // rc
-        self.buf.test_rr(true, Reg::Rcx, Reg::Rcx);
-        self.buf.jcc(Cond::Le, dlf_ret);
-        self.buf.cmp_r_imm32(true, Reg::Rcx, 1);
-        self.buf.jcc(Cond::Ne, dlf_dec);
-        self.buf.mov_rm_disp32(Reg::Rdi, Reg::Rbx, 0); // head
-        self.buf.mov_rm_disp32(Reg::R13, Reg::Rbx, 8); // tail
-        self.buf.call_r(Reg::R12);
-        self.buf.test_rr(true, Reg::R15, Reg::R15);
-        self.buf.jcc(Cond::E, dlf_next_only);
-        self.buf.mov_rm_disp32(Reg::Rcx, Reg::R15, 8);
-        self.buf.mov_mr_disp32(Reg::Rbx, 0, Reg::Rcx);
-        self.buf.mov_mr_disp32(Reg::R15, 8, Reg::Rbx);
-        self.buf.bind(dlf_next_only);
-        self.buf.mov_rr(Reg::Rbx, Reg::R13);
-        self.buf.jmp(dlf_lp);
-        self.buf.bind(dlf_dec);
-        self.buf.sub_r_imm32(Reg::Rcx, 1);
-        self.buf.mov_mr_disp32(Reg::Rbx, -8, Reg::Rcx);
-        self.buf.bind(dlf_ret);
-        self.buf.add_rsp_imm32(8);
-        self.buf.pop(Reg::R13);
-        self.buf.pop(Reg::R12);
-        self.buf.pop(Reg::Rbx);
-        self.buf.pop(Reg::Rbp);
-        self.buf.bind(dlf_done);
-        self.buf.ret();
-
-        // _em_drop_array_fn(rdi = arr_ptr, rsi = elem_drop_fn_ptr)
-        self.buf.bind(self.drop_array_fn_helper);
-        let daf_done = self.buf.new_label();
-        let daf_dec = self.buf.new_label();
-        let daf_lp = self.buf.new_label();
-        let daf_lp_done = self.buf.new_label();
-        self.buf.test_rr(true, Reg::Rdi, Reg::Rdi);
-        self.buf.jcc(Cond::E, daf_done);
-        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rdi, -8);
-        self.buf.test_rr(true, Reg::Rcx, Reg::Rcx);
-        self.buf.jcc(Cond::Le, daf_done);
-        self.buf.cmp_r_imm32(true, Reg::Rcx, 1);
-        self.buf.jcc(Cond::Ne, daf_dec);
-        self.buf.push(Reg::Rbp);
-        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
-        self.buf.push(Reg::Rbx);
-        self.buf.push(Reg::R12);
-        self.buf.push(Reg::R13);
-        self.buf.sub_rsp_imm32(24); // [rbp-32] = idx, rsp%16==0
-        self.buf.mov_rr(Reg::Rbx, Reg::Rdi); // arr
-        self.buf.mov_rr(Reg::R12, Reg::Rsi); // elem_drop_fn
-        self.buf.mov_rm_disp32(Reg::R13, Reg::Rbx, 0); // len
-        self.buf.mov_imm32(Reg::Rax, 1);
-        self.buf.mov_mr_disp32(Reg::Rbp, -32, Reg::Rax); // idx = 1
-        self.buf.bind(daf_lp);
-        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbp, -32);
-        self.buf.cmp_rr(Reg::Rcx, Reg::R13);
-        self.buf.jcc(Cond::G, daf_lp_done);
-        self.buf.mov_rm_indexed8(Reg::Rdi, Reg::Rbx, Reg::Rcx);
-        self.buf.call_r(Reg::R12);
-        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbp, -32);
-        self.buf.add_r_imm32(Reg::Rcx, 1);
-        self.buf.mov_mr_disp32(Reg::Rbp, -32, Reg::Rcx);
-        self.buf.jmp(daf_lp);
-        self.buf.bind(daf_lp_done);
-        self.buf.mov_rr(Reg::Rax, Reg::Rbx);
-        self.buf.call(self.recycle_array_helper);
-        self.buf.add_rsp_imm32(24);
-        self.buf.pop(Reg::R13);
-        self.buf.pop(Reg::R12);
-        self.buf.pop(Reg::Rbx);
-        self.buf.pop(Reg::Rbp);
-        self.buf.ret();
-        self.buf.bind(daf_dec);
-        self.buf.sub_r_imm32(Reg::Rcx, 1);
-        self.buf.mov_mr_disp32(Reg::Rdi, -8, Reg::Rcx);
-        self.buf.bind(daf_done);
-        self.buf.ret();
-
-        // _em_array_set_rc(rdi = arr, rsi = i32 idx, rdx = val, rcx = elem_drop_fn) -> rax = Array[T]
-        self.buf.bind(self.array_set_rc_helper);
-        self.buf.movsxd(Reg::Rsi, Reg::Rsi);
-        self.buf.mov_rm_disp32(Reg::R8, Reg::Rdi, 0); // len
-        self.buf.cmp_rr(Reg::Rsi, Reg::R8);
-        self.buf.jcc(Cond::Ae, self.defect_array_bounds);
-        // Dup `val` (rdx) first (preserves rdi, rsi, rdx, rcx!).
-        self.emit_rc_dup_reg_preserve_rcx(Reg::Rdx);
-        self.buf.push(Reg::Rbp);
-        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
-        self.buf.push(Reg::Rbx);
-        self.buf.push(Reg::R12);
-        self.buf.push(Reg::R13);
-        self.buf.sub_rsp_imm32(24); // [rbp-32] = elem_drop_fn / len, rsp%16==0
-        self.buf.mov_rr(Reg::Rbx, Reg::Rdi); // arr
-        self.buf.mov_rr(Reg::R12, Reg::Rsi);
-        self.buf.add_r_imm32(Reg::R12, 1); // word_idx = idx + 1
-        self.buf.mov_rr(Reg::R13, Reg::Rdx); // val
-        self.buf.mov_mr_disp32(Reg::Rbp, -32, Reg::Rcx); // elem_drop_fn
-        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbx, -8); // arr.rc
-        let asr_cow = self.buf.new_label();
-        self.buf.cmp_r_imm32(true, Reg::Rcx, 1);
-        self.buf.jcc(Cond::Ne, asr_cow);
-        // Unique (rc == 1): in-place update + drop old element!
-        self.buf.mov_rm_indexed8(Reg::Rdi, Reg::Rbx, Reg::R12); // old elem
-        self.buf.mov_mr_indexed8(Reg::Rbx, Reg::R12, Reg::R13); // arr[idx+1] = val
-        self.buf.mov_rm_disp32(Reg::Rax, Reg::Rbp, -32);
-        self.buf.call_r(Reg::Rax);
-        self.buf.mov_rr(Reg::Rax, Reg::Rbx);
-        self.buf.add_rsp_imm32(24);
-        self.buf.pop(Reg::R13);
-        self.buf.pop(Reg::R12);
-        self.buf.pop(Reg::Rbx);
-        self.buf.pop(Reg::Rbp);
-        self.buf.ret();
-        // Shared (rc != 1): dec arr.rc (if > 0), allocate copy, dup all elements except word_idx!
-        self.buf.bind(asr_cow);
-        let asr_dec_skip = self.buf.new_label();
-        self.buf.test_rr(true, Reg::Rcx, Reg::Rcx);
-        self.buf.jcc(Cond::Le, asr_dec_skip);
-        self.buf.sub_r_imm32(Reg::Rcx, 1);
-        self.buf.mov_mr_disp32(Reg::Rbx, -8, Reg::Rcx);
-        self.buf.bind(asr_dec_skip);
-        self.buf.mov_rm_disp32(Reg::Rdi, Reg::Rbx, 0); // len
-        self.buf.mov_mr_disp32(Reg::Rbp, -32, Reg::Rdi);
-        self.buf.call(self.alloc_array_helper); // rax = new_arr
-        self.buf.mov_rm_disp32(Reg::R8, Reg::Rbp, -32); // len
-        self.buf.mov_imm32(Reg::R9, 1); // j = 1
-        let asr_cp = self.buf.new_label();
-        let asr_cp_done = self.buf.new_label();
-        let asr_store_new = self.buf.new_label();
-        let asr_next = self.buf.new_label();
-        self.buf.bind(asr_cp);
-        self.buf.cmp_rr(Reg::R9, Reg::R8);
-        self.buf.jcc(Cond::G, asr_cp_done);
-        self.buf.cmp_rr(Reg::R9, Reg::R12);
-        self.buf.jcc(Cond::E, asr_store_new);
-        self.buf.mov_rm_indexed8(Reg::Rdx, Reg::Rbx, Reg::R9);
-        self.emit_rc_dup_reg(Reg::Rdx);
-        self.buf.mov_mr_indexed8(Reg::Rax, Reg::R9, Reg::Rdx);
-        self.buf.jmp(asr_next);
-        self.buf.bind(asr_store_new);
-        self.buf.mov_mr_indexed8(Reg::Rax, Reg::R9, Reg::R13);
-        self.buf.bind(asr_next);
-        self.buf.add_r_imm32(Reg::R9, 1);
-        self.buf.jmp(asr_cp);
-        self.buf.bind(asr_cp_done);
-        self.buf.add_rsp_imm32(24);
-        self.buf.pop(Reg::R13);
-        self.buf.pop(Reg::R12);
-        self.buf.pop(Reg::Rbx);
-        self.buf.pop(Reg::Rbp);
-        self.buf.ret();
-
-        // _em_array_from_list(rdi = List[A]) -> rax = Array[A] ([u64 len, elem_0..])
-        self.buf.bind(self.array_from_list_helper);
-        self.buf.push(Reg::Rbp);
-        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
-        self.buf.push(Reg::Rbx);
-        self.buf.push(Reg::R12); // 2 regs -> rsp%16==0
-        self.buf.mov_rr(Reg::Rbx, Reg::Rdi); // list
-        self.buf.mov_imm32(Reg::R12, 0); // len
-        self.buf.mov_rr(Reg::Rcx, Reg::Rbx);
-        let afl_cnt = self.buf.new_label();
-        let afl_cnt_done = self.buf.new_label();
-        self.buf.bind(afl_cnt);
-        self.buf.test_rr(true, Reg::Rcx, Reg::Rcx);
-        self.buf.jcc(Cond::E, afl_cnt_done);
-        self.buf.add_r_imm32(Reg::R12, 1);
-        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rcx, 8);
-        self.buf.jmp(afl_cnt);
-        self.buf.bind(afl_cnt_done);
-        self.buf.mov_rr(Reg::Rdi, Reg::R12);
-        self.buf.call(self.alloc_array_helper);
-        self.buf.mov_rr(Reg::Rcx, Reg::Rbx);
-        self.buf.mov_imm32(Reg::Rdx, 1);
-        let afl_cp = self.buf.new_label();
-        let afl_cp_done = self.buf.new_label();
-        self.buf.bind(afl_cp);
-        self.buf.test_rr(true, Reg::Rcx, Reg::Rcx);
-        self.buf.jcc(Cond::E, afl_cp_done);
-        self.buf.mov_rm_disp32(Reg::R8, Reg::Rcx, 0);
-        self.buf.mov_mr_indexed8(Reg::Rax, Reg::Rdx, Reg::R8);
-        self.buf.add_r_imm32(Reg::Rdx, 1);
-        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rcx, 8);
-        self.buf.jmp(afl_cp);
-        self.buf.bind(afl_cp_done);
-        self.buf.pop(Reg::R12);
-        self.buf.pop(Reg::Rbx);
-        self.buf.pop(Reg::Rbp);
-        self.buf.ret();
-
-        // _em_array_to_list(rdi = Array[A]) -> rax = List[A] (RC-tracked class-1 cons cells!)
-        self.buf.bind(self.array_to_list_helper);
-        self.buf.push(Reg::Rbp);
-        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
-        self.buf.push(Reg::Rbx);
-        self.buf.push(Reg::R12);
-        self.buf.push(Reg::R13);
-        self.buf.sub_rsp_imm32(8); // 3 regs(24) + 8 = 32 -> rsp%16==0
-        self.buf.mov_rr(Reg::Rbx, Reg::Rdi); // arr (not r13!)
-        self.buf.mov_rm_disp32(Reg::R12, Reg::Rbx, 0); // idx = len
-        self.buf.mov_imm32(Reg::R13, 0); // list = NULL
-        let atl_lp = self.buf.new_label();
-        let atl_done = self.buf.new_label();
-        self.buf.bind(atl_lp);
-        self.buf.test_rr(true, Reg::R12, Reg::R12);
-        self.buf.jcc(Cond::E, atl_done);
-        self.emit_inline_alloc_block_rc(1);
-        self.buf.mov_rm_indexed8(Reg::Rdx, Reg::Rbx, Reg::R12);
-        self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::Rdx);
-        self.buf.mov_mr_disp32(Reg::Rax, 8, Reg::R13);
-        self.buf.mov_rr(Reg::R13, Reg::Rax);
-        self.buf.sub_r_imm32(Reg::R12, 1);
-        self.buf.jmp(atl_lp);
-        self.buf.bind(atl_done);
-        self.buf.mov_rr(Reg::Rax, Reg::R13);
-        self.buf.add_rsp_imm32(8);
-        self.buf.pop(Reg::R13);
-        self.buf.pop(Reg::R12);
-        self.buf.pop(Reg::Rbx);
-        self.buf.pop(Reg::Rbp);
-        self.buf.ret();
-
-        // _em_array_get(rdi = Array[A], rsi = i32 index) -> rax = Option[A]
-        self.buf.bind(self.array_get_helper);
-        self.buf.movsxd(Reg::Rsi, Reg::Rsi);
-        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rdi, 0); // len
-        let ag_oob = self.buf.new_label();
-        self.buf.cmp_rr(Reg::Rsi, Reg::Rcx);
-        self.buf.jcc(Cond::Ae, ag_oob); // unsigned >= catches < 0 and >= len
-        self.buf.push(Reg::Rbp);
-        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
-        self.buf.push(Reg::Rbx);
-        self.buf.push(Reg::R12); // 2 regs -> rsp%16==0
-        self.buf.add_r_imm32(Reg::Rsi, 1);
-        self.buf.mov_rm_indexed8(Reg::Rbx, Reg::Rdi, Reg::Rsi); // elem
-        self.emit_inline_alloc_block_rc(1); // [rc=1, tag=0, elem] (recycled via slot 1!)
-        self.buf.mov_imm32(Reg::Rcx, 0); // Some tag = 0
-        self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::Rcx);
-        self.buf.mov_mr_disp32(Reg::Rax, 8, Reg::Rbx);
-        self.buf.pop(Reg::R12);
-        self.buf.pop(Reg::Rbx);
-        self.buf.pop(Reg::Rbp);
-        self.buf.ret();
-        self.buf.bind(ag_oob);
-        self.buf.lea_rip_label(Reg::Rax, option_none);
-        self.buf.add_r_imm32(Reg::Rax, 8); // skip immortal rc=0 header
-        self.buf.ret();
-
-        // _em_array_set(rdi = Array[A], rsi = i32 index, rdx = value) -> rax = Array[A]
-        // O(1) zero-frame in-place update when rc == 1; copy-on-write when shared (rc != 1).
-        self.buf.bind(self.array_set_helper);
-        self.buf.movsxd(Reg::Rsi, Reg::Rsi);
-        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rdi, 0);
-        self.buf.cmp_rr(Reg::Rsi, Reg::Rcx);
-        self.buf.jcc(Cond::Ae, self.defect_array_bounds);
-        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rdi, -8); // rc
-        let aset_slow = self.buf.new_label();
-        self.buf.cmp_r_imm32(true, Reg::Rcx, 1);
-        self.buf.jcc(Cond::Ne, aset_slow);
-        self.buf.add_r_imm32(Reg::Rsi, 1);
-        self.buf.mov_mr_indexed8(Reg::Rdi, Reg::Rsi, Reg::Rdx);
-        self.buf.mov_rr(Reg::Rax, Reg::Rdi);
-        self.buf.ret();
-
-        self.buf.bind(aset_slow);
-        let aset_dec_skip = self.buf.new_label();
-        self.buf.test_rr(true, Reg::Rcx, Reg::Rcx);
-        self.buf.jcc(Cond::Le, aset_dec_skip);
-        self.buf.sub_r_imm32(Reg::Rcx, 1);
-        self.buf.mov_mr_disp32(Reg::Rdi, -8, Reg::Rcx);
-        self.buf.bind(aset_dec_skip);
-        self.buf.push(Reg::Rbp);
-        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
-        self.buf.push(Reg::Rbx);
-        self.buf.push(Reg::R12);
-        self.buf.push(Reg::R13);
-        self.buf.sub_rsp_imm32(24); // 3 regs(24) + 24 = 48 -> rsp%16==0
-        self.buf.mov_rr(Reg::Rbx, Reg::Rdi); // old arr (not r13!)
-        self.buf.mov_rr(Reg::R12, Reg::Rsi); // index
-        self.buf.mov_rr(Reg::R13, Reg::Rdx); // value
-        self.buf.mov_rm_disp32(Reg::Rdi, Reg::Rbx, 0); // len
-        self.buf.mov_mr_disp32(Reg::Rbp, -32, Reg::Rdi);
-        self.buf.call(self.alloc_array_helper);
-        self.buf.mov_rm_disp32(Reg::R8, Reg::Rbp, -32); // len
-        self.buf.mov_imm32(Reg::Rcx, 1);
-        let aset_cp = self.buf.new_label();
-        let aset_cp_done = self.buf.new_label();
-        self.buf.bind(aset_cp);
-        self.buf.cmp_rr(Reg::Rcx, Reg::R8);
-        self.buf.jcc(Cond::G, aset_cp_done);
-        self.buf.mov_rm_indexed8(Reg::Rdx, Reg::Rbx, Reg::Rcx);
-        self.buf.mov_mr_indexed8(Reg::Rax, Reg::Rcx, Reg::Rdx);
-        self.buf.add_r_imm32(Reg::Rcx, 1);
-        self.buf.jmp(aset_cp);
-        self.buf.bind(aset_cp_done);
-        self.buf.mov_rr(Reg::Rcx, Reg::R12);
-        self.buf.add_r_imm32(Reg::Rcx, 1);
-        self.buf.mov_mr_indexed8(Reg::Rax, Reg::Rcx, Reg::R13);
-        self.buf.add_rsp_imm32(24);
-        self.buf.pop(Reg::R13);
-        self.buf.pop(Reg::R12);
-        self.buf.pop(Reg::Rbx);
-        self.buf.pop(Reg::Rbp);
-        self.buf.ret();
-
-        // _em_array_slice(rdi = Array[A], rsi = i32 from, rdx = i32 to) -> rax = Array[A]
-        self.buf.bind(self.array_slice_helper);
-        self.buf.push(Reg::Rbp);
-        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
-        self.buf.push(Reg::Rbx);
-        self.buf.push(Reg::R12);
-        self.buf.push(Reg::R13);
-        self.buf.sub_rsp_imm32(24); // 3 regs(24) + 24 = 48 -> rsp%16==0
-        self.buf.mov_rr(Reg::Rbx, Reg::Rdi); // arr
-        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbx, 0); // n
-        self.buf.movsxd(Reg::R12, Reg::Rsi); // from
-        self.buf.movsxd(Reg::R13, Reg::Rdx); // to
-        let f_ge0 = self.buf.new_label();
-        self.buf.cmp_r_imm32(true, Reg::R12, 0);
-        self.buf.jcc(Cond::Ge, f_ge0);
-        self.buf.mov_imm32(Reg::R12, 0);
-        self.buf.bind(f_ge0);
-        let f_len = self.buf.new_label();
-        self.buf.cmp_rr(Reg::R12, Reg::Rcx);
-        self.buf.jcc(Cond::Le, f_len);
-        self.buf.mov_rr(Reg::R12, Reg::Rcx);
-        self.buf.bind(f_len);
-        let t_ge0 = self.buf.new_label();
-        self.buf.cmp_r_imm32(true, Reg::R13, 0);
-        self.buf.jcc(Cond::Ge, t_ge0);
-        self.buf.mov_imm32(Reg::R13, 0);
-        self.buf.bind(t_ge0);
-        let t_len = self.buf.new_label();
-        self.buf.cmp_rr(Reg::R13, Reg::Rcx);
-        self.buf.jcc(Cond::Le, t_len);
-        self.buf.mov_rr(Reg::R13, Reg::Rcx);
-        self.buf.bind(t_len);
-        self.buf.sub_rr(Reg::R13, Reg::R12); // r13 = count
-        let cnt_ok = self.buf.new_label();
-        self.buf.cmp_r_imm32(true, Reg::R13, 0);
-        self.buf.jcc(Cond::Ge, cnt_ok);
-        self.buf.mov_imm32(Reg::R13, 0);
-        self.buf.bind(cnt_ok);
-        self.buf.mov_rr(Reg::Rdi, Reg::R13);
-        self.buf.call(self.alloc_array_helper);
-        self.buf.mov_imm32(Reg::Rcx, 0);
-        let sl_cp = self.buf.new_label();
-        let sl_done = self.buf.new_label();
-        self.buf.bind(sl_cp);
-        self.buf.cmp_rr(Reg::Rcx, Reg::R13);
-        self.buf.jcc(Cond::Ge, sl_done);
-        self.buf.mov_rr(Reg::R8, Reg::R12);
-        self.buf.add_rr(Reg::R8, Reg::Rcx);
-        self.buf.add_r_imm32(Reg::R8, 1);
-        self.buf.mov_rm_indexed8(Reg::Rdx, Reg::Rbx, Reg::R8);
-        self.buf.mov_rr(Reg::R9, Reg::Rcx);
-        self.buf.add_r_imm32(Reg::R9, 1);
-        self.buf.mov_mr_indexed8(Reg::Rax, Reg::R9, Reg::Rdx);
-        self.buf.add_r_imm32(Reg::Rcx, 1);
-        self.buf.jmp(sl_cp);
-        self.buf.bind(sl_done);
-        self.buf.add_rsp_imm32(24);
-        self.buf.pop(Reg::R13);
-        self.buf.pop(Reg::R12);
-        self.buf.pop(Reg::Rbx);
-        self.buf.pop(Reg::Rbp);
-        self.buf.ret();
-
-        // _em_array_concat(rdi = List[Array[A]]) -> rax = Array[A]
-        self.buf.bind(self.array_concat_helper);
-        self.buf.push(Reg::Rbp);
-        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
-        self.buf.push(Reg::Rbx);
-        self.buf.push(Reg::R12); // 2 regs -> rsp%16==0
-        self.buf.mov_rr(Reg::Rbx, Reg::Rdi); // parts
-        self.buf.mov_imm32(Reg::R12, 0); // total
-        self.buf.mov_rr(Reg::Rcx, Reg::Rbx);
-        let ac_p1 = self.buf.new_label();
-        let ac_p1_done = self.buf.new_label();
-        self.buf.bind(ac_p1);
-        self.buf.test_rr(true, Reg::Rcx, Reg::Rcx);
-        self.buf.jcc(Cond::E, ac_p1_done);
-        self.buf.mov_rm_disp32(Reg::Rdx, Reg::Rcx, 0);
-        self.buf.mov_rm_disp32(Reg::Rdx, Reg::Rdx, 0);
-        self.buf.add_rr(Reg::R12, Reg::Rdx);
-        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rcx, 8);
-        self.buf.jmp(ac_p1);
-        self.buf.bind(ac_p1_done);
-        self.buf.mov_rr(Reg::Rdi, Reg::R12);
-        self.buf.call(self.alloc_array_helper);
-        self.buf.mov_rr(Reg::R8, Reg::Rbx); // parts cursor
-        self.buf.mov_imm32(Reg::R9, 1); // dst word idx
-        let ac_outer = self.buf.new_label();
-        let ac_done = self.buf.new_label();
-        self.buf.bind(ac_outer);
-        self.buf.test_rr(true, Reg::R8, Reg::R8);
-        self.buf.jcc(Cond::E, ac_done);
-        self.buf.mov_rm_disp32(Reg::R10, Reg::R8, 0); // part arr (not r13!)
-        self.buf.mov_rm_disp32(Reg::R11, Reg::R10, 0); // part len
-        self.buf.mov_imm32(Reg::Rcx, 1);
-        let ac_inner = self.buf.new_label();
-        let ac_inner_done = self.buf.new_label();
-        self.buf.bind(ac_inner);
-        self.buf.cmp_rr(Reg::Rcx, Reg::R11);
-        self.buf.jcc(Cond::G, ac_inner_done);
-        self.buf.mov_rm_indexed8(Reg::Rdx, Reg::R10, Reg::Rcx);
-        self.buf.mov_mr_indexed8(Reg::Rax, Reg::R9, Reg::Rdx);
-        self.buf.add_r_imm32(Reg::R9, 1);
-        self.buf.add_r_imm32(Reg::Rcx, 1);
-        self.buf.jmp(ac_inner);
-        self.buf.bind(ac_inner_done);
-        self.buf.mov_rm_disp32(Reg::R8, Reg::R8, 8);
-        self.buf.jmp(ac_outer);
-        self.buf.bind(ac_done);
-        self.buf.pop(Reg::R12);
-        self.buf.pop(Reg::Rbx);
-        self.buf.pop(Reg::Rbp);
-        self.buf.ret();
-
-        // _em_array_map_range(rdi = i32 lo, rsi = i32 hi, rdx = closure_f) -> rax = Array[A]
-        // Uses stack slots [rbp-32] (out_arr) and [rbp-40] (i) to preserve global arena R14/R15.
-        self.buf.bind(self.array_map_range_helper);
-        self.buf.push(Reg::Rbp);
-        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
-        self.buf.push(Reg::Rbx);
-        self.buf.push(Reg::R12);
-        self.buf.push(Reg::R13);
-        self.buf.sub_rsp_imm32(24); // 3 regs(24) + 24 = 48 -> rsp%16==0
-        self.buf.movsxd(Reg::Rbx, Reg::Rdi); // lo
-        self.buf.movsxd(Reg::Rcx, Reg::Rsi); // hi
-        self.buf.mov_rr(Reg::R12, Reg::Rdx); // closure_f
-        self.buf.mov_rr(Reg::R13, Reg::Rcx);
-        self.buf.sub_rr(Reg::R13, Reg::Rbx); // count
-        let mr_ok = self.buf.new_label();
-        self.buf.cmp_r_imm32(true, Reg::R13, 0);
-        self.buf.jcc(Cond::Ge, mr_ok);
-        self.buf.mov_imm32(Reg::R13, 0);
-        self.buf.bind(mr_ok);
-        self.buf.mov_rr(Reg::Rdi, Reg::R13);
-        self.buf.call(self.alloc_array_helper);
-        self.buf.mov_mr_disp32(Reg::Rbp, -32, Reg::Rax); // out_arr
-        self.buf.mov_imm32(Reg::Rax, 0);
-        self.buf.mov_mr_disp32(Reg::Rbp, -40, Reg::Rax); // i = 0
-        let mr_lp = self.buf.new_label();
-        let mr_done = self.buf.new_label();
-        self.buf.bind(mr_lp);
-        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbp, -40); // i
-        self.buf.cmp_rr(Reg::Rcx, Reg::R13);
-        self.buf.jcc(Cond::Ge, mr_done);
-        self.buf.mov_rr(Reg::Rdi, Reg::R12); // arg0 = closure env
-        self.buf.mov_rr(Reg::Rsi, Reg::Rbx);
-        self.buf.add_rr_sized(false, Reg::Rsi, Reg::Rcx); // wrapping i32: lo + i
-        self.buf.mov_imm32(Reg::Rdx, 0); // null ev if closure expects one
-        self.buf.mov_rm_disp32(Reg::Rax, Reg::R12, 0);
-        self.buf.call_r(Reg::Rax);
-        self.buf.mov_rm_disp32(Reg::R8, Reg::Rbp, -32); // out_arr (not r13!)
-        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbp, -40); // i
-        self.buf.mov_rr(Reg::Rdx, Reg::Rcx);
-        self.buf.add_r_imm32(Reg::Rdx, 1);
-        self.buf.mov_mr_indexed8(Reg::R8, Reg::Rdx, Reg::Rax);
-        self.buf.add_r_imm32(Reg::Rcx, 1);
-        self.buf.mov_mr_disp32(Reg::Rbp, -40, Reg::Rcx);
-        self.buf.jmp(mr_lp);
-        self.buf.bind(mr_done);
-        self.buf.mov_rm_disp32(Reg::Rax, Reg::Rbp, -32);
-        self.buf.add_rsp_imm32(24);
-        self.buf.pop(Reg::R13);
-        self.buf.pop(Reg::R12);
-        self.buf.pop(Reg::Rbx);
-        self.buf.pop(Reg::Rbp);
-        self.buf.ret();
-    }
-
-    fn emit_drop_field_action_from_reg(
-        &mut self,
-        base_reg: Reg,
-        off: u32,
-        action: super::DropFieldAction,
-    ) {
-        match action {
-            super::DropFieldAction::List(super::ListDropMode::Plain) => {
-                self.buf.mov_rm_disp32(Reg::Rax, base_reg, off as i32);
-                self.buf.call(self.drop_list_helper);
-            }
-            super::DropFieldAction::List(super::ListDropMode::BlockElem(c)) => {
-                self.buf.mov_rm_disp32(Reg::Rax, base_reg, off as i32);
-                self.buf.mov_imm32(Reg::R11, c as u32);
-                self.buf.call(self.drop_list_block_helper);
-            }
-            super::DropFieldAction::List(super::ListDropMode::ListOfList(None)) => {
-                self.buf.mov_rm_disp32(Reg::Rax, base_reg, off as i32);
-                self.buf.mov_imm64(Reg::R11, u64::MAX);
-                self.buf.call(self.drop_list_of_list_helper);
-            }
-            super::DropFieldAction::List(super::ListDropMode::ListOfList(Some(c))) => {
-                self.buf.mov_rm_disp32(Reg::Rax, base_reg, off as i32);
-                self.buf.mov_imm32(Reg::R11, c as u32);
-                self.buf.call(self.drop_list_of_list_helper);
-            }
-            super::DropFieldAction::List(super::ListDropMode::DeepElem(elem_ty)) => {
-                let drop_lbl = self.deep_drop_labels[&elem_ty];
-                self.buf.mov_rm_disp32(Reg::Rdi, base_reg, off as i32);
-                self.buf.lea_rip_label(Reg::Rsi, drop_lbl);
-                self.buf.call(self.drop_list_fn_helper);
-            }
-            super::DropFieldAction::DeepType(child_ty) => {
-                let drop_lbl = self.deep_drop_labels[&child_ty];
-                self.buf.mov_rm_disp32(Reg::Rdi, base_reg, off as i32);
-                self.buf.call(drop_lbl);
-            }
-            super::DropFieldAction::Array(Some(elem_ty)) => {
-                let drop_lbl = self.deep_drop_labels[&elem_ty];
-                self.buf.mov_rm_disp32(Reg::Rdi, base_reg, off as i32);
-                self.buf.lea_rip_label(Reg::Rsi, drop_lbl);
-                self.buf.call(self.drop_array_fn_helper);
-            }
-            super::DropFieldAction::Array(None) => {
-                let f_skip = self.buf.new_label();
-                let f_dec = self.buf.new_label();
-                self.buf.mov_rm_disp32(Reg::Rax, base_reg, off as i32);
-                self.buf.test_rr(true, Reg::Rax, Reg::Rax);
-                self.buf.jcc(Cond::E, f_skip);
-                self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rax, -8);
-                self.buf.test_rr(true, Reg::Rcx, Reg::Rcx);
-                self.buf.jcc(Cond::Le, f_skip);
-                self.buf.cmp_r_imm32(true, Reg::Rcx, 1);
-                self.buf.jcc(Cond::Ne, f_dec);
-                self.buf.call(self.recycle_array_helper);
-                self.buf.jmp(f_skip);
-                self.buf.bind(f_dec);
-                self.buf.sub_r_imm32(Reg::Rcx, 1);
-                self.buf.mov_mr_disp32(Reg::Rax, -8, Reg::Rcx);
-                self.buf.bind(f_skip);
-            }
-            super::DropFieldAction::Block(c) => {
-                let f_skip = self.buf.new_label();
-                let f_dec = self.buf.new_label();
-                self.buf.mov_rm_disp32(Reg::Rax, base_reg, off as i32);
-                self.buf.test_rr(true, Reg::Rax, Reg::Rax);
-                self.buf.jcc(Cond::E, f_skip);
-                self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rax, -8);
-                self.buf.test_rr(true, Reg::Rcx, Reg::Rcx);
-                self.buf.jcc(Cond::Le, f_skip);
-                self.buf.cmp_r_imm32(true, Reg::Rcx, 1);
-                self.buf.jcc(Cond::Ne, f_dec);
-                self.buf.test_rr(true, Reg::R15, Reg::R15);
-                self.buf.jcc(Cond::E, f_skip);
-                self.buf.mov_rm_disp32(Reg::Rcx, Reg::R15, (c * 8) as i32);
-                self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::Rcx);
-                self.buf.mov_mr_disp32(Reg::R15, (c * 8) as i32, Reg::Rax);
-                self.buf.jmp(f_skip);
-                self.buf.bind(f_dec);
-                self.buf.sub_r_imm32(Reg::Rcx, 1);
-                self.buf.mov_mr_disp32(Reg::Rax, -8, Reg::Rcx);
-                self.buf.bind(f_skip);
-            }
-        }
-    }
-
-    fn emit_deep_drop_helpers(&mut self, needed: &[emela_core::TypeId]) {
-        for &ty in needed {
-            let lbl = self.deep_drop_labels[&ty];
-            let plan = self.deep_drop_plans[&ty].clone();
-            self.buf.bind(lbl);
-            let fast_ret = self.buf.new_label();
-            let dec_only = self.buf.new_label();
-            let recycle = self.buf.new_label();
-            let pop_ret = self.buf.new_label();
-            self.buf.test_rr(true, Reg::Rdi, Reg::Rdi);
-            self.buf.jcc(Cond::E, fast_ret);
-            self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rdi, -8);
-            self.buf.test_rr(true, Reg::Rcx, Reg::Rcx);
-            self.buf.jcc(Cond::Le, fast_ret);
-            self.buf.cmp_r_imm32(true, Reg::Rcx, 1);
-            self.buf.jcc(Cond::Ne, dec_only);
-
+        if self.runtime.core.allocator != AllocatorPolicy::NoHeap {
+            // _em_array_from_list(rdi = List[A], rsi = is_ref_elem) -> rax = Array[A] ([u64 len, elem_0..])
+            self.buf.bind(self.array_from_list_helper);
             self.buf.push(Reg::Rbp);
             self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
             self.buf.push(Reg::Rbx);
-            self.buf.sub_rsp_imm32(8); // 1 reg(8) + 8 = 16 -> rsp%16==0
-            self.buf.mov_rr(Reg::Rbx, Reg::Rdi);
-
-            let non_empty: Vec<(usize, Vec<(u32, super::DropFieldAction)>)> = plan
-                .variants
-                .iter()
-                .enumerate()
-                .filter(|(_, fs)| !fs.is_empty())
-                .map(|(i, fs)| (i, fs.clone()))
-                .collect();
-
-            // Emit variant fields with O(1)-stack tail-jump when last RC field is self-recursive.
-            let emit_variant_fields = |this: &mut Self,
-                                       fs: &[(u32, super::DropFieldAction)],
-                                       recycle_lbl: Label,
-                                       tail_lbl: Label| {
-                if let Some(&(tail_off, super::DropFieldAction::DeepType(t))) = fs.last()
-                    && t == ty
-                {
-                    for &(off, act) in &fs[..fs.len() - 1] {
-                        this.emit_drop_field_action_from_reg(Reg::Rbx, off, act);
-                    }
-                    this.buf.mov_rm_disp32(Reg::Rdi, Reg::Rbx, tail_off as i32);
-                    let skip_push = this.buf.new_label();
-                    this.buf.test_rr(true, Reg::R15, Reg::R15);
-                    this.buf.jcc(Cond::E, skip_push);
-                    this.buf
-                        .mov_rm_disp32(Reg::Rcx, Reg::R15, (plan.class * 8) as i32);
-                    this.buf.mov_mr_disp32(Reg::Rbx, 0, Reg::Rcx);
-                    this.buf
-                        .mov_mr_disp32(Reg::R15, (plan.class * 8) as i32, Reg::Rbx);
-                    this.buf.bind(skip_push);
-                    this.buf.add_rsp_imm32(8);
-                    this.buf.pop(Reg::Rbx);
-                    this.buf.pop(Reg::Rbp);
-                    this.buf.jmp(tail_lbl);
-                } else {
-                    for &(off, act) in fs {
-                        this.emit_drop_field_action_from_reg(Reg::Rbx, off, act);
-                    }
-                    this.buf.jmp(recycle_lbl);
-                }
-            };
-
-            if plan.is_enum && plan.variants.len() > 1 {
-                if !non_empty.is_empty() {
-                    self.buf.mov_rm_disp32(Reg::Rax, Reg::Rbx, 0); // tag
-                    let var_lbls: Vec<(Label, Vec<(u32, super::DropFieldAction)>)> = non_empty
-                        .into_iter()
-                        .map(|(v_idx, fs)| {
-                            let vl = self.buf.new_label();
-                            self.buf.cmp_r_imm32(true, Reg::Rax, v_idx as i32);
-                            self.buf.jcc(Cond::E, vl);
-                            (vl, fs)
-                        })
-                        .collect();
-                    self.buf.jmp(recycle);
-                    for (vl, fs) in var_lbls {
-                        self.buf.bind(vl);
-                        emit_variant_fields(self, &fs, recycle, lbl);
-                    }
-                }
-            } else if let Some((_, fs)) = non_empty.first() {
-                emit_variant_fields(self, fs, recycle, lbl);
-            }
-
-            self.buf.bind(recycle);
-            self.buf.test_rr(true, Reg::R15, Reg::R15);
-            self.buf.jcc(Cond::E, pop_ret);
-            self.buf
-                .mov_rm_disp32(Reg::Rcx, Reg::R15, (plan.class * 8) as i32);
-            self.buf.mov_mr_disp32(Reg::Rbx, 0, Reg::Rcx);
-            self.buf
-                .mov_mr_disp32(Reg::R15, (plan.class * 8) as i32, Reg::Rbx);
-            self.buf.bind(pop_ret);
+            self.buf.push(Reg::R12);
+            self.buf.push(Reg::R13);
+            self.buf.sub_rsp_imm32(8); // 3 regs(24) + 8 = 32 -> rsp%16==0
+            self.buf.mov_rr(Reg::Rbx, Reg::Rdi); // list
+            self.buf.mov_rr(Reg::R13, Reg::Rsi); // is_ref
+            self.buf.mov_imm32(Reg::R12, 0); // len
+            self.buf.mov_rr(Reg::Rcx, Reg::Rbx);
+            let afl_cnt = self.buf.new_label();
+            let afl_cnt_done = self.buf.new_label();
+            self.buf.bind(afl_cnt);
+            self.buf.test_rr(true, Reg::Rcx, Reg::Rcx);
+            self.buf.jcc(Cond::E, afl_cnt_done);
+            self.buf.add_r_imm32(Reg::R12, 1);
+            self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rcx, 8);
+            self.buf.jmp(afl_cnt);
+            self.buf.bind(afl_cnt_done);
+            self.buf.mov_rr(Reg::Rdi, Reg::R12);
+            self.buf.add_r_imm32(Reg::Rdi, 1);
+            self.buf.shl_imm(true, Reg::Rdi, 3);
+            self.buf.mov_rr(Reg::Rsi, Reg::R13);
+            self.buf.shl_imm(true, Reg::Rsi, 63); // DESC_REF_ARRAY if is_ref != 0
+            self.buf.call(self.alloc_rc_helper); // rax = arr
+            self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::R12);
+            self.buf.mov_rr(Reg::Rsi, Reg::Rbx);
+            self.buf.mov_imm32(Reg::Rdx, 1);
+            let afl_cp = self.buf.new_label();
+            let afl_no_dup = self.buf.new_label();
+            let afl_cp_done = self.buf.new_label();
+            self.buf.bind(afl_cp);
+            self.buf.test_rr(true, Reg::Rsi, Reg::Rsi);
+            self.buf.jcc(Cond::E, afl_cp_done);
+            self.buf.mov_rm_disp32(Reg::R8, Reg::Rsi, 0);
+            self.buf.test_rr(true, Reg::R13, Reg::R13);
+            self.buf.jcc(Cond::E, afl_no_dup);
+            self.emit_inline_dup(Reg::R8);
+            self.buf.bind(afl_no_dup);
+            self.buf.mov_mr_indexed8(Reg::Rax, Reg::Rdx, Reg::R8);
+            self.buf.add_r_imm32(Reg::Rdx, 1);
+            self.buf.mov_rm_disp32(Reg::Rsi, Reg::Rsi, 8);
+            self.buf.jmp(afl_cp);
+            self.buf.bind(afl_cp_done);
             self.buf.add_rsp_imm32(8);
+            self.buf.pop(Reg::R13);
+            self.buf.pop(Reg::R12);
             self.buf.pop(Reg::Rbx);
             self.buf.pop(Reg::Rbp);
             self.buf.ret();
 
-            self.buf.bind(dec_only);
-            self.buf.sub_r_imm32(Reg::Rcx, 1);
-            self.buf.mov_mr_disp32(Reg::Rdi, -8, Reg::Rcx);
-            self.buf.bind(fast_ret);
+            // _em_array_to_list(rdi = Array[A]) -> rax = List[A]
+            self.buf.bind(self.array_to_list_helper);
+            self.buf.push(Reg::Rbp);
+            self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+            self.buf.push(Reg::Rbx);
+            self.buf.push(Reg::R12);
+            self.buf.push(Reg::R13);
+            self.buf.sub_rsp_imm32(24); // 3 regs(24) + 24 = 48 -> rsp%16==0
+            self.buf.mov_rr(Reg::Rbx, Reg::Rdi); // arr
+            self.buf.mov_rm_disp32(Reg::R12, Reg::Rbx, 0); // idx = len
+            self.buf.mov_rm_disp32(Reg::Rax, Reg::Rbx, -8);
+            self.buf.shr_imm(true, Reg::Rax, 63);
+            self.buf.mov_mr_disp32(Reg::Rbp, -32, Reg::Rax); // is_ref
+            self.buf.mov_imm32(Reg::R13, 0); // list = NULL
+            let atl_lp = self.buf.new_label();
+            let atl_no_dup = self.buf.new_label();
+            let atl_done = self.buf.new_label();
+            self.buf.bind(atl_lp);
+            self.buf.test_rr(true, Reg::R12, Reg::R12);
+            self.buf.jcc(Cond::E, atl_done);
+            self.buf.mov_imm32(Reg::Rdi, 16);
+            self.buf.mov_rm_disp32(Reg::Rsi, Reg::Rbp, -32);
+            self.buf.mov_imm32(Reg::Rcx, 2);
+            self.buf.or_rr(true, Reg::Rsi, Reg::Rcx); // ref_mask = 0b10 | is_ref
+            self.buf.call(self.alloc_rc_helper);
+            self.buf.mov_rm_indexed8(Reg::Rdx, Reg::Rbx, Reg::R12);
+            self.buf.mov_rm_disp32(Reg::R8, Reg::Rbp, -32);
+            self.buf.test_rr(true, Reg::R8, Reg::R8);
+            self.buf.jcc(Cond::E, atl_no_dup);
+            self.emit_inline_dup(Reg::Rdx);
+            self.buf.bind(atl_no_dup);
+            self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::Rdx);
+            self.buf.mov_mr_disp32(Reg::Rax, 8, Reg::R13);
+            self.buf.mov_rr(Reg::R13, Reg::Rax);
+            self.buf.sub_r_imm32(Reg::R12, 1);
+            self.buf.jmp(atl_lp);
+            self.buf.bind(atl_done);
+            self.buf.mov_rr(Reg::Rax, Reg::R13);
+            self.buf.add_rsp_imm32(24);
+            self.buf.pop(Reg::R13);
+            self.buf.pop(Reg::R12);
+            self.buf.pop(Reg::Rbx);
+            self.buf.pop(Reg::Rbp);
+            self.buf.ret();
+
+            // _em_array_get(rdi = Array[A], rsi = i32 index) -> rax = Option[A]
+            self.buf.bind(self.array_get_helper);
+            self.buf.movsxd(Reg::Rsi, Reg::Rsi);
+            self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rdi, 0); // len
+            let ag_oob = self.buf.new_label();
+            let ag_no_dup = self.buf.new_label();
+            self.buf.cmp_rr(Reg::Rsi, Reg::Rcx);
+            self.buf.jcc(Cond::Ae, ag_oob); // unsigned >= catches < 0 and >= len
+            self.buf.push(Reg::Rbp);
+            self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+            self.buf.push(Reg::Rbx);
+            self.buf.push(Reg::R12); // 2 regs -> rsp%16==0
+            self.buf.mov_rm_disp32(Reg::R12, Reg::Rdi, -8);
+            self.buf.shr_imm(true, Reg::R12, 63); // is_ref
+            self.buf.add_r_imm32(Reg::Rsi, 1);
+            self.buf.mov_rm_indexed8(Reg::Rbx, Reg::Rdi, Reg::Rsi); // elem
+            self.buf.test_rr(true, Reg::R12, Reg::R12);
+            self.buf.jcc(Cond::E, ag_no_dup);
+            self.emit_inline_dup(Reg::Rbx);
+            self.buf.bind(ag_no_dup);
+            self.buf.mov_imm32(Reg::Rdi, 16);
+            self.buf.mov_rr(Reg::Rsi, Reg::R12);
+            self.buf.shl_imm(true, Reg::Rsi, 1); // ref_mask = is_ref << 1
+            self.buf.call(self.alloc_rc_helper);
+            self.buf.mov_imm32(Reg::Rcx, 0); // Some tag = 0
+            self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::Rcx);
+            self.buf.mov_mr_disp32(Reg::Rax, 8, Reg::Rbx);
+            self.buf.pop(Reg::R12);
+            self.buf.pop(Reg::Rbx);
+            self.buf.pop(Reg::Rbp);
+            self.buf.ret();
+            self.buf.bind(ag_oob);
+            self.buf.lea_rip_label(Reg::Rax, option_none);
+            self.buf.ret();
+
+            // _em_array_set(rdi = owned Array[A], rsi = i32 index, rdx = borrowed value) -> rax = Array[A]
+            // Unique fast path (`rc == 1`): writes in place in O(1) without allocating!
+            // Slots: [rbp-32]=is_ref, [rbp-40]=len, [rbp-48]=slot/new_arr.
+            self.buf.bind(self.array_set_helper);
+            self.buf.push(Reg::Rbp);
+            self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+            self.buf.push(Reg::Rbx);
+            self.buf.push(Reg::R12);
+            self.buf.push(Reg::R13);
+            self.buf.sub_rsp_imm32(24); // 3 regs(24) + 24 = 48 -> rsp%16==0
+            self.buf.mov_rr(Reg::Rbx, Reg::Rdi); // old arr (owned!)
+            self.buf.movsxd(Reg::R12, Reg::Rsi); // index
+            self.buf.mov_rr(Reg::R13, Reg::Rdx); // value (borrowed)
+            self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbx, 0); // len
+            let aset_in_bounds = self.buf.new_label();
+            self.buf.cmp_rr(Reg::R12, Reg::Rcx);
+            self.buf.jcc(Cond::B, aset_in_bounds);
+            self.buf.mov_mr_disp32(Reg::Rbp, -40, Reg::Rcx);
+            self.emit_inline_drop(Reg::Rbx);
+            self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbp, -40);
+            self.emit_m7_array_set_oob();
+
+            self.buf.bind(aset_in_bounds);
+            self.buf.mov_mr_disp32(Reg::Rbp, -40, Reg::Rcx); // len
+            self.buf.mov_rm_disp32(Reg::Rax, Reg::Rbx, -8);
+            self.buf.shr_imm(true, Reg::Rax, 63);
+            self.buf.mov_mr_disp32(Reg::Rbp, -32, Reg::Rax); // is_ref
+            self.buf.mov_rm32_disp32(Reg::Rdx, Reg::Rbx, -16); // rc
+            let aset_copy = self.buf.new_label();
+            let aset_inplace_val = self.buf.new_label();
+            let aset_done = self.buf.new_label();
+            self.buf.cmp_r_imm32(false, Reg::Rdx, 1);
+            self.buf.jcc(Cond::Ne, aset_copy);
+
+            // Unique in-place mutation (`rc == 1`).
+            self.buf.lea_rm_disp32(Reg::R8, Reg::R12, 1); // slot = idx + 1
+            self.buf.test_rr(true, Reg::Rax, Reg::Rax);
+            self.buf.jcc(Cond::E, aset_inplace_val);
+            // Dup new value BEFORE dropping old slot so self-aliasing (`a[i] = a[i]`) stays live.
+            self.buf.mov_mr_disp32(Reg::Rbp, -48, Reg::R8);
+            self.emit_inline_dup(Reg::R13);
+            self.buf.mov_rm_disp32(Reg::R8, Reg::Rbp, -48);
+            self.buf.mov_rm_indexed8(Reg::Rdi, Reg::Rbx, Reg::R8); // old elem
+            self.buf.mov_mr_indexed8(Reg::Rbx, Reg::R8, Reg::R13);
+            self.emit_inline_drop(Reg::Rdi);
+            self.buf.mov_rr(Reg::Rax, Reg::Rbx);
+            self.buf.jmp(aset_done);
+
+            self.buf.bind(aset_inplace_val);
+            self.buf.mov_mr_indexed8(Reg::Rbx, Reg::R8, Reg::R13);
+            self.buf.mov_rr(Reg::Rax, Reg::Rbx);
+            self.buf.jmp(aset_done);
+
+            // Shared COW copy (`rc != 1`).
+            self.buf.bind(aset_copy);
+            self.buf.mov_rm_disp32(Reg::Rdi, Reg::Rbp, -40);
+            self.buf.add_r_imm32(Reg::Rdi, 1);
+            self.buf.shl_imm(true, Reg::Rdi, 3);
+            self.buf.mov_rm_disp32(Reg::Rsi, Reg::Rbp, -32);
+            self.buf.shl_imm(true, Reg::Rsi, 63);
+            self.buf.call(self.alloc_rc_helper); // rax = new arr
+            self.buf.mov_rm_disp32(Reg::R8, Reg::Rbp, -40); // len
+            self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::R8);
+            self.buf.lea_rm_disp32(Reg::R9, Reg::R12, 1); // target slot = idx + 1
+            self.buf.mov_rm_disp32(Reg::R10, Reg::Rbp, -32); // is_ref
+            self.buf.mov_imm32(Reg::R11, 1); // slot = 1
+            let aset_cp = self.buf.new_label();
+            let aset_cp_no_dup = self.buf.new_label();
+            let aset_cp_next = self.buf.new_label();
+            let aset_cp_done = self.buf.new_label();
+            let aset_val_store = self.buf.new_label();
+            self.buf.bind(aset_cp);
+            self.buf.cmp_rr(Reg::R11, Reg::R8);
+            self.buf.jcc(Cond::G, aset_cp_done);
+            self.buf.cmp_rr(Reg::R11, Reg::R9);
+            self.buf.jcc(Cond::E, aset_cp_next);
+            self.buf.mov_rm_indexed8(Reg::Rsi, Reg::Rbx, Reg::R11);
+            self.buf.test_rr(true, Reg::R10, Reg::R10);
+            self.buf.jcc(Cond::E, aset_cp_no_dup);
+            self.emit_inline_dup(Reg::Rsi);
+            self.buf.bind(aset_cp_no_dup);
+            self.buf.mov_mr_indexed8(Reg::Rax, Reg::R11, Reg::Rsi);
+            self.buf.bind(aset_cp_next);
+            self.buf.add_r_imm32_sized(true, Reg::R11, 1);
+            self.buf.jmp(aset_cp);
+            self.buf.bind(aset_cp_done);
+            self.buf.test_rr(true, Reg::R10, Reg::R10);
+            self.buf.jcc(Cond::E, aset_val_store);
+            self.emit_inline_dup(Reg::R13);
+            self.buf.bind(aset_val_store);
+            self.buf.mov_mr_indexed8(Reg::Rax, Reg::R9, Reg::R13);
+            self.buf.mov_mr_disp32(Reg::Rbp, -48, Reg::Rax);
+            self.emit_inline_drop(Reg::Rbx);
+            self.buf.mov_rm_disp32(Reg::Rax, Reg::Rbp, -48);
+            self.buf.bind(aset_done);
+            self.buf.add_rsp_imm32(24);
+            self.buf.pop(Reg::R13);
+            self.buf.pop(Reg::R12);
+            self.buf.pop(Reg::Rbx);
+            self.buf.pop(Reg::Rbp);
+            self.buf.ret();
+
+            // _em_array_slice(rdi = Array[A], rsi = i32 from, rdx = i32 to) -> rax = Array[A]
+            // Slots: [rbp-32]=is_ref.
+            self.buf.bind(self.array_slice_helper);
+            self.buf.push(Reg::Rbp);
+            self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+            self.buf.push(Reg::Rbx);
+            self.buf.push(Reg::R12);
+            self.buf.push(Reg::R13);
+            self.buf.sub_rsp_imm32(24); // 3 regs(24) + 24 = 48 -> rsp%16==0
+            self.buf.mov_rr(Reg::Rbx, Reg::Rdi); // arr
+            self.buf.mov_rm_disp32(Reg::Rax, Reg::Rbx, -8);
+            self.buf.shr_imm(true, Reg::Rax, 63);
+            self.buf.mov_mr_disp32(Reg::Rbp, -32, Reg::Rax); // is_ref
+            self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbx, 0); // n
+            self.buf.movsxd(Reg::R12, Reg::Rsi); // from
+            self.buf.movsxd(Reg::R13, Reg::Rdx); // to
+            let f_ge0 = self.buf.new_label();
+            self.buf.cmp_r_imm32(true, Reg::R12, 0);
+            self.buf.jcc(Cond::Ge, f_ge0);
+            self.buf.mov_imm32(Reg::R12, 0);
+            self.buf.bind(f_ge0);
+            let f_len = self.buf.new_label();
+            self.buf.cmp_rr(Reg::R12, Reg::Rcx);
+            self.buf.jcc(Cond::Le, f_len);
+            self.buf.mov_rr(Reg::R12, Reg::Rcx);
+            self.buf.bind(f_len);
+            let t_ge0 = self.buf.new_label();
+            self.buf.cmp_r_imm32(true, Reg::R13, 0);
+            self.buf.jcc(Cond::Ge, t_ge0);
+            self.buf.mov_imm32(Reg::R13, 0);
+            self.buf.bind(t_ge0);
+            let t_len = self.buf.new_label();
+            self.buf.cmp_rr(Reg::R13, Reg::Rcx);
+            self.buf.jcc(Cond::Le, t_len);
+            self.buf.mov_rr(Reg::R13, Reg::Rcx);
+            self.buf.bind(t_len);
+            self.buf.sub_rr(Reg::R13, Reg::R12); // r13 = count
+            let cnt_ok = self.buf.new_label();
+            self.buf.cmp_r_imm32(true, Reg::R13, 0);
+            self.buf.jcc(Cond::Ge, cnt_ok);
+            self.buf.mov_imm32(Reg::R13, 0);
+            self.buf.bind(cnt_ok);
+            self.buf.mov_rr(Reg::Rdi, Reg::R13);
+            self.buf.add_r_imm32(Reg::Rdi, 1);
+            self.buf.shl_imm(true, Reg::Rdi, 3);
+            self.buf.mov_rm_disp32(Reg::Rsi, Reg::Rbp, -32);
+            self.buf.shl_imm(true, Reg::Rsi, 63);
+            self.buf.call(self.alloc_rc_helper); // rax = out
+            self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::R13);
+            self.buf.mov_rm_disp32(Reg::R10, Reg::Rbp, -32); // is_ref
+            self.buf.mov_imm32(Reg::R11, 0); // i = 0
+            let sl_cp = self.buf.new_label();
+            let sl_no_dup = self.buf.new_label();
+            let sl_done = self.buf.new_label();
+            self.buf.bind(sl_cp);
+            self.buf.cmp_rr(Reg::R11, Reg::R13);
+            self.buf.jcc(Cond::Ge, sl_done);
+            self.buf.mov_rr(Reg::R8, Reg::R12);
+            self.buf.add_rr(Reg::R8, Reg::R11);
+            self.buf.add_r_imm32(Reg::R8, 1);
+            self.buf.mov_rm_indexed8(Reg::Rdx, Reg::Rbx, Reg::R8);
+            self.buf.test_rr(true, Reg::R10, Reg::R10);
+            self.buf.jcc(Cond::E, sl_no_dup);
+            self.emit_inline_dup(Reg::Rdx);
+            self.buf.bind(sl_no_dup);
+            self.buf.mov_rr(Reg::R9, Reg::R11);
+            self.buf.add_r_imm32(Reg::R9, 1);
+            self.buf.mov_mr_indexed8(Reg::Rax, Reg::R9, Reg::Rdx);
+            self.buf.add_r_imm32(Reg::R11, 1);
+            self.buf.jmp(sl_cp);
+            self.buf.bind(sl_done);
+            self.buf.add_rsp_imm32(24);
+            self.buf.pop(Reg::R13);
+            self.buf.pop(Reg::R12);
+            self.buf.pop(Reg::Rbx);
+            self.buf.pop(Reg::Rbp);
+            self.buf.ret();
+
+            // _em_array_concat(rdi = List[Array[A]], rsi = is_ref_elem) -> rax = Array[A]
+            self.buf.bind(self.array_concat_helper);
+            self.buf.push(Reg::Rbp);
+            self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+            self.buf.push(Reg::Rbx);
+            self.buf.push(Reg::R12);
+            self.buf.push(Reg::R13);
+            self.buf.sub_rsp_imm32(8); // 3 regs(24) + 8 = 32 -> rsp%16==0
+            self.buf.mov_rr(Reg::Rbx, Reg::Rdi); // parts
+            self.buf.mov_rr(Reg::R13, Reg::Rsi); // is_ref
+            self.buf.mov_imm32(Reg::R12, 0); // total
+            self.buf.mov_rr(Reg::Rcx, Reg::Rbx);
+            let ac_p1 = self.buf.new_label();
+            let ac_p1_done = self.buf.new_label();
+            self.buf.bind(ac_p1);
+            self.buf.test_rr(true, Reg::Rcx, Reg::Rcx);
+            self.buf.jcc(Cond::E, ac_p1_done);
+            self.buf.mov_rm_disp32(Reg::Rdx, Reg::Rcx, 0);
+            self.buf.mov_rm_disp32(Reg::Rdx, Reg::Rdx, 0);
+            self.buf.add_rr(Reg::R12, Reg::Rdx);
+            self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rcx, 8);
+            self.buf.jmp(ac_p1);
+            self.buf.bind(ac_p1_done);
+            self.buf.mov_rr(Reg::Rdi, Reg::R12);
+            self.buf.add_r_imm32(Reg::Rdi, 1);
+            self.buf.shl_imm(true, Reg::Rdi, 3);
+            self.buf.mov_rr(Reg::Rsi, Reg::R13);
+            self.buf.shl_imm(true, Reg::Rsi, 63);
+            self.buf.call(self.alloc_rc_helper); // rax = out
+            self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::R12);
+            self.buf.mov_rr(Reg::R8, Reg::Rbx); // parts cursor
+            self.buf.mov_imm32(Reg::R9, 1); // dst word idx
+            let ac_outer = self.buf.new_label();
+            let ac_done = self.buf.new_label();
+            self.buf.bind(ac_outer);
+            self.buf.test_rr(true, Reg::R8, Reg::R8);
+            self.buf.jcc(Cond::E, ac_done);
+            self.buf.mov_rm_disp32(Reg::R10, Reg::R8, 0); // part arr
+            self.buf.mov_rm_disp32(Reg::R11, Reg::R10, 0); // part len
+            self.buf.mov_imm32(Reg::Rsi, 1);
+            let ac_inner = self.buf.new_label();
+            let ac_no_dup = self.buf.new_label();
+            let ac_inner_done = self.buf.new_label();
+            self.buf.bind(ac_inner);
+            self.buf.cmp_rr(Reg::Rsi, Reg::R11);
+            self.buf.jcc(Cond::G, ac_inner_done);
+            self.buf.mov_rm_indexed8(Reg::Rdx, Reg::R10, Reg::Rsi);
+            self.buf.test_rr(true, Reg::R13, Reg::R13);
+            self.buf.jcc(Cond::E, ac_no_dup);
+            self.emit_inline_dup(Reg::Rdx);
+            self.buf.bind(ac_no_dup);
+            self.buf.mov_mr_indexed8(Reg::Rax, Reg::R9, Reg::Rdx);
+            self.buf.add_r_imm32(Reg::R9, 1);
+            self.buf.add_r_imm32(Reg::Rsi, 1);
+            self.buf.jmp(ac_inner);
+            self.buf.bind(ac_inner_done);
+            self.buf.mov_rm_disp32(Reg::R8, Reg::R8, 8);
+            self.buf.jmp(ac_outer);
+            self.buf.bind(ac_done);
+            self.buf.add_rsp_imm32(8);
+            self.buf.pop(Reg::R13);
+            self.buf.pop(Reg::R12);
+            self.buf.pop(Reg::Rbx);
+            self.buf.pop(Reg::Rbp);
+            self.buf.ret();
+
+            // _em_array_map_range(rdi = i32 lo, rsi = i32 hi, rdx = closure_f, rcx = is_ref_elem) -> rax = Array[A]
+            // Slots: [rbp-32]=out_arr, [rbp-40]=i, [rbp-48]=is_ref.
+            self.buf.bind(self.array_map_range_helper);
+            self.buf.push(Reg::Rbp);
+            self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+            self.buf.push(Reg::Rbx);
+            self.buf.push(Reg::R12);
+            self.buf.push(Reg::R13);
+            self.buf.sub_rsp_imm32(24); // 3 regs(24) + 24 = 48 -> rsp%16==0
+            self.buf.movsxd(Reg::Rbx, Reg::Rdi); // lo
+            self.buf.mov_mr_disp32(Reg::Rbp, -48, Reg::Rcx); // is_ref
+            self.buf.movsxd(Reg::Rcx, Reg::Rsi); // hi
+            self.buf.mov_rr(Reg::R12, Reg::Rdx); // closure_f
+            self.buf.mov_rr(Reg::R13, Reg::Rcx);
+            self.buf.sub_rr(Reg::R13, Reg::Rbx); // count
+            let mr_ok = self.buf.new_label();
+            self.buf.cmp_r_imm32(true, Reg::R13, 0);
+            self.buf.jcc(Cond::Ge, mr_ok);
+            self.buf.mov_imm32(Reg::R13, 0);
+            self.buf.bind(mr_ok);
+            self.buf.mov_rr(Reg::Rdi, Reg::R13);
+            self.buf.add_r_imm32(Reg::Rdi, 1);
+            self.buf.shl_imm(true, Reg::Rdi, 3);
+            self.buf.mov_rm_disp32(Reg::Rsi, Reg::Rbp, -48);
+            self.buf.shl_imm(true, Reg::Rsi, 63);
+            self.buf.call(self.alloc_rc_helper);
+            self.buf.mov_mr_disp32(Reg::Rbp, -32, Reg::Rax); // out_arr
+            self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::R13);
+            self.buf.mov_imm32(Reg::Rax, 0);
+            self.buf.mov_mr_disp32(Reg::Rbp, -40, Reg::Rax); // i = 0
+            let mr_lp = self.buf.new_label();
+            let mr_done = self.buf.new_label();
+            self.buf.bind(mr_lp);
+            self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbp, -40); // i
+            self.buf.cmp_rr(Reg::Rcx, Reg::R13);
+            self.buf.jcc(Cond::Ge, mr_done);
+            self.buf.mov_rr(Reg::Rdi, Reg::R12); // arg0 = closure env
+            self.buf.mov_rr(Reg::Rsi, Reg::Rbx);
+            self.buf.add_rr_sized(false, Reg::Rsi, Reg::Rcx); // wrapping i32: lo + i
+            self.buf.mov_imm32(Reg::Rdx, 0); // null ev if closure expects one
+            self.buf.mov_rm_disp32(Reg::Rax, Reg::R12, 0);
+            self.buf.call_r(Reg::Rax);
+            self.buf.mov_rm_disp32(Reg::R8, Reg::Rbp, -32); // out_arr
+            self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbp, -40); // i
+            self.buf.mov_rr(Reg::Rdx, Reg::Rcx);
+            self.buf.add_r_imm32(Reg::Rdx, 1);
+            self.buf.mov_mr_indexed8(Reg::R8, Reg::Rdx, Reg::Rax);
+            self.buf.add_r_imm32(Reg::Rcx, 1);
+            self.buf.mov_mr_disp32(Reg::Rbp, -40, Reg::Rcx);
+            self.buf.jmp(mr_lp);
+            self.buf.bind(mr_done);
+            self.buf.mov_rm_disp32(Reg::Rax, Reg::Rbp, -32);
+            self.buf.add_rsp_imm32(24);
+            self.buf.pop(Reg::R13);
+            self.buf.pop(Reg::R12);
+            self.buf.pop(Reg::Rbx);
+            self.buf.pop(Reg::Rbp);
+            self.buf.ret();
+        }
+
+        if self.string_needs.float_to_string {
+            self.emit_float_to_str_helper();
+        }
+        if self.string_needs.any() {
+            self.emit_string_helpers(option_none);
+        }
+        self.emit_bytes_runtime_helpers();
+        self.emit_m7_runtime_helpers();
+        self.emit_numeric_runtime_helpers(option_none);
+        self.emit_host_runtime_helpers();
+        if self.uses_fmod {
+            self.emit_fmod_helper();
+        }
+    }
+
+    /// Emits demand-driven exact bit-level IEEE-754 binary64 `fmod` helper.
+    ///
+    /// Contract: `_em_fmod(xmm0 = x, xmm1 = y) -> xmm0 = fmod(x, y)`.
+    /// Uses only caller-saved scratch registers (`rax, rcx, rdx, rsi, rdi, r8..=r11, xmm0`);
+    /// no stack frame.
+    fn emit_fmod_helper(&mut self) {
+        let ret_nan = self.buf.new_label();
+        let ret_x = self.buf.new_label();
+        let ret_zero = self.buf.new_label();
+        let x_norm = self.buf.new_label();
+        let x_unpacked = self.buf.new_label();
+        let y_norm = self.buf.new_label();
+        let y_unpacked = self.buf.new_label();
+        let loop_lbl = self.buf.new_label();
+        let skip_sub = self.buf.new_label();
+        let loop_done = self.buf.new_label();
+        let pack_sub = self.buf.new_label();
+
+        self.buf.bind(self.fmod_helper);
+        self.buf.movq_r64_xmm(Reg::Rax, 0);
+        self.buf.movq_r64_xmm(Reg::Rdx, 1);
+        self.buf.mov_imm64(Reg::R8, 0x8000_0000_0000_0000);
+        self.buf.and_rr(true, Reg::R8, Reg::Rax); // r8 = sx
+        self.buf.mov_imm64(Reg::Rcx, 0x7fff_ffff_ffff_ffff);
+        self.buf.mov_rr(Reg::Rdi, Reg::Rax);
+        self.buf.and_rr(true, Reg::Rdi, Reg::Rcx); // rdi = ax
+        self.buf.mov_rr(Reg::Rsi, Reg::Rdx);
+        self.buf.and_rr(true, Reg::Rsi, Reg::Rcx); // rsi = ay
+
+        self.buf.test_rr(true, Reg::Rsi, Reg::Rsi);
+        self.buf.jcc(Cond::E, ret_nan);
+        self.buf.mov_imm64(Reg::Rcx, 0x7ff0_0000_0000_0000);
+        self.buf.cmp_rr(Reg::Rdi, Reg::Rcx);
+        self.buf.jcc(Cond::Ae, ret_nan); // ax >= Inf
+        self.buf.cmp_rr(Reg::Rsi, Reg::Rcx);
+        self.buf.jcc(Cond::A, ret_nan); // ay > Inf (NaN)
+
+        self.buf.cmp_rr(Reg::Rdi, Reg::Rsi);
+        self.buf.jcc(Cond::B, ret_x); // ax < ay
+        self.buf.jcc(Cond::E, ret_zero); // ax == ay
+
+        self.buf.mov_imm64(Reg::Rax, 0x000f_ffff_ffff_ffff);
+        self.buf.mov_imm64(Reg::Rdx, 1u64 << 52);
+
+        // Unpack x -> (rdi = ex, r9 = mx).
+        self.buf.mov_rr(Reg::R9, Reg::Rdi);
+        self.buf.and_rr(true, Reg::R9, Reg::Rax);
+        self.buf.shr_imm(true, Reg::Rdi, 52);
+        self.buf.test_rr(true, Reg::Rdi, Reg::Rdi);
+        self.buf.jcc(Cond::Ne, x_norm);
+        self.buf.bsr_rr(Reg::R11, Reg::R9);
+        self.buf.mov_imm32(Reg::Rcx, 52);
+        self.buf.sub_rr(Reg::Rcx, Reg::R11);
+        self.buf.shl_cl(true, Reg::R9);
+        self.buf.mov_imm32(Reg::Rdi, 1);
+        self.buf.sub_rr(Reg::Rdi, Reg::Rcx);
+        self.buf.jmp(x_unpacked);
+        self.buf.bind(x_norm);
+        self.buf.or_rr(true, Reg::R9, Reg::Rdx);
+        self.buf.bind(x_unpacked);
+
+        // Unpack y -> (rsi = ey, r10 = my).
+        self.buf.mov_rr(Reg::R10, Reg::Rsi);
+        self.buf.and_rr(true, Reg::R10, Reg::Rax);
+        self.buf.shr_imm(true, Reg::Rsi, 52);
+        self.buf.test_rr(true, Reg::Rsi, Reg::Rsi);
+        self.buf.jcc(Cond::Ne, y_norm);
+        self.buf.bsr_rr(Reg::R11, Reg::R10);
+        self.buf.mov_imm32(Reg::Rcx, 52);
+        self.buf.sub_rr(Reg::Rcx, Reg::R11);
+        self.buf.shl_cl(true, Reg::R10);
+        self.buf.mov_imm32(Reg::Rsi, 1);
+        self.buf.sub_rr(Reg::Rsi, Reg::Rcx);
+        self.buf.jmp(y_unpacked);
+        self.buf.bind(y_norm);
+        self.buf.or_rr(true, Reg::R10, Reg::Rdx);
+        self.buf.bind(y_unpacked);
+
+        // Reduction loop: r11 = n = ex - ey >= 0.
+        self.buf.mov_rr(Reg::R11, Reg::Rdi);
+        self.buf.sub_rr(Reg::R11, Reg::Rsi);
+        self.buf.bind(loop_lbl);
+        self.buf.cmp_rr(Reg::R9, Reg::R10);
+        self.buf.jcc(Cond::B, skip_sub);
+        self.buf.sub_rr(Reg::R9, Reg::R10);
+        self.buf.test_rr(true, Reg::R9, Reg::R9);
+        self.buf.jcc(Cond::E, ret_zero);
+        self.buf.bind(skip_sub);
+        self.buf.test_rr(true, Reg::R11, Reg::R11);
+        self.buf.jcc(Cond::E, loop_done);
+        self.buf.shl_imm(true, Reg::R9, 1);
+        self.buf.sub_r_imm32_sized(true, Reg::R11, 1);
+        self.buf.jmp(loop_lbl);
+        self.buf.bind(loop_done);
+
+        // Re-pack (r8 = sx, rsi = ey, r9 = mx).
+        self.buf.test_rr(true, Reg::R9, Reg::R9);
+        self.buf.jcc(Cond::E, ret_zero);
+        self.buf.bsr_rr(Reg::R11, Reg::R9);
+        self.buf.mov_imm32(Reg::Rcx, 52);
+        self.buf.sub_rr(Reg::Rcx, Reg::R11);
+        self.buf.shl_cl(true, Reg::R9);
+        self.buf.sub_rr(Reg::Rsi, Reg::Rcx);
+        self.buf.cmp_r_imm32(true, Reg::Rsi, 0);
+        self.buf.jcc(Cond::Le, pack_sub);
+
+        self.buf.and_rr(true, Reg::R9, Reg::Rax);
+        self.buf.shl_imm(true, Reg::Rsi, 52);
+        self.buf.or_rr(true, Reg::R9, Reg::Rsi);
+        self.buf.or_rr(true, Reg::R9, Reg::R8);
+        self.buf.movq_xmm_r64(0, Reg::R9);
+        self.buf.ret();
+
+        self.buf.bind(pack_sub);
+        self.buf.mov_imm32(Reg::Rcx, 1);
+        self.buf.sub_rr(Reg::Rcx, Reg::Rsi);
+        self.buf.shr_cl(true, Reg::R9);
+        self.buf.or_rr(true, Reg::R9, Reg::R8);
+        self.buf.movq_xmm_r64(0, Reg::R9);
+        self.buf.ret();
+
+        self.buf.bind(ret_x);
+        self.buf.ret();
+
+        self.buf.bind(ret_zero);
+        self.buf.movq_xmm_r64(0, Reg::R8);
+        self.buf.ret();
+
+        self.buf.bind(ret_nan);
+        self.buf.mov_imm64(Reg::Rax, 0x7ff8_0000_0000_0000);
+        self.buf.movq_xmm_r64(0, Reg::Rax);
+        self.buf.ret();
+    }
+
+    /// Emits demand-driven Ryu `d2s` shortest round-trip `Float.to_string` helper (`[float_fmt]`).
+    /// Only emitted when `Builtin::FloatToString` is reachable, keeping non-float binaries free
+    /// of the ~9.9 KiB `pow5` lookup tables.
+    ///
+    /// Contract: `_em_float_to_str(rdi = f64_bits) -> rax = String`.
+    /// Preserves `rbx, rbp, r12, r13, r14, r15`; maintains 16-byte stack alignment before calls.
+    fn emit_float_to_str_helper(&mut self) {
+        let nan_str = self.intern_string("NaN");
+        let inf_str = self.intern_string("Infinity");
+        let ninf_str = self.intern_string("-Infinity");
+        let zero_str = self.intern_string("0.0");
+        let inv_tbl = self
+            .buf
+            .add_rodata(crate::float_fmt::pow5_inv_split_bytes());
+        let fwd_tbl = self.buf.add_rodata(crate::float_fmt::pow5_split_bytes());
+
+        // Leaf sub-helper: `_em_ryu_mul_shift(rdi = m, rsi = entry_ptr, rdx = j) -> rax`.
+        let mul_shift_lbl = self.buf.new_label();
+        self.buf.bind(mul_shift_lbl);
+        self.buf.mov_rr(Reg::Rcx, Reg::Rdx); // j
+        self.buf.mov_rr(Reg::Rax, Reg::Rdi);
+        self.buf.mov_rm_disp32(Reg::R9, Reg::Rsi, 0); // lo
+        self.buf.mul_r64(Reg::R9); // rdx:rax = m * lo
+        self.buf.mov_rr(Reg::R8, Reg::Rdx); // b0_hi
+        self.buf.mov_rr(Reg::Rax, Reg::Rdi);
+        self.buf.mov_rm_disp32(Reg::R9, Reg::Rsi, 8); // hi
+        self.buf.mul_r64(Reg::R9); // rdx:rax = m * hi
+        self.buf.add_rr(Reg::Rax, Reg::R8); // sum_lo (sets CF)
+        self.buf.mov_imm32(Reg::R10, 0);
+        self.buf.adc_rr(Reg::Rdx, Reg::R10); // sum_hi
+        self.buf.sub_r_imm32_sized(true, Reg::Rcx, 64); // shift = j - 64
+        let ms_ge64 = self.buf.new_label();
+        self.buf.cmp_r_imm32(true, Reg::Rcx, 64);
+        self.buf.jcc(Cond::Ae, ms_ge64);
+        self.buf.shrd_cl(Reg::Rax, Reg::Rdx);
+        self.buf.ret();
+        self.buf.bind(ms_ge64);
+        self.buf.sub_r_imm32_sized(true, Reg::Rcx, 64);
+        self.buf.mov_rr(Reg::Rax, Reg::Rdx);
+        self.buf.shr_cl(true, Reg::Rax);
+        self.buf.ret();
+
+        // Leaf sub-helper: `_em_ryu_mult5(rdi = val, rsi = q) -> rax = 0|1`.
+        let mult5_lbl = self.buf.new_label();
+        self.buf.bind(mult5_lbl);
+        self.buf.mov_rr(Reg::Rax, Reg::Rdi);
+        self.buf.mov_rr(Reg::Rcx, Reg::Rsi);
+        self.buf.mov_imm32(Reg::R8, 5);
+        let m5_lp = self.buf.new_label();
+        let m5_yes = self.buf.new_label();
+        let m5_no = self.buf.new_label();
+        self.buf.bind(m5_lp);
+        self.buf.test_rr(true, Reg::Rcx, Reg::Rcx);
+        self.buf.jcc(Cond::E, m5_yes);
+        self.buf.mov_imm32(Reg::Rdx, 0);
+        self.buf.div_r(true, Reg::R8);
+        self.buf.test_rr(true, Reg::Rdx, Reg::Rdx);
+        self.buf.jcc(Cond::Ne, m5_no);
+        self.buf.sub_r_imm32_sized(true, Reg::Rcx, 1);
+        self.buf.jmp(m5_lp);
+        self.buf.bind(m5_yes);
+        self.buf.mov_imm32(Reg::Rax, 1);
+        self.buf.ret();
+        self.buf.bind(m5_no);
+        self.buf.mov_imm32(Reg::Rax, 0);
+        self.buf.ret();
+
+        self.buf.bind(self.float_to_str_helper);
+        // Fast frameless special-value checks (NaN, +/-Infinity, +/-0.0).
+        self.buf.mov_rr(Reg::R8, Reg::Rdi);
+        self.buf.shr_imm(true, Reg::R8, 63); // sign
+        self.buf.mov_rr(Reg::R9, Reg::Rdi);
+        self.buf.shr_imm(true, Reg::R9, 52);
+        self.buf.mov_imm32(Reg::R10, 0x7FF);
+        self.buf.and_rr(true, Reg::R9, Reg::R10); // ieee_exp
+        self.buf.mov_imm64(Reg::R10, (1u64 << 52) - 1);
+        self.buf.and_rr(true, Reg::R10, Reg::Rdi); // ieee_mant
+
+        let fts_not_spec = self.buf.new_label();
+        let fts_nan = self.buf.new_label();
+        let fts_ninf = self.buf.new_label();
+        let fts_zero = self.buf.new_label();
+        self.buf.cmp_r_imm32(true, Reg::R9, 0x7FF);
+        self.buf.jcc(Cond::Ne, fts_not_spec);
+        self.buf.test_rr(true, Reg::R10, Reg::R10);
+        self.buf.jcc(Cond::Ne, fts_nan);
+        self.buf.test_rr(true, Reg::R8, Reg::R8);
+        self.buf.jcc(Cond::Ne, fts_ninf);
+        self.buf.lea_rip_label(Reg::Rax, inf_str);
+        self.buf.ret();
+        self.buf.bind(fts_ninf);
+        self.buf.lea_rip_label(Reg::Rax, ninf_str);
+        self.buf.ret();
+        self.buf.bind(fts_nan);
+        self.buf.lea_rip_label(Reg::Rax, nan_str);
+        self.buf.ret();
+
+        self.buf.bind(fts_not_spec);
+        self.buf.mov_rr(Reg::R11, Reg::R9);
+        self.buf.or_rr(true, Reg::R11, Reg::R10);
+        self.buf.test_rr(true, Reg::R11, Reg::R11);
+        self.buf.jcc(Cond::E, fts_zero);
+
+        // Stack frame (3 callee-saved = 24B + 168B = 192B, 16-byte aligned before calls):
+        // [rbp-192..-160]: rev[32]
+        // [rbp-160..-128]: digits[32]
+        // [rbp-128..-80]:  out[48]
+        // [rbp-80]: sign, [rbp-72]: e10, [rbp-64]: flags (bit0=accept_bounds, bit1=vr_tz, bit2=vm_tz)
+        // [rbp-56]: mv, [rbp-48]: mp, [rbp-40]: mm, [rbp-32]: mm_shift
+        // rbx = vr, r12 = vp, r13 = vm
+        self.buf.push(Reg::Rbp);
+        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+        self.buf.push(Reg::Rbx);
+        self.buf.push(Reg::R12);
+        self.buf.push(Reg::R13);
+        self.buf.sub_rsp_imm32(168);
+
+        self.buf.mov_mr_disp32(Reg::Rbp, -80, Reg::R8); // sign
+        let fts_normal = self.buf.new_label();
+        let fts_decoded = self.buf.new_label();
+        self.buf.test_rr(true, Reg::R9, Reg::R9);
+        self.buf.jcc(Cond::Ne, fts_normal);
+        self.buf.mov_imm64(Reg::R11, (-1076i64) as u64); // e2
+        self.buf.mov_rr(Reg::Rcx, Reg::R10); // m2 = ieee_mant
+        self.buf.jmp(fts_decoded);
+        self.buf.bind(fts_normal);
+        self.buf.mov_rr(Reg::R11, Reg::R9);
+        self.buf.sub_r_imm32_sized(true, Reg::R11, 1077); // e2
+        self.buf.mov_imm64(Reg::Rcx, 1u64 << 52);
+        self.buf.or_rr(true, Reg::Rcx, Reg::R10); // m2
+        self.buf.bind(fts_decoded);
+
+        // accept_bounds = (m2 & 1) == 0 -> flags
+        self.buf.mov_rr(Reg::Rdx, Reg::Rcx);
+        self.buf.and_r_imm8(true, Reg::Rdx, 1);
+        self.buf.test_rr(true, Reg::Rdx, Reg::Rdx);
+        self.buf.setcc_bool(Cond::E, Reg::Rdx);
+        self.buf.mov_mr_disp32(Reg::Rbp, -64, Reg::Rdx);
+
+        // mv = 4 * m2, mp = mv + 2, mm_shift = (ieee_mant != 0 || ieee_exp <= 1), mm = mv - 1 - mm_shift.
+        self.buf.mov_rr(Reg::Rax, Reg::Rcx);
+        self.buf.shl_imm(true, Reg::Rax, 2); // mv
+        self.buf.mov_mr_disp32(Reg::Rbp, -56, Reg::Rax);
+        self.buf.mov_rr(Reg::Rdx, Reg::Rax);
+        self.buf.add_r_imm32_sized(true, Reg::Rdx, 2); // mp
+        self.buf.mov_mr_disp32(Reg::Rbp, -48, Reg::Rdx);
+        let fts_mms1 = self.buf.new_label();
+        let fts_mms_done = self.buf.new_label();
+        self.buf.test_rr(true, Reg::R10, Reg::R10);
+        self.buf.jcc(Cond::Ne, fts_mms1);
+        self.buf.cmp_r_imm32(true, Reg::R9, 1);
+        self.buf.jcc(Cond::Be, fts_mms1);
+        self.buf.mov_imm32(Reg::Rdx, 0);
+        self.buf.jmp(fts_mms_done);
+        self.buf.bind(fts_mms1);
+        self.buf.mov_imm32(Reg::Rdx, 1);
+        self.buf.bind(fts_mms_done);
+        self.buf.mov_mr_disp32(Reg::Rbp, -32, Reg::Rdx); // mm_shift
+        self.buf.sub_r_imm32_sized(true, Reg::Rax, 1);
+        self.buf.sub_rr(Reg::Rax, Reg::Rdx); // mm
+        self.buf.mov_mr_disp32(Reg::Rbp, -40, Reg::Rax);
+
+        let fts_neg_e2 = self.buf.new_label();
+        let fts_scaled = self.buf.new_label();
+        self.buf.cmp_r_imm32(true, Reg::R11, 0);
+        self.buf.jcc(Cond::L, fts_neg_e2);
+
+        // ---- Branch e2 >= 0 ----
+        self.buf.mov_imm64(Reg::Rax, 78_913);
+        self.buf.imul_rr(Reg::Rax, Reg::R11);
+        self.buf.shr_imm(true, Reg::Rax, 18); // log10_pow2(e2)
+        self.buf.cmp_r_imm32(true, Reg::R11, 3);
+        self.buf.setcc_bool(Cond::G, Reg::Rdx);
+        self.buf.sub_rr(Reg::Rax, Reg::Rdx); // q
+        self.buf.mov_rr(Reg::Rbx, Reg::Rax); // rbx = q (temp)
+        self.buf.mov_mr_disp32(Reg::Rbp, -72, Reg::Rbx); // e10 = q
+        // pow5bits(q)
+        let p5b_pos_done = self.buf.new_label();
+        self.buf.mov_imm32(Reg::Rcx, 1);
+        self.buf.test_rr(true, Reg::Rbx, Reg::Rbx);
+        self.buf.jcc(Cond::E, p5b_pos_done);
+        self.buf.mov_imm64(Reg::Rcx, 1_217_359);
+        self.buf.imul_rr(Reg::Rcx, Reg::Rbx);
+        self.buf.shr_imm(true, Reg::Rcx, 19);
+        self.buf.add_r_imm32_sized(true, Reg::Rcx, 1);
+        self.buf.bind(p5b_pos_done);
+        // i = -e2 + q + 124 + pow5bits(q) -> r13
+        self.buf.mov_rr(Reg::R13, Reg::Rcx);
+        self.buf.add_r_imm32_sized(true, Reg::R13, 124);
+        self.buf.add_rr(Reg::R13, Reg::Rbx);
+        self.buf.sub_rr(Reg::R13, Reg::R11);
+        // entry_ptr = inv_tbl + (q << 4) -> r12
+        self.buf.lea_rip_label(Reg::R12, inv_tbl);
+        self.buf.mov_rr(Reg::Rdx, Reg::Rbx);
+        self.buf.shl_imm(true, Reg::Rdx, 4);
+        self.buf.add_rr(Reg::R12, Reg::Rdx);
+
+        // Save q in [rbp-120] and spill vp in [rbp-128] (out buffer is unused until Step 5).
+        self.buf.mov_mr_disp32(Reg::Rbp, -120, Reg::Rbx); // q
+        self.buf.mov_rm_disp32(Reg::Rdi, Reg::Rbp, -56); // mv
+        self.buf.mov_rr(Reg::Rsi, Reg::R12);
+        self.buf.mov_rr(Reg::Rdx, Reg::R13);
+        self.buf.call(mul_shift_lbl);
+        self.buf.mov_rr(Reg::Rbx, Reg::Rax); // vr
+        self.buf.mov_rm_disp32(Reg::Rdi, Reg::Rbp, -48); // mp
+        self.buf.mov_rr(Reg::Rsi, Reg::R12);
+        self.buf.mov_rr(Reg::Rdx, Reg::R13);
+        self.buf.call(mul_shift_lbl);
+        self.buf.mov_mr_disp32(Reg::Rbp, -128, Reg::Rax); // vp
+        self.buf.mov_rm_disp32(Reg::Rdi, Reg::Rbp, -40); // mm
+        self.buf.mov_rr(Reg::Rsi, Reg::R12);
+        self.buf.mov_rr(Reg::Rdx, Reg::R13);
+        self.buf.call(mul_shift_lbl);
+        self.buf.mov_rr(Reg::R13, Reg::Rax); // vm
+        self.buf.mov_rm_disp32(Reg::R12, Reg::Rbp, -128); // vp
+
+        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbp, -120); // q
+        self.buf.cmp_r_imm32(true, Reg::Rcx, 21);
+        self.buf.jcc(Cond::G, fts_scaled);
+        // if mv % 5 == 0
+        self.buf.mov_rm_disp32(Reg::Rax, Reg::Rbp, -56); // mv
+        self.buf.mov_imm32(Reg::Rdx, 0);
+        self.buf.mov_imm32(Reg::R8, 5);
+        self.buf.div_r(true, Reg::R8);
+        let pos_not_div5 = self.buf.new_label();
+        let pos_not_acc = self.buf.new_label();
+        self.buf.test_rr(true, Reg::Rdx, Reg::Rdx);
+        self.buf.jcc(Cond::Ne, pos_not_div5);
+        self.buf.mov_rm_disp32(Reg::Rdi, Reg::Rbp, -56); // mv
+        self.buf.mov_rm_disp32(Reg::Rsi, Reg::Rbp, -120); // q
+        self.buf.call(mult5_lbl);
+        self.buf.shl_imm(true, Reg::Rax, 1);
+        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbp, -64);
+        self.buf.or_rr(true, Reg::Rcx, Reg::Rax);
+        self.buf.mov_mr_disp32(Reg::Rbp, -64, Reg::Rcx); // vr_tz = mult5(mv, q)
+        self.buf.jmp(fts_scaled);
+        self.buf.bind(pos_not_div5);
+        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbp, -64);
+        self.buf.and_r_imm8(true, Reg::Rcx, 1);
+        self.buf.test_rr(true, Reg::Rcx, Reg::Rcx);
+        self.buf.jcc(Cond::E, pos_not_acc);
+        self.buf.mov_rm_disp32(Reg::Rdi, Reg::Rbp, -40); // mm
+        self.buf.mov_rm_disp32(Reg::Rsi, Reg::Rbp, -120); // q
+        self.buf.call(mult5_lbl);
+        self.buf.shl_imm(true, Reg::Rax, 2);
+        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbp, -64);
+        self.buf.or_rr(true, Reg::Rcx, Reg::Rax);
+        self.buf.mov_mr_disp32(Reg::Rbp, -64, Reg::Rcx); // vm_tz = mult5(mm, q)
+        self.buf.jmp(fts_scaled);
+        self.buf.bind(pos_not_acc);
+        self.buf.mov_rm_disp32(Reg::Rdi, Reg::Rbp, -48); // mp
+        self.buf.mov_rm_disp32(Reg::Rsi, Reg::Rbp, -120); // q
+        self.buf.call(mult5_lbl);
+        self.buf.sub_rr(Reg::R12, Reg::Rax); // vp -= mult5(mp, q)
+        self.buf.jmp(fts_scaled);
+
+        // ---- Branch e2 < 0 ----
+        self.buf.bind(fts_neg_e2);
+        self.buf.neg_r(true, Reg::R11); // -e2 > 0
+        self.buf.mov_imm64(Reg::Rax, 732_923);
+        self.buf.imul_rr(Reg::Rax, Reg::R11);
+        self.buf.shr_imm(true, Reg::Rax, 20); // log10_pow5(-e2)
+        self.buf.cmp_r_imm32(true, Reg::R11, 1);
+        self.buf.setcc_bool(Cond::G, Reg::Rdx);
+        self.buf.sub_rr(Reg::Rax, Reg::Rdx); // q
+        self.buf.mov_mr_disp32(Reg::Rbp, -120, Reg::Rax); // save q
+        self.buf.mov_rr(Reg::Rcx, Reg::Rax);
+        self.buf.sub_rr(Reg::Rcx, Reg::R11);
+        self.buf.mov_mr_disp32(Reg::Rbp, -72, Reg::Rcx); // e10 = q - (-e2)
+        self.buf.mov_rr(Reg::Rbx, Reg::R11);
+        self.buf.sub_rr(Reg::Rbx, Reg::Rax); // i = -e2 - q
+        // pow5bits(i) -> rcx
+        let p5b_neg_done = self.buf.new_label();
+        self.buf.mov_imm32(Reg::Rcx, 1);
+        self.buf.test_rr(true, Reg::Rbx, Reg::Rbx);
+        self.buf.jcc(Cond::E, p5b_neg_done);
+        self.buf.mov_imm64(Reg::Rcx, 1_217_359);
+        self.buf.imul_rr(Reg::Rcx, Reg::Rbx);
+        self.buf.shr_imm(true, Reg::Rcx, 19);
+        self.buf.add_r_imm32_sized(true, Reg::Rcx, 1);
+        self.buf.bind(p5b_neg_done);
+        // j = q + 125 - pow5bits(i) -> r13
+        self.buf.mov_rm_disp32(Reg::R13, Reg::Rbp, -120); // q
+        self.buf.add_r_imm32_sized(true, Reg::R13, 125);
+        self.buf.sub_rr(Reg::R13, Reg::Rcx);
+        // entry_ptr = fwd_tbl + (i << 4) -> r12
+        self.buf.lea_rip_label(Reg::R12, fwd_tbl);
+        self.buf.shl_imm(true, Reg::Rbx, 4);
+        self.buf.add_rr(Reg::R12, Reg::Rbx);
+
+        self.buf.mov_rm_disp32(Reg::Rdi, Reg::Rbp, -56); // mv
+        self.buf.mov_rr(Reg::Rsi, Reg::R12);
+        self.buf.mov_rr(Reg::Rdx, Reg::R13);
+        self.buf.call(mul_shift_lbl);
+        self.buf.mov_rr(Reg::Rbx, Reg::Rax); // vr
+        self.buf.mov_rm_disp32(Reg::Rdi, Reg::Rbp, -48); // mp
+        self.buf.mov_rr(Reg::Rsi, Reg::R12);
+        self.buf.mov_rr(Reg::Rdx, Reg::R13);
+        self.buf.call(mul_shift_lbl);
+        self.buf.mov_mr_disp32(Reg::Rbp, -128, Reg::Rax); // vp
+        self.buf.mov_rm_disp32(Reg::Rdi, Reg::Rbp, -40); // mm
+        self.buf.mov_rr(Reg::Rsi, Reg::R12);
+        self.buf.mov_rr(Reg::Rdx, Reg::R13);
+        self.buf.call(mul_shift_lbl);
+        self.buf.mov_rr(Reg::R13, Reg::Rax); // vm
+        self.buf.mov_rm_disp32(Reg::R12, Reg::Rbp, -128); // vp
+
+        let neg_q_gt1 = self.buf.new_label();
+        let neg_not_acc = self.buf.new_label();
+        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbp, -120); // q
+        self.buf.cmp_r_imm32(true, Reg::Rcx, 1);
+        self.buf.jcc(Cond::G, neg_q_gt1);
+        // q <= 1: vr_tz = true
+        self.buf.mov_rm_disp32(Reg::Rax, Reg::Rbp, -64);
+        self.buf.mov_imm32(Reg::Rdx, 2);
+        self.buf.or_rr(true, Reg::Rax, Reg::Rdx);
+        self.buf.mov_mr_disp32(Reg::Rbp, -64, Reg::Rax);
+        self.buf.and_r_imm8(true, Reg::Rax, 1);
+        self.buf.test_rr(true, Reg::Rax, Reg::Rax);
+        self.buf.jcc(Cond::E, neg_not_acc);
+        self.buf.mov_rm_disp32(Reg::Rdx, Reg::Rbp, -32); // mm_shift
+        self.buf.shl_imm(true, Reg::Rdx, 2);
+        self.buf.mov_rm_disp32(Reg::Rax, Reg::Rbp, -64);
+        self.buf.or_rr(true, Reg::Rax, Reg::Rdx);
+        self.buf.mov_mr_disp32(Reg::Rbp, -64, Reg::Rax);
+        self.buf.jmp(fts_scaled);
+        self.buf.bind(neg_not_acc);
+        self.buf.sub_r_imm32_sized(true, Reg::R12, 1); // vp -= 1
+        self.buf.jmp(fts_scaled);
+
+        self.buf.bind(neg_q_gt1);
+        self.buf.cmp_r_imm32(true, Reg::Rcx, 63);
+        self.buf.jcc(Cond::Ae, fts_scaled);
+        // vr_tz = ((mv & ((1 << (q - 1)) - 1)) == 0)
+        self.buf.sub_r_imm32_sized(true, Reg::Rcx, 1);
+        self.buf.mov_imm32(Reg::Rax, 1);
+        self.buf.shl_cl(true, Reg::Rax);
+        self.buf.sub_r_imm32_sized(true, Reg::Rax, 1);
+        self.buf.mov_rm_disp32(Reg::Rdx, Reg::Rbp, -56); // mv
+        self.buf.and_rr(true, Reg::Rdx, Reg::Rax);
+        self.buf.test_rr(true, Reg::Rdx, Reg::Rdx);
+        self.buf.jcc(Cond::Ne, fts_scaled);
+        self.buf.mov_rm_disp32(Reg::Rax, Reg::Rbp, -64);
+        self.buf.mov_imm32(Reg::Rdx, 2);
+        self.buf.or_rr(true, Reg::Rax, Reg::Rdx);
+        self.buf.mov_mr_disp32(Reg::Rbp, -64, Reg::Rax);
+
+        // ---- Step 4: Shortest decimal selection ----
+        // rbx = vr, r12 = vp, r13 = vm, r8 = last_removed_digit, r9 = removed, r10 = 10
+        self.buf.bind(fts_scaled);
+        self.buf.mov_imm32(Reg::R8, 0);
+        self.buf.mov_imm32(Reg::R9, 0);
+        self.buf.mov_imm32(Reg::R10, 10);
+        let fts_fast = self.buf.new_label();
+        let fts_gen_lp = self.buf.new_label();
+        let fts_gen_after = self.buf.new_label();
+        let fts_vm_lp = self.buf.new_label();
+        let fts_vm_after = self.buf.new_label();
+        let fts_gen_even_done = self.buf.new_label();
+        let fts_round_up = self.buf.new_label();
+        let fts_have_out = self.buf.new_label();
+
+        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbp, -64);
+        self.buf.and_r_imm8(true, Reg::Rcx, 6);
+        self.buf.test_rr(true, Reg::Rcx, Reg::Rcx);
+        self.buf.jcc(Cond::E, fts_fast);
+
+        // General trailing-zeros loop.
+        self.buf.bind(fts_gen_lp);
+        self.buf.mov_rr(Reg::Rax, Reg::R12); // vp
+        self.buf.mov_imm32(Reg::Rdx, 0);
+        self.buf.div_r(true, Reg::R10);
+        self.buf.mov_rr(Reg::Rsi, Reg::Rax); // vp / 10
+        self.buf.mov_rr(Reg::Rax, Reg::R13); // vm
+        self.buf.mov_imm32(Reg::Rdx, 0);
+        self.buf.div_r(true, Reg::R10); // rax = vm / 10, rdx = vm % 10
+        self.buf.cmp_rr(Reg::Rsi, Reg::Rax);
+        self.buf.jcc(Cond::Be, fts_gen_after);
+        self.buf.mov_rr(Reg::Rdi, Reg::Rax); // save vm / 10
+        let g_keep_vmtz = self.buf.new_label();
+        self.buf.test_rr(true, Reg::Rdx, Reg::Rdx);
+        self.buf.jcc(Cond::E, g_keep_vmtz);
+        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbp, -64);
+        self.buf.and_r_imm8(true, Reg::Rcx, 3);
+        self.buf.mov_mr_disp32(Reg::Rbp, -64, Reg::Rcx);
+        self.buf.bind(g_keep_vmtz);
+        let g_keep_vrtz = self.buf.new_label();
+        self.buf.test_rr(true, Reg::R8, Reg::R8);
+        self.buf.jcc(Cond::E, g_keep_vrtz);
+        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbp, -64);
+        self.buf.and_r_imm8(true, Reg::Rcx, 5);
+        self.buf.mov_mr_disp32(Reg::Rbp, -64, Reg::Rcx);
+        self.buf.bind(g_keep_vrtz);
+        self.buf.mov_rr(Reg::Rax, Reg::Rbx); // vr
+        self.buf.mov_imm32(Reg::Rdx, 0);
+        self.buf.div_r(true, Reg::R10);
+        self.buf.mov_rr(Reg::Rbx, Reg::Rax); // vr /= 10
+        self.buf.mov_rr(Reg::R8, Reg::Rdx); // last_removed_digit = vr % 10
+        self.buf.mov_rr(Reg::R12, Reg::Rsi); // vp /= 10
+        self.buf.mov_rr(Reg::R13, Reg::Rdi); // vm /= 10
+        self.buf.add_r_imm32_sized(true, Reg::R9, 1);
+        self.buf.jmp(fts_gen_lp);
+
+        self.buf.bind(fts_gen_after);
+        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbp, -64);
+        self.buf.and_r_imm8(true, Reg::Rcx, 4);
+        self.buf.test_rr(true, Reg::Rcx, Reg::Rcx);
+        self.buf.jcc(Cond::E, fts_vm_after);
+        self.buf.bind(fts_vm_lp);
+        self.buf.mov_rr(Reg::Rax, Reg::R13);
+        self.buf.mov_imm32(Reg::Rdx, 0);
+        self.buf.div_r(true, Reg::R10);
+        self.buf.test_rr(true, Reg::Rdx, Reg::Rdx);
+        self.buf.jcc(Cond::Ne, fts_vm_after);
+        self.buf.mov_rr(Reg::R13, Reg::Rax); // vm /= 10
+        let v_keep_vrtz = self.buf.new_label();
+        self.buf.test_rr(true, Reg::R8, Reg::R8);
+        self.buf.jcc(Cond::E, v_keep_vrtz);
+        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbp, -64);
+        self.buf.and_r_imm8(true, Reg::Rcx, 5);
+        self.buf.mov_mr_disp32(Reg::Rbp, -64, Reg::Rcx);
+        self.buf.bind(v_keep_vrtz);
+        self.buf.mov_rr(Reg::Rax, Reg::Rbx);
+        self.buf.mov_imm32(Reg::Rdx, 0);
+        self.buf.div_r(true, Reg::R10);
+        self.buf.mov_rr(Reg::Rbx, Reg::Rax);
+        self.buf.mov_rr(Reg::R8, Reg::Rdx);
+        self.buf.add_r_imm32_sized(true, Reg::R9, 1);
+        self.buf.jmp(fts_vm_lp);
+
+        self.buf.bind(fts_vm_after);
+        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbp, -64);
+        self.buf.and_r_imm8(true, Reg::Rcx, 2);
+        self.buf.test_rr(true, Reg::Rcx, Reg::Rcx);
+        self.buf.jcc(Cond::E, fts_gen_even_done);
+        self.buf.cmp_r_imm32(true, Reg::R8, 5);
+        self.buf.jcc(Cond::Ne, fts_gen_even_done);
+        self.buf.mov_rr(Reg::Rcx, Reg::Rbx);
+        self.buf.and_r_imm8(true, Reg::Rcx, 1);
+        self.buf.test_rr(true, Reg::Rcx, Reg::Rcx);
+        self.buf.jcc(Cond::Ne, fts_gen_even_done);
+        self.buf.mov_imm32(Reg::R8, 4);
+        self.buf.bind(fts_gen_even_done);
+        self.buf.cmp_r_imm32(true, Reg::R8, 5);
+        self.buf.jcc(Cond::Ae, fts_round_up);
+        self.buf.cmp_rr(Reg::Rbx, Reg::R13);
+        self.buf.jcc(Cond::Ne, fts_have_out);
+        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbp, -64);
+        self.buf.and_r_imm8(true, Reg::Rcx, 5);
+        self.buf.cmp_r_imm32(true, Reg::Rcx, 5);
+        self.buf.jcc(Cond::Ne, fts_round_up);
+        self.buf.jmp(fts_have_out);
+
+        // Fast non-trailing-zeros loop.
+        self.buf.bind(fts_fast);
+        let fts_fast_lp = self.buf.new_label();
+        let fts_fast_after = self.buf.new_label();
+        self.buf.bind(fts_fast_lp);
+        self.buf.mov_rr(Reg::Rax, Reg::R12);
+        self.buf.mov_imm32(Reg::Rdx, 0);
+        self.buf.div_r(true, Reg::R10);
+        self.buf.mov_rr(Reg::Rsi, Reg::Rax);
+        self.buf.mov_rr(Reg::Rax, Reg::R13);
+        self.buf.mov_imm32(Reg::Rdx, 0);
+        self.buf.div_r(true, Reg::R10);
+        self.buf.cmp_rr(Reg::Rsi, Reg::Rax);
+        self.buf.jcc(Cond::Be, fts_fast_after);
+        self.buf.mov_rr(Reg::R13, Reg::Rax);
+        self.buf.mov_rr(Reg::R12, Reg::Rsi);
+        self.buf.mov_rr(Reg::Rax, Reg::Rbx);
+        self.buf.mov_imm32(Reg::Rdx, 0);
+        self.buf.div_r(true, Reg::R10);
+        self.buf.mov_rr(Reg::Rbx, Reg::Rax);
+        self.buf.mov_rr(Reg::R8, Reg::Rdx);
+        self.buf.add_r_imm32_sized(true, Reg::R9, 1);
+        self.buf.jmp(fts_fast_lp);
+        self.buf.bind(fts_fast_after);
+        self.buf.cmp_r_imm32(true, Reg::R8, 5);
+        self.buf.jcc(Cond::Ae, fts_round_up);
+        self.buf.cmp_rr(Reg::Rbx, Reg::R13);
+        self.buf.jcc(Cond::Ne, fts_have_out);
+
+        self.buf.bind(fts_round_up);
+        self.buf.add_r_imm32_sized(true, Reg::Rbx, 1);
+        self.buf.bind(fts_have_out);
+        self.buf.mov_rm_disp32(Reg::R11, Reg::Rbp, -72); // e10
+        self.buf.add_rr(Reg::R11, Reg::R9); // exp = e10 + removed (r11)
+
+        // ---- Step 5: Convert output (rbx) -> rev[0..k_orig] at [rbp-192] ----
+        self.buf.lea_rm_disp32(Reg::R8, Reg::Rbp, -192); // rev base
+        self.buf.mov_imm32(Reg::R9, 0); // k_orig
+        let d_nz = self.buf.new_label();
+        let d_rev_done = self.buf.new_label();
+        let d_rev_lp = self.buf.new_label();
+        self.buf.test_rr(true, Reg::Rbx, Reg::Rbx);
+        self.buf.jcc(Cond::Ne, d_nz);
+        self.buf.mov_imm32(Reg::Rdx, u32::from(b'0'));
+        self.buf.mov_mr8_disp0(Reg::R8, Reg::Rdx);
+        self.buf.mov_imm32(Reg::R9, 1);
+        self.buf.jmp(d_rev_done);
+        self.buf.bind(d_nz);
+        self.buf.bind(d_rev_lp);
+        self.buf.test_rr(true, Reg::Rbx, Reg::Rbx);
+        self.buf.jcc(Cond::E, d_rev_done);
+        self.buf.mov_rr(Reg::Rax, Reg::Rbx);
+        self.buf.mov_imm32(Reg::Rdx, 0);
+        self.buf.div_r(true, Reg::R10);
+        self.buf.mov_rr(Reg::Rbx, Reg::Rax);
+        self.buf.add_r_imm32_sized(false, Reg::Rdx, i32::from(b'0'));
+        self.buf.mov_mr8_indexed(Reg::R8, Reg::R9, Reg::Rdx);
+        self.buf.add_r_imm32_sized(true, Reg::R9, 1);
+        self.buf.jmp(d_rev_lp);
+        self.buf.bind(d_rev_done);
+
+        // Reverse into digits[0..k_orig] at [rbp-160] (rsi = digits base).
+        self.buf.lea_rm_disp32(Reg::Rsi, Reg::Rbp, -160);
+        self.buf.mov_imm32(Reg::Rcx, 0);
+        let d_cp_lp = self.buf.new_label();
+        let d_cp_done = self.buf.new_label();
+        self.buf.bind(d_cp_lp);
+        self.buf.cmp_rr(Reg::Rcx, Reg::R9);
+        self.buf.jcc(Cond::Ae, d_cp_done);
+        self.buf.mov_rr(Reg::Rdi, Reg::R9);
+        self.buf.sub_rr(Reg::Rdi, Reg::Rcx);
+        self.buf.sub_r_imm32_sized(true, Reg::Rdi, 1);
+        self.buf.movzx_rm8_indexed(Reg::Rdx, Reg::R8, Reg::Rdi);
+        self.buf.mov_mr8_indexed(Reg::Rsi, Reg::Rcx, Reg::Rdx);
+        self.buf.add_r_imm32_sized(true, Reg::Rcx, 1);
+        self.buf.jmp(d_cp_lp);
+        self.buf.bind(d_cp_done);
+
+        // n = exp + k_orig (r11); trim trailing zeros -> r12 = k.
+        self.buf.add_rr(Reg::R11, Reg::R9);
+        self.buf.mov_rr(Reg::R12, Reg::R9);
+        let d_trim_lp = self.buf.new_label();
+        let d_trim_done = self.buf.new_label();
+        self.buf.bind(d_trim_lp);
+        self.buf.cmp_r_imm32(true, Reg::R12, 1);
+        self.buf.jcc(Cond::Be, d_trim_done);
+        self.buf.mov_rr(Reg::Rdi, Reg::R12);
+        self.buf.sub_r_imm32_sized(true, Reg::Rdi, 1);
+        self.buf.movzx_rm8_indexed(Reg::Rdx, Reg::Rsi, Reg::Rdi);
+        self.buf.cmp_r_imm32(false, Reg::Rdx, i32::from(b'0'));
+        self.buf.jcc(Cond::Ne, d_trim_done);
+        self.buf.sub_r_imm32_sized(true, Reg::R12, 1);
+        self.buf.jmp(d_trim_lp);
+        self.buf.bind(d_trim_done);
+
+        // Format into out buffer [rbp-128..-80]; rdi = cursor, rbx = out_base.
+        self.buf.lea_rm_disp32(Reg::Rbx, Reg::Rbp, -128);
+        self.buf.mov_rr(Reg::Rdi, Reg::Rbx);
+        let fmt_no_sign = self.buf.new_label();
+        self.buf.mov_rm_disp32(Reg::Rax, Reg::Rbp, -80);
+        self.buf.test_rr(true, Reg::Rax, Reg::Rax);
+        self.buf.jcc(Cond::E, fmt_no_sign);
+        self.buf.mov_imm32(Reg::Rdx, u32::from(b'-'));
+        self.buf.mov_mr8_disp0(Reg::Rdi, Reg::Rdx);
+        self.buf.add_r_imm32_sized(true, Reg::Rdi, 1);
+        self.buf.bind(fmt_no_sign);
+
+        let fmt_check_frac = self.buf.new_label();
+        let fmt_check_lead = self.buf.new_label();
+        let fmt_sci = self.buf.new_label();
+        let fmt_done = self.buf.new_label();
+
+        // Case 1: k <= n && n <= 21
+        self.buf.cmp_rr(Reg::R12, Reg::R11);
+        self.buf.jcc(Cond::G, fmt_check_frac);
+        self.buf.cmp_r_imm32(true, Reg::R11, 21);
+        self.buf.jcc(Cond::G, fmt_check_frac);
+        self.buf.mov_imm32(Reg::Rcx, 0);
+        let c1_d = self.buf.new_label();
+        let c1_z = self.buf.new_label();
+        let c1_zd = self.buf.new_label();
+        self.buf.bind(c1_d);
+        self.buf.cmp_rr(Reg::Rcx, Reg::R12);
+        self.buf.jcc(Cond::Ae, c1_z);
+        self.buf.movzx_rm8_indexed(Reg::Rdx, Reg::Rsi, Reg::Rcx);
+        self.buf.mov_mr8_disp0(Reg::Rdi, Reg::Rdx);
+        self.buf.add_r_imm32_sized(true, Reg::Rdi, 1);
+        self.buf.add_r_imm32_sized(true, Reg::Rcx, 1);
+        self.buf.jmp(c1_d);
+        self.buf.bind(c1_z);
+        self.buf.cmp_rr(Reg::Rcx, Reg::R11);
+        self.buf.jcc(Cond::Ge, c1_zd);
+        self.buf.mov_imm32(Reg::Rdx, u32::from(b'0'));
+        self.buf.mov_mr8_disp0(Reg::Rdi, Reg::Rdx);
+        self.buf.add_r_imm32_sized(true, Reg::Rdi, 1);
+        self.buf.add_r_imm32_sized(true, Reg::Rcx, 1);
+        self.buf.jmp(c1_z);
+        self.buf.bind(c1_zd);
+        self.buf.mov_imm32(Reg::Rdx, u32::from(b'.'));
+        self.buf.mov_mr8_disp0(Reg::Rdi, Reg::Rdx);
+        self.buf.add_r_imm32_sized(true, Reg::Rdi, 1);
+        self.buf.mov_imm32(Reg::Rdx, u32::from(b'0'));
+        self.buf.mov_mr8_disp0(Reg::Rdi, Reg::Rdx);
+        self.buf.add_r_imm32_sized(true, Reg::Rdi, 1);
+        self.buf.jmp(fmt_done);
+
+        // Case 2: 0 < n && n <= 21
+        self.buf.bind(fmt_check_frac);
+        self.buf.cmp_r_imm32(true, Reg::R11, 0);
+        self.buf.jcc(Cond::Le, fmt_check_lead);
+        self.buf.cmp_r_imm32(true, Reg::R11, 21);
+        self.buf.jcc(Cond::G, fmt_sci);
+        self.buf.mov_imm32(Reg::Rcx, 0);
+        let c2_p1 = self.buf.new_label();
+        let c2_dot = self.buf.new_label();
+        let c2_p2 = self.buf.new_label();
+        self.buf.bind(c2_p1);
+        self.buf.cmp_rr(Reg::Rcx, Reg::R11);
+        self.buf.jcc(Cond::Ae, c2_dot);
+        self.buf.movzx_rm8_indexed(Reg::Rdx, Reg::Rsi, Reg::Rcx);
+        self.buf.mov_mr8_disp0(Reg::Rdi, Reg::Rdx);
+        self.buf.add_r_imm32_sized(true, Reg::Rdi, 1);
+        self.buf.add_r_imm32_sized(true, Reg::Rcx, 1);
+        self.buf.jmp(c2_p1);
+        self.buf.bind(c2_dot);
+        self.buf.mov_imm32(Reg::Rdx, u32::from(b'.'));
+        self.buf.mov_mr8_disp0(Reg::Rdi, Reg::Rdx);
+        self.buf.add_r_imm32_sized(true, Reg::Rdi, 1);
+        self.buf.bind(c2_p2);
+        self.buf.cmp_rr(Reg::Rcx, Reg::R12);
+        self.buf.jcc(Cond::Ae, fmt_done);
+        self.buf.movzx_rm8_indexed(Reg::Rdx, Reg::Rsi, Reg::Rcx);
+        self.buf.mov_mr8_disp0(Reg::Rdi, Reg::Rdx);
+        self.buf.add_r_imm32_sized(true, Reg::Rdi, 1);
+        self.buf.add_r_imm32_sized(true, Reg::Rcx, 1);
+        self.buf.jmp(c2_p2);
+
+        // Case 3: -6 < n && n <= 0
+        self.buf.bind(fmt_check_lead);
+        self.buf.cmp_r_imm32(true, Reg::R11, -6);
+        self.buf.jcc(Cond::Le, fmt_sci);
+        self.buf.mov_imm32(Reg::Rdx, u32::from(b'0'));
+        self.buf.mov_mr8_disp0(Reg::Rdi, Reg::Rdx);
+        self.buf.add_r_imm32_sized(true, Reg::Rdi, 1);
+        self.buf.mov_imm32(Reg::Rdx, u32::from(b'.'));
+        self.buf.mov_mr8_disp0(Reg::Rdi, Reg::Rdx);
+        self.buf.add_r_imm32_sized(true, Reg::Rdi, 1);
+        self.buf.mov_rr(Reg::Rcx, Reg::R11);
+        let c3_z = self.buf.new_label();
+        let c3_d = self.buf.new_label();
+        self.buf.bind(c3_z);
+        self.buf.cmp_r_imm32(true, Reg::Rcx, 0);
+        self.buf.jcc(Cond::Ge, c3_d);
+        self.buf.mov_imm32(Reg::Rdx, u32::from(b'0'));
+        self.buf.mov_mr8_disp0(Reg::Rdi, Reg::Rdx);
+        self.buf.add_r_imm32_sized(true, Reg::Rdi, 1);
+        self.buf.add_r_imm32_sized(true, Reg::Rcx, 1);
+        self.buf.jmp(c3_z);
+        self.buf.bind(c3_d);
+        self.buf.mov_imm32(Reg::Rcx, 0);
+        let c3_dlp = self.buf.new_label();
+        self.buf.bind(c3_dlp);
+        self.buf.cmp_rr(Reg::Rcx, Reg::R12);
+        self.buf.jcc(Cond::Ae, fmt_done);
+        self.buf.movzx_rm8_indexed(Reg::Rdx, Reg::Rsi, Reg::Rcx);
+        self.buf.mov_mr8_disp0(Reg::Rdi, Reg::Rdx);
+        self.buf.add_r_imm32_sized(true, Reg::Rdi, 1);
+        self.buf.add_r_imm32_sized(true, Reg::Rcx, 1);
+        self.buf.jmp(c3_dlp);
+
+        // Case 4: scientific `d[.ddd]e(+|-)exp`
+        self.buf.bind(fmt_sci);
+        self.buf.mov_imm32(Reg::Rcx, 0);
+        self.buf.movzx_rm8_indexed(Reg::Rdx, Reg::Rsi, Reg::Rcx);
+        self.buf.mov_mr8_disp0(Reg::Rdi, Reg::Rdx);
+        self.buf.add_r_imm32_sized(true, Reg::Rdi, 1);
+        let sc_exp = self.buf.new_label();
+        self.buf.cmp_r_imm32(true, Reg::R12, 1);
+        self.buf.jcc(Cond::Be, sc_exp);
+        self.buf.mov_imm32(Reg::Rdx, u32::from(b'.'));
+        self.buf.mov_mr8_disp0(Reg::Rdi, Reg::Rdx);
+        self.buf.add_r_imm32_sized(true, Reg::Rdi, 1);
+        self.buf.mov_imm32(Reg::Rcx, 1);
+        let sc_dlp = self.buf.new_label();
+        self.buf.bind(sc_dlp);
+        self.buf.cmp_rr(Reg::Rcx, Reg::R12);
+        self.buf.jcc(Cond::Ae, sc_exp);
+        self.buf.movzx_rm8_indexed(Reg::Rdx, Reg::Rsi, Reg::Rcx);
+        self.buf.mov_mr8_disp0(Reg::Rdi, Reg::Rdx);
+        self.buf.add_r_imm32_sized(true, Reg::Rdi, 1);
+        self.buf.add_r_imm32_sized(true, Reg::Rcx, 1);
+        self.buf.jmp(sc_dlp);
+        self.buf.bind(sc_exp);
+        self.buf.mov_imm32(Reg::Rdx, u32::from(b'e'));
+        self.buf.mov_mr8_disp0(Reg::Rdi, Reg::Rdx);
+        self.buf.add_r_imm32_sized(true, Reg::Rdi, 1);
+        self.buf.sub_r_imm32_sized(true, Reg::R11, 1); // e = n - 1
+        let sc_pos = self.buf.new_label();
+        let sc_sign_done = self.buf.new_label();
+        self.buf.cmp_r_imm32(true, Reg::R11, 0);
+        self.buf.jcc(Cond::Ge, sc_pos);
+        self.buf.mov_imm32(Reg::Rdx, u32::from(b'-'));
+        self.buf.neg_r(true, Reg::R11);
+        self.buf.jmp(sc_sign_done);
+        self.buf.bind(sc_pos);
+        self.buf.mov_imm32(Reg::Rdx, u32::from(b'+'));
+        self.buf.bind(sc_sign_done);
+        self.buf.mov_mr8_disp0(Reg::Rdi, Reg::Rdx);
+        self.buf.add_r_imm32_sized(true, Reg::Rdi, 1);
+        // Format unsigned `e` into rev [rbp-192] (r8), reverse into cursor (rdi).
+        self.buf.mov_rr(Reg::Rax, Reg::R11);
+        self.buf.mov_imm32(Reg::R9, 0);
+        let sc_e_lp = self.buf.new_label();
+        let sc_e_cp = self.buf.new_label();
+        self.buf.bind(sc_e_lp);
+        self.buf.mov_imm32(Reg::Rdx, 0);
+        self.buf.div_r(true, Reg::R10);
+        self.buf.add_r_imm32_sized(false, Reg::Rdx, i32::from(b'0'));
+        self.buf.mov_mr8_indexed(Reg::R8, Reg::R9, Reg::Rdx);
+        self.buf.add_r_imm32_sized(true, Reg::R9, 1);
+        self.buf.test_rr(true, Reg::Rax, Reg::Rax);
+        self.buf.jcc(Cond::Ne, sc_e_lp);
+        self.buf.bind(sc_e_cp);
+        self.buf.test_rr(true, Reg::R9, Reg::R9);
+        self.buf.jcc(Cond::E, fmt_done);
+        self.buf.sub_r_imm32_sized(true, Reg::R9, 1);
+        self.buf.movzx_rm8_indexed(Reg::Rdx, Reg::R8, Reg::R9);
+        self.buf.mov_mr8_disp0(Reg::Rdi, Reg::Rdx);
+        self.buf.add_r_imm32_sized(true, Reg::Rdi, 1);
+        self.buf.jmp(sc_e_cp);
+
+        // Allocate final String `[u64 len, bytes..., 0]`.
+        self.buf.bind(fmt_done);
+        self.buf.sub_rr(Reg::Rdi, Reg::Rbx); // len
+        self.buf.mov_rr(Reg::R12, Reg::Rdi); // save len in r12
+        self.buf.add_r_imm32_sized(true, Reg::Rdi, 16);
+        self.buf.call(self.alloc_helper); // rax = string obj
+        self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::R12);
+        self.buf.lea_rm_disp32(Reg::R8, Reg::Rax, 8);
+        self.buf.mov_imm32(Reg::Rcx, 0);
+        let fc_lp = self.buf.new_label();
+        let fc_done = self.buf.new_label();
+        self.buf.bind(fc_lp);
+        self.buf.cmp_rr(Reg::Rcx, Reg::R12);
+        self.buf.jcc(Cond::Ae, fc_done);
+        self.buf.movzx_rm8_indexed(Reg::Rdx, Reg::Rbx, Reg::Rcx);
+        self.buf.mov_mr8_indexed(Reg::R8, Reg::Rcx, Reg::Rdx);
+        self.buf.add_r_imm32_sized(true, Reg::Rcx, 1);
+        self.buf.jmp(fc_lp);
+        self.buf.bind(fc_done);
+        self.buf.mov_imm32(Reg::Rdx, 0);
+        self.buf.mov_mr8_indexed(Reg::R8, Reg::R12, Reg::Rdx);
+
+        self.buf.add_rsp_imm32(168);
+        self.buf.pop(Reg::R13);
+        self.buf.pop(Reg::R12);
+        self.buf.pop(Reg::Rbx);
+        self.buf.pop(Reg::Rbp);
+        self.buf.ret();
+
+        self.buf.bind(fts_zero);
+        self.buf.lea_rip_label(Reg::Rax, zero_str);
+        self.buf.ret();
+    }
+
+    /// Emits demand-driven string runtime helpers for M2-M4 operations.
+    /// Only reachable helpers are emitted, and the ~9.8 KiB Unicode 17.0.0 UAX #29 range tables
+    /// are emitted only when `String.length`, `String.chars`, or `String.split` is reachable.
+    ///
+    /// Contract (SysV-style internal ABI, preserves `rbp, rbx, r12, r13, r14, r15`, 16-byte aligned
+    /// before every `call`, never uses `rbp` or `r13` as indexed-load base, never uses `rsp`, `r12`,
+    /// `rbp`, or `r13` as `mov_mr8_disp0` base):
+    fn emit_string_helpers(&mut self, option_none: Label) {
+        let needs = self.string_needs;
+        let utf8_next_helper = self.buf.new_label();
+        let ucd_class_helper = self.buf.new_label();
+        let gcb_helper = self.buf.new_label();
+        let grapheme_end_helper = self.buf.new_label();
+        let str_from_slice_helper = self.buf.new_label();
+        let str_find_helper = self.buf.new_label();
+        let is_ws_helper = self.buf.new_label();
+
+        if needs.utf8_next() {
+            // _em_utf8_next(rdi = bytes_ptr, rsi = offset) -> (rax = cp, rdx = byte_len)
+            self.buf.bind(utf8_next_helper);
+            self.buf.movzx_rm8_indexed(Reg::Rax, Reg::Rdi, Reg::Rsi);
+            let u8_multi = self.buf.new_label();
+            self.buf.cmp_r_imm32(false, Reg::Rax, 0x80);
+            self.buf.jcc(Cond::Ae, u8_multi);
+            self.buf.mov_imm32(Reg::Rdx, 1);
+            self.buf.ret();
+
+            self.buf.bind(u8_multi);
+            let u8_3or4 = self.buf.new_label();
+            self.buf.cmp_r_imm32(false, Reg::Rax, 0xE0);
+            self.buf.jcc(Cond::Ae, u8_3or4);
+            self.buf.mov_rr(Reg::Rcx, Reg::Rsi);
+            self.buf.add_r_imm32_sized(true, Reg::Rcx, 1);
+            self.buf.movzx_rm8_indexed(Reg::R8, Reg::Rdi, Reg::Rcx);
+            self.buf.and_r_imm8(false, Reg::Rax, 0x1F);
+            self.buf.shl_imm(false, Reg::Rax, 6);
+            self.buf.and_r_imm8(false, Reg::R8, 0x3F);
+            self.buf.or_rr(false, Reg::Rax, Reg::R8);
+            self.buf.mov_imm32(Reg::Rdx, 2);
+            self.buf.ret();
+
+            self.buf.bind(u8_3or4);
+            let u8_4 = self.buf.new_label();
+            self.buf.cmp_r_imm32(false, Reg::Rax, 0xF0);
+            self.buf.jcc(Cond::Ae, u8_4);
+            self.buf.and_r_imm8(false, Reg::Rax, 0x0F);
+            self.buf.shl_imm(false, Reg::Rax, 12);
+            self.buf.mov_rr(Reg::Rcx, Reg::Rsi);
+            self.buf.add_r_imm32_sized(true, Reg::Rcx, 1);
+            self.buf.movzx_rm8_indexed(Reg::R8, Reg::Rdi, Reg::Rcx);
+            self.buf.and_r_imm8(false, Reg::R8, 0x3F);
+            self.buf.shl_imm(false, Reg::R8, 6);
+            self.buf.or_rr(false, Reg::Rax, Reg::R8);
+            self.buf.add_r_imm32_sized(true, Reg::Rcx, 1);
+            self.buf.movzx_rm8_indexed(Reg::R8, Reg::Rdi, Reg::Rcx);
+            self.buf.and_r_imm8(false, Reg::R8, 0x3F);
+            self.buf.or_rr(false, Reg::Rax, Reg::R8);
+            self.buf.mov_imm32(Reg::Rdx, 3);
+            self.buf.ret();
+
+            self.buf.bind(u8_4);
+            self.buf.and_r_imm8(false, Reg::Rax, 0x07);
+            self.buf.shl_imm(false, Reg::Rax, 18);
+            self.buf.mov_rr(Reg::Rcx, Reg::Rsi);
+            self.buf.add_r_imm32_sized(true, Reg::Rcx, 1);
+            self.buf.movzx_rm8_indexed(Reg::R8, Reg::Rdi, Reg::Rcx);
+            self.buf.and_r_imm8(false, Reg::R8, 0x3F);
+            self.buf.shl_imm(false, Reg::R8, 12);
+            self.buf.or_rr(false, Reg::Rax, Reg::R8);
+            self.buf.add_r_imm32_sized(true, Reg::Rcx, 1);
+            self.buf.movzx_rm8_indexed(Reg::R8, Reg::Rdi, Reg::Rcx);
+            self.buf.and_r_imm8(false, Reg::R8, 0x3F);
+            self.buf.shl_imm(false, Reg::R8, 6);
+            self.buf.or_rr(false, Reg::Rax, Reg::R8);
+            self.buf.add_r_imm32_sized(true, Reg::Rcx, 1);
+            self.buf.movzx_rm8_indexed(Reg::R8, Reg::Rdi, Reg::Rcx);
+            self.buf.and_r_imm8(false, Reg::R8, 0x3F);
+            self.buf.or_rr(false, Reg::Rax, Reg::R8);
+            self.buf.mov_imm32(Reg::Rdx, 4);
+            self.buf.ret();
+        }
+
+        if needs.str_from_slice() {
+            // _em_str_from_slice(rdi = bytes_ptr, rsi = byte_len) -> rax = new_str_ptr
+            self.buf.bind(str_from_slice_helper);
+            self.buf.push(Reg::Rbp);
+            self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+            self.buf.push(Reg::Rbx);
+            self.buf.push(Reg::R12); // 2 regs -> rsp % 16 == 0
+            self.buf.mov_rr(Reg::Rbx, Reg::Rdi); // src
+            self.buf.mov_rr(Reg::R12, Reg::Rsi); // len
+            self.buf.mov_rr(Reg::Rdi, Reg::R12);
+            self.buf.add_r_imm32_sized(true, Reg::Rdi, 16);
+            self.buf.call(self.alloc_helper);
+            self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::R12);
+            self.buf.lea_rm_disp32(Reg::Rdi, Reg::Rax, 8); // dst cursor
+            self.buf.mov_rr(Reg::Rsi, Reg::Rbx); // src cursor
+            self.buf.mov_rr(Reg::Rcx, Reg::R12); // remaining
+            let sfs_w8 = self.buf.new_label();
+            let sfs_b1 = self.buf.new_label();
+            let sfs_done = self.buf.new_label();
+            self.buf.bind(sfs_w8);
+            self.buf.cmp_r_imm32(true, Reg::Rcx, 8);
+            self.buf.jcc(Cond::L, sfs_b1);
+            self.buf.mov_rm_disp32(Reg::Rdx, Reg::Rsi, 0);
+            self.buf.mov_mr_disp32(Reg::Rdi, 0, Reg::Rdx);
+            self.buf.add_r_imm32_sized(true, Reg::Rsi, 8);
+            self.buf.add_r_imm32_sized(true, Reg::Rdi, 8);
+            self.buf.sub_r_imm32_sized(true, Reg::Rcx, 8);
+            self.buf.jmp(sfs_w8);
+            self.buf.bind(sfs_b1);
+            self.buf.mov_imm32(Reg::R8, 0);
+            let sfs_blp = self.buf.new_label();
+            self.buf.bind(sfs_blp);
+            self.buf.cmp_rr(Reg::R8, Reg::Rcx);
+            self.buf.jcc(Cond::Ge, sfs_done);
+            self.buf.movzx_rm8_indexed(Reg::Rdx, Reg::Rsi, Reg::R8);
+            self.buf.mov_mr8_indexed(Reg::Rdi, Reg::R8, Reg::Rdx);
+            self.buf.add_r_imm32_sized(true, Reg::R8, 1);
+            self.buf.jmp(sfs_blp);
+            self.buf.bind(sfs_done);
+            self.buf.mov_imm32(Reg::Rdx, 0);
+            self.buf.mov_mr8_indexed(Reg::Rdi, Reg::Rcx, Reg::Rdx);
+            self.buf.pop(Reg::R12);
+            self.buf.pop(Reg::Rbx);
+            self.buf.pop(Reg::Rbp);
+            self.buf.ret();
+        }
+
+        if needs.grapheme_tables() {
+            let gcb_table = self.buf.add_rodata(gcb_table_bytes());
+            let ext_pict_table = self.buf.add_rodata(ext_pict_table_bytes());
+            let incb_table = self.buf.add_rodata(incb_table_bytes());
+
+            // _em_ucd_class(rdi = table_ptr, rsi = count, rdx = cp) -> rax = cls
+            self.buf.bind(ucd_class_helper);
+            let ucd_zero = self.buf.new_label();
+            let ucd_loop = self.buf.new_label();
+            let ucd_done = self.buf.new_label();
+            self.buf.test_rr(true, Reg::Rsi, Reg::Rsi);
+            self.buf.jcc(Cond::E, ucd_zero);
+            self.buf.mov_rm_disp32(Reg::R8, Reg::Rdi, 0);
+            self.buf.mov_rr32(Reg::R8, Reg::R8);
+            self.buf.cmp_rr_sized(false, Reg::Rdx, Reg::R8);
+            self.buf.jcc(Cond::B, ucd_zero);
+            self.buf.mov_imm32(Reg::R8, 0);
+            self.buf.mov_rr(Reg::R9, Reg::Rsi);
+            self.buf.bind(ucd_loop);
+            self.buf.mov_rr(Reg::R10, Reg::R9);
+            self.buf.sub_rr(Reg::R10, Reg::R8);
+            self.buf.cmp_r_imm32(true, Reg::R10, 1);
+            self.buf.jcc(Cond::Be, ucd_done);
+            self.buf.shr_imm(true, Reg::R10, 1);
+            self.buf.add_rr(Reg::R10, Reg::R8);
+            self.buf.mov_rm_indexed8(Reg::R11, Reg::Rdi, Reg::R10);
+            self.buf.mov_rr32(Reg::Rcx, Reg::R11);
+            self.buf.cmp_rr_sized(false, Reg::Rcx, Reg::Rdx);
+            self.buf.cmov_rr(true, Cond::Be, Reg::R8, Reg::R10);
+            self.buf.cmov_rr(true, Cond::A, Reg::R9, Reg::R10);
+            self.buf.jmp(ucd_loop);
+            self.buf.bind(ucd_done);
+            self.buf.mov_rm_indexed8(Reg::Rax, Reg::Rdi, Reg::R8);
+            self.buf.mov_rr(Reg::Rcx, Reg::Rax);
+            self.buf.shl_imm(true, Reg::Rcx, 8);
+            self.buf.shr_imm(true, Reg::Rcx, 40);
+            self.buf.cmp_rr_sized(false, Reg::Rdx, Reg::Rcx);
+            self.buf.jcc(Cond::A, ucd_zero);
+            self.buf.shr_imm(true, Reg::Rax, 56);
+            self.buf.ret();
+            self.buf.bind(ucd_zero);
+            self.buf.mov_imm32(Reg::Rax, 0);
+            self.buf.ret();
+
+            // _em_gcb(rdi = cp) -> rax = gcb_cls
+            self.buf.bind(gcb_helper);
+            let gcb_not_ascii = self.buf.new_label();
+            let gcb_ret_ctl = self.buf.new_label();
+            let gcb_lookup = self.buf.new_label();
+            self.buf.cmp_r_imm32(false, Reg::Rdi, 0x80);
+            self.buf.jcc(Cond::Ae, gcb_not_ascii);
+            let gcb_not_cr = self.buf.new_label();
+            self.buf.cmp_r_imm32(false, Reg::Rdi, 0x0D);
+            self.buf.jcc(Cond::Ne, gcb_not_cr);
+            self.buf.mov_imm32(Reg::Rax, u32::from(GCB_CR));
+            self.buf.ret();
+            self.buf.bind(gcb_not_cr);
+            let gcb_not_lf = self.buf.new_label();
+            self.buf.cmp_r_imm32(false, Reg::Rdi, 0x0A);
+            self.buf.jcc(Cond::Ne, gcb_not_lf);
+            self.buf.mov_imm32(Reg::Rax, u32::from(GCB_LF));
+            self.buf.ret();
+            self.buf.bind(gcb_not_lf);
+            self.buf.cmp_r_imm32(false, Reg::Rdi, 0x20);
+            self.buf.jcc(Cond::B, gcb_ret_ctl);
+            self.buf.cmp_r_imm32(false, Reg::Rdi, 0x7F);
+            self.buf.jcc(Cond::E, gcb_ret_ctl);
+            self.buf.mov_imm32(Reg::Rax, 0);
+            self.buf.ret();
+            self.buf.bind(gcb_ret_ctl);
+            self.buf.mov_imm32(Reg::Rax, u32::from(GCB_CONTROL));
+            self.buf.ret();
+            self.buf.bind(gcb_not_ascii);
+            self.buf.cmp_r_imm32(false, Reg::Rdi, 0xAC00);
+            self.buf.jcc(Cond::B, gcb_lookup);
+            self.buf.cmp_r_imm32(false, Reg::Rdi, 0xD7A3);
+            self.buf.jcc(Cond::A, gcb_lookup);
+            self.buf.mov_rr32(Reg::Rax, Reg::Rdi);
+            self.buf.sub_r_imm32_sized(false, Reg::Rax, 0xAC00);
+            self.buf.mov_imm32(Reg::Rdx, 0);
+            self.buf.mov_imm32(Reg::Rcx, 28);
+            self.buf.div_r(false, Reg::Rcx);
+            self.buf.mov_imm32(Reg::Rax, u32::from(GCB_LV));
+            self.buf.mov_imm32(Reg::Rcx, u32::from(GCB_LVT));
+            self.buf.test_rr(false, Reg::Rdx, Reg::Rdx);
+            self.buf.cmov_rr(false, Cond::Ne, Reg::Rax, Reg::Rcx);
+            self.buf.ret();
+            self.buf.bind(gcb_lookup);
+            self.buf.mov_rr32(Reg::Rdx, Reg::Rdi);
+            self.buf.lea_rip_label(Reg::Rdi, gcb_table);
+            self.buf.mov_imm32(Reg::Rsi, GCB_COUNT as u32);
+            self.buf.jmp(ucd_class_helper);
+
+            // _em_grapheme_end(rdi = bytes_ptr, rsi = byte_len, rdx = start_off) -> rax = end_off
+            self.buf.bind(grapheme_end_helper);
+            self.buf.push(Reg::Rbp);
+            self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+            self.buf.push(Reg::Rbx);
+            self.buf.push(Reg::R12);
+            self.buf.push(Reg::R13);
+            self.buf.sub_rsp_imm32(72); // 3 regs(24) + 72 = 96 -> rsp % 16 == 0
+
+            self.buf.mov_rr(Reg::Rbx, Reg::Rdi);
+            self.buf.mov_rr(Reg::R12, Reg::Rsi);
+            self.buf.mov_rr(Reg::R13, Reg::Rdx);
+            self.buf.mov_rr(Reg::Rdi, Reg::Rbx);
+            self.buf.mov_rr(Reg::Rsi, Reg::R13);
+            self.buf.call(utf8_next_helper);
+            self.buf.mov_mr_disp32(Reg::Rbp, -64, Reg::Rax);
+            self.buf.add_rr(Reg::R13, Reg::Rdx);
+
+            let ge_init = self.buf.new_label();
+            let ge_ret_i = self.buf.new_label();
+            let ge_ret_n = self.buf.new_label();
+            let ge_epilogue = self.buf.new_label();
+            self.buf.cmp_r_imm32(false, Reg::Rax, 0x80);
+            self.buf.jcc(Cond::Ae, ge_init);
+            self.buf.cmp_r_imm32(false, Reg::Rax, 0x0D);
+            self.buf.jcc(Cond::E, ge_init);
+            self.buf.cmp_rr(Reg::R13, Reg::R12);
+            self.buf.jcc(Cond::Ae, ge_ret_i);
+            self.buf.movzx_rm8_indexed(Reg::Rcx, Reg::Rbx, Reg::R13);
+            self.buf.cmp_r_imm32(false, Reg::Rcx, 0x80);
+            self.buf.jcc(Cond::B, ge_ret_i);
+
+            self.buf.bind(ge_init);
+            self.buf.mov_rm_disp32(Reg::Rdi, Reg::Rbp, -64);
+            self.buf.call(gcb_helper);
+            self.buf.mov_mr_disp32(Reg::Rbp, -32, Reg::Rax);
+            self.buf
+                .cmp_r_imm32(false, Reg::Rax, i32::from(GCB_REGIONAL_INDICATOR));
+            self.buf.setcc_bool(Cond::E, Reg::Rcx);
+            self.buf.mov_mr_disp32(Reg::Rbp, -48, Reg::Rcx);
+            self.buf.lea_rip_label(Reg::Rdi, ext_pict_table);
+            self.buf.mov_imm32(Reg::Rsi, EXT_PICT_COUNT as u32);
+            self.buf.mov_rm_disp32(Reg::Rdx, Reg::Rbp, -64);
+            self.buf.call(ucd_class_helper);
+            self.buf.test_rr(false, Reg::Rax, Reg::Rax);
+            self.buf.setcc_bool(Cond::Ne, Reg::Rcx);
+            self.buf.mov_mr_disp32(Reg::Rbp, -40, Reg::Rcx);
+            self.buf.lea_rip_label(Reg::Rdi, incb_table);
+            self.buf.mov_imm32(Reg::Rsi, INCB_COUNT as u32);
+            self.buf.mov_rm_disp32(Reg::Rdx, Reg::Rbp, -64);
+            self.buf.call(ucd_class_helper);
+            self.buf
+                .cmp_r_imm32(false, Reg::Rax, i32::from(INCB_CONSONANT));
+            self.buf.setcc_bool(Cond::E, Reg::Rcx);
+            self.buf.mov_mr_disp32(Reg::Rbp, -56, Reg::Rcx);
+
+            let ge_loop = self.buf.new_label();
+            let ge_keep = self.buf.new_label();
+            let ge_check_non_ctl = self.buf.new_label();
+            let ge_check_gb7 = self.buf.new_label();
+            let ge_check_gb8 = self.buf.new_label();
+            let ge_check_gb9 = self.buf.new_label();
+
+            self.buf.bind(ge_loop);
+            self.buf.cmp_rr(Reg::R13, Reg::R12);
+            self.buf.jcc(Cond::Ae, ge_ret_n);
+            self.buf.mov_rr(Reg::Rdi, Reg::Rbx);
+            self.buf.mov_rr(Reg::Rsi, Reg::R13);
+            self.buf.call(utf8_next_helper);
+            self.buf.mov_mr_disp32(Reg::Rbp, -64, Reg::Rax);
+            self.buf.mov_mr_disp32(Reg::Rbp, -72, Reg::Rdx);
+            self.buf.mov_rr(Reg::Rdi, Reg::Rax);
+            self.buf.call(gcb_helper);
+            self.buf.mov_mr_disp32(Reg::Rbp, -80, Reg::Rax);
+            self.buf.lea_rip_label(Reg::Rdi, incb_table);
+            self.buf.mov_imm32(Reg::Rsi, INCB_COUNT as u32);
+            self.buf.mov_rm_disp32(Reg::Rdx, Reg::Rbp, -64);
+            self.buf.call(ucd_class_helper);
+            self.buf.mov_mr_disp32(Reg::Rbp, -88, Reg::Rax);
+            self.buf.lea_rip_label(Reg::Rdi, ext_pict_table);
+            self.buf.mov_imm32(Reg::Rsi, EXT_PICT_COUNT as u32);
+            self.buf.mov_rm_disp32(Reg::Rdx, Reg::Rbp, -64);
+            self.buf.call(ucd_class_helper);
+            self.buf.mov_mr_disp32(Reg::Rbp, -96, Reg::Rax);
+
+            self.buf.mov_rm_disp32(Reg::R8, Reg::Rbp, -32);
+            self.buf.mov_rm_disp32(Reg::R9, Reg::Rbp, -80);
+            self.buf.mov_rm_disp32(Reg::R10, Reg::Rbp, -88);
+
+            self.buf.cmp_r_imm32(false, Reg::R8, i32::from(GCB_CR));
+            self.buf.jcc(Cond::Ne, ge_check_non_ctl);
+            self.buf.cmp_r_imm32(false, Reg::R9, i32::from(GCB_LF));
+            self.buf.jcc(Cond::E, ge_keep);
+            self.buf.jmp(ge_ret_i);
+
+            self.buf.bind(ge_check_non_ctl);
+            self.buf.cmp_r_imm32(false, Reg::R8, i32::from(GCB_CONTROL));
+            self.buf.jcc(Cond::E, ge_ret_i);
+            self.buf.cmp_r_imm32(false, Reg::R8, i32::from(GCB_LF));
+            self.buf.jcc(Cond::E, ge_ret_i);
+            self.buf.cmp_r_imm32(false, Reg::R9, i32::from(GCB_CONTROL));
+            self.buf.jcc(Cond::E, ge_ret_i);
+            self.buf.cmp_r_imm32(false, Reg::R9, i32::from(GCB_CR));
+            self.buf.jcc(Cond::E, ge_ret_i);
+            self.buf.cmp_r_imm32(false, Reg::R9, i32::from(GCB_LF));
+            self.buf.jcc(Cond::E, ge_ret_i);
+
+            self.buf.cmp_r_imm32(false, Reg::R8, i32::from(GCB_L));
+            self.buf.jcc(Cond::Ne, ge_check_gb7);
+            self.buf.cmp_r_imm32(false, Reg::R9, i32::from(GCB_L));
+            self.buf.jcc(Cond::E, ge_keep);
+            self.buf.cmp_r_imm32(false, Reg::R9, i32::from(GCB_V));
+            self.buf.jcc(Cond::E, ge_keep);
+            self.buf.cmp_r_imm32(false, Reg::R9, i32::from(GCB_LV));
+            self.buf.jcc(Cond::E, ge_keep);
+            self.buf.cmp_r_imm32(false, Reg::R9, i32::from(GCB_LVT));
+            self.buf.jcc(Cond::E, ge_keep);
+
+            self.buf.bind(ge_check_gb7);
+            let ge_gb7_match = self.buf.new_label();
+            self.buf.cmp_r_imm32(false, Reg::R8, i32::from(GCB_LV));
+            self.buf.jcc(Cond::E, ge_gb7_match);
+            self.buf.cmp_r_imm32(false, Reg::R8, i32::from(GCB_V));
+            self.buf.jcc(Cond::Ne, ge_check_gb8);
+            self.buf.bind(ge_gb7_match);
+            self.buf.cmp_r_imm32(false, Reg::R9, i32::from(GCB_V));
+            self.buf.jcc(Cond::E, ge_keep);
+            self.buf.cmp_r_imm32(false, Reg::R9, i32::from(GCB_T));
+            self.buf.jcc(Cond::E, ge_keep);
+
+            self.buf.bind(ge_check_gb8);
+            let ge_gb8_match = self.buf.new_label();
+            self.buf.cmp_r_imm32(false, Reg::R8, i32::from(GCB_LVT));
+            self.buf.jcc(Cond::E, ge_gb8_match);
+            self.buf.cmp_r_imm32(false, Reg::R8, i32::from(GCB_T));
+            self.buf.jcc(Cond::Ne, ge_check_gb9);
+            self.buf.bind(ge_gb8_match);
+            self.buf.cmp_r_imm32(false, Reg::R9, i32::from(GCB_T));
+            self.buf.jcc(Cond::E, ge_keep);
+
+            self.buf.bind(ge_check_gb9);
+            self.buf.cmp_r_imm32(false, Reg::R9, i32::from(GCB_EXTEND));
+            self.buf.jcc(Cond::E, ge_keep);
+            self.buf.cmp_r_imm32(false, Reg::R9, i32::from(GCB_ZWJ));
+            self.buf.jcc(Cond::E, ge_keep);
+            self.buf
+                .cmp_r_imm32(false, Reg::R9, i32::from(GCB_SPACING_MARK));
+            self.buf.jcc(Cond::E, ge_keep);
+            self.buf.cmp_r_imm32(false, Reg::R8, i32::from(GCB_PREPEND));
+            self.buf.jcc(Cond::E, ge_keep);
+
+            let ge_check_gb11 = self.buf.new_label();
+            self.buf
+                .cmp_r_imm32(false, Reg::R10, i32::from(INCB_CONSONANT));
+            self.buf.jcc(Cond::Ne, ge_check_gb11);
+            self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbp, -56);
+            self.buf.cmp_r_imm32(false, Reg::Rcx, 2);
+            self.buf.jcc(Cond::E, ge_keep);
+
+            self.buf.bind(ge_check_gb11);
+            let ge_check_gb12 = self.buf.new_label();
+            self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbp, -40);
+            self.buf.cmp_r_imm32(false, Reg::Rcx, 2);
+            self.buf.jcc(Cond::Ne, ge_check_gb12);
+            self.buf.test_rr(false, Reg::Rax, Reg::Rax);
+            self.buf.jcc(Cond::Ne, ge_keep);
+
+            self.buf.bind(ge_check_gb12);
+            self.buf
+                .cmp_r_imm32(false, Reg::R8, i32::from(GCB_REGIONAL_INDICATOR));
+            self.buf.jcc(Cond::Ne, ge_ret_i);
+            self.buf
+                .cmp_r_imm32(false, Reg::R9, i32::from(GCB_REGIONAL_INDICATOR));
+            self.buf.jcc(Cond::Ne, ge_ret_i);
+            self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbp, -48);
+            self.buf.and_r_imm8(false, Reg::Rcx, 1);
+            self.buf.test_rr(false, Reg::Rcx, Reg::Rcx);
+            self.buf.jcc(Cond::Ne, ge_keep);
+            self.buf.jmp(ge_ret_i);
+
+            self.buf.bind(ge_keep);
+            let ge_ep_1 = self.buf.new_label();
+            let ge_ep_zero = self.buf.new_label();
+            let ge_ep_done = self.buf.new_label();
+            self.buf.test_rr(false, Reg::Rax, Reg::Rax);
+            self.buf.jcc(Cond::Ne, ge_ep_1);
+            self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbp, -40);
+            self.buf.cmp_r_imm32(false, Reg::Rcx, 1);
+            self.buf.jcc(Cond::Ne, ge_ep_zero);
+            self.buf.cmp_r_imm32(false, Reg::R9, i32::from(GCB_EXTEND));
+            self.buf.jcc(Cond::E, ge_ep_1);
+            self.buf.cmp_r_imm32(false, Reg::R9, i32::from(GCB_ZWJ));
+            self.buf.jcc(Cond::Ne, ge_ep_zero);
+            self.buf.mov_imm32(Reg::Rcx, 2);
+            self.buf.mov_mr_disp32(Reg::Rbp, -40, Reg::Rcx);
+            self.buf.jmp(ge_ep_done);
+            self.buf.bind(ge_ep_1);
+            self.buf.mov_imm32(Reg::Rcx, 1);
+            self.buf.mov_mr_disp32(Reg::Rbp, -40, Reg::Rcx);
+            self.buf.jmp(ge_ep_done);
+            self.buf.bind(ge_ep_zero);
+            self.buf.mov_imm32(Reg::Rcx, 0);
+            self.buf.mov_mr_disp32(Reg::Rbp, -40, Reg::Rcx);
+            self.buf.bind(ge_ep_done);
+
+            let ge_ri_zero = self.buf.new_label();
+            let ge_ri_done = self.buf.new_label();
+            self.buf
+                .cmp_r_imm32(false, Reg::R9, i32::from(GCB_REGIONAL_INDICATOR));
+            self.buf.jcc(Cond::Ne, ge_ri_zero);
+            self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbp, -48);
+            self.buf.add_r_imm32_sized(false, Reg::Rcx, 1);
+            self.buf.and_u8_mask(Reg::Rcx);
+            self.buf.mov_mr_disp32(Reg::Rbp, -48, Reg::Rcx);
+            self.buf.jmp(ge_ri_done);
+            self.buf.bind(ge_ri_zero);
+            self.buf.mov_imm32(Reg::Rcx, 0);
+            self.buf.mov_mr_disp32(Reg::Rbp, -48, Reg::Rcx);
+            self.buf.bind(ge_ri_done);
+
+            let ge_ch_check_link = self.buf.new_label();
+            let ge_ch_check_ext = self.buf.new_label();
+            let ge_ch_zero = self.buf.new_label();
+            let ge_ch_done = self.buf.new_label();
+            self.buf
+                .cmp_r_imm32(false, Reg::R10, i32::from(INCB_CONSONANT));
+            self.buf.jcc(Cond::Ne, ge_ch_check_link);
+            self.buf.mov_imm32(Reg::Rcx, 1);
+            self.buf.mov_mr_disp32(Reg::Rbp, -56, Reg::Rcx);
+            self.buf.jmp(ge_ch_done);
+            self.buf.bind(ge_ch_check_link);
+            self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbp, -56);
+            self.buf.cmp_r_imm32(false, Reg::Rcx, 1);
+            self.buf.jcc(Cond::B, ge_ch_zero);
+            self.buf
+                .cmp_r_imm32(false, Reg::R10, i32::from(INCB_LINKER));
+            self.buf.jcc(Cond::Ne, ge_ch_check_ext);
+            self.buf.mov_imm32(Reg::Rcx, 2);
+            self.buf.mov_mr_disp32(Reg::Rbp, -56, Reg::Rcx);
+            self.buf.jmp(ge_ch_done);
+            self.buf.bind(ge_ch_check_ext);
+            self.buf
+                .cmp_r_imm32(false, Reg::R10, i32::from(INCB_EXTEND));
+            self.buf.jcc(Cond::E, ge_ch_done);
+            self.buf.bind(ge_ch_zero);
+            self.buf.mov_imm32(Reg::Rcx, 0);
+            self.buf.mov_mr_disp32(Reg::Rbp, -56, Reg::Rcx);
+            self.buf.bind(ge_ch_done);
+
+            self.buf.mov_mr_disp32(Reg::Rbp, -32, Reg::R9);
+            self.buf.mov_rm_disp32(Reg::Rdx, Reg::Rbp, -72);
+            self.buf.add_rr(Reg::R13, Reg::Rdx);
+            self.buf.jmp(ge_loop);
+
+            self.buf.bind(ge_ret_n);
+            self.buf.mov_rr(Reg::Rax, Reg::R12);
+            self.buf.jmp(ge_epilogue);
+            self.buf.bind(ge_ret_i);
+            self.buf.mov_rr(Reg::Rax, Reg::R13);
+            self.buf.bind(ge_epilogue);
+            self.buf.add_rsp_imm32(72);
+            self.buf.pop(Reg::R13);
+            self.buf.pop(Reg::R12);
+            self.buf.pop(Reg::Rbx);
+            self.buf.pop(Reg::Rbp);
+            self.buf.ret();
+        }
+
+        if needs.string_length {
+            // _em_string_length(rdi = borrowed_str_ptr) -> rax = grapheme_count
+            self.buf.bind(self.string_length_helper);
+            self.buf.push(Reg::Rbp);
+            self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+            self.buf.push(Reg::Rbx);
+            self.buf.push(Reg::R12);
+            self.buf.push(Reg::R13);
+            self.buf.sub_rsp_imm32(24);
+            self.buf.lea_rm_disp32(Reg::Rbx, Reg::Rdi, 8);
+            self.buf.mov_rm_disp32(Reg::R12, Reg::Rdi, 0);
+            self.buf.mov_imm32(Reg::R13, 0);
+            self.buf.mov_imm32(Reg::Rax, 0);
+            self.buf.mov_mr_disp32(Reg::Rbp, -32, Reg::Rax);
+            let sl_loop = self.buf.new_label();
+            let sl_done = self.buf.new_label();
+            self.buf.bind(sl_loop);
+            self.buf.cmp_rr(Reg::R13, Reg::R12);
+            self.buf.jcc(Cond::Ae, sl_done);
+            self.buf.mov_rr(Reg::Rdi, Reg::Rbx);
+            self.buf.mov_rr(Reg::Rsi, Reg::R12);
+            self.buf.mov_rr(Reg::Rdx, Reg::R13);
+            self.buf.call(grapheme_end_helper);
+            self.buf.mov_rr(Reg::R13, Reg::Rax);
+            self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbp, -32);
+            self.buf.add_r_imm32_sized(true, Reg::Rcx, 1);
+            self.buf.mov_mr_disp32(Reg::Rbp, -32, Reg::Rcx);
+            self.buf.jmp(sl_loop);
+            self.buf.bind(sl_done);
+            self.buf.mov_rm_disp32(Reg::Rax, Reg::Rbp, -32);
+            self.buf.add_rsp_imm32(24);
+            self.buf.pop(Reg::R13);
+            self.buf.pop(Reg::R12);
+            self.buf.pop(Reg::Rbx);
+            self.buf.pop(Reg::Rbp);
+            self.buf.ret();
+        }
+
+        if needs.string_chars {
+            // _em_string_chars(rdi = borrowed_str_ptr) -> rax = List[String]
+            // Slots: [rbp-32]=head, [rbp-40]=tail, [rbp-48]=end/seg.
+            self.buf.bind(self.string_chars_helper);
+            self.buf.push(Reg::Rbp);
+            self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+            self.buf.push(Reg::Rbx);
+            self.buf.push(Reg::R12);
+            self.buf.push(Reg::R13);
+            self.buf.sub_rsp_imm32(24); // 3 regs(24) + 24 = 48 -> rsp % 16 == 0
+            self.buf.lea_rm_disp32(Reg::Rbx, Reg::Rdi, 8);
+            self.buf.mov_rm_disp32(Reg::R12, Reg::Rdi, 0);
+            self.buf.mov_imm32(Reg::R13, 0);
+            self.buf.mov_imm32(Reg::Rax, 0);
+            self.buf.mov_mr_disp32(Reg::Rbp, -32, Reg::Rax);
+            self.buf.mov_mr_disp32(Reg::Rbp, -40, Reg::Rax);
+            let sc_loop = self.buf.new_label();
+            let sc_done = self.buf.new_label();
+            let sc_first = self.buf.new_label();
+            let sc_linked = self.buf.new_label();
+            self.buf.bind(sc_loop);
+            self.buf.cmp_rr(Reg::R13, Reg::R12);
+            self.buf.jcc(Cond::Ae, sc_done);
+            self.buf.mov_rr(Reg::Rdi, Reg::Rbx);
+            self.buf.mov_rr(Reg::Rsi, Reg::R12);
+            self.buf.mov_rr(Reg::Rdx, Reg::R13);
+            self.buf.call(grapheme_end_helper);
+            self.buf.mov_mr_disp32(Reg::Rbp, -48, Reg::Rax); // end
+            self.buf.mov_rr(Reg::Rdi, Reg::Rbx);
+            self.buf.add_rr(Reg::Rdi, Reg::R13);
+            self.buf.mov_rr(Reg::Rsi, Reg::Rax);
+            self.buf.sub_rr(Reg::Rsi, Reg::R13);
+            self.buf.mov_rr(Reg::R13, Reg::Rax); // advance i = end
+            self.buf.call(str_from_slice_helper);
+            self.buf.mov_mr_disp32(Reg::Rbp, -48, Reg::Rax); // seg
+            self.buf.mov_imm32(Reg::Rdi, 16);
+            self.buf.mov_imm32(Reg::Rsi, 3); // List[String] cons: head + tail refs
+            self.buf.call(self.alloc_rc_helper);
+            self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbp, -48);
+            self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::Rcx);
+            self.buf.mov_imm32(Reg::Rcx, 0);
+            self.buf.mov_mr_disp32(Reg::Rax, 8, Reg::Rcx);
+            self.buf.mov_rm_disp32(Reg::Rdx, Reg::Rbp, -40);
+            self.buf.test_rr(true, Reg::Rdx, Reg::Rdx);
+            self.buf.jcc(Cond::E, sc_first);
+            self.buf.mov_mr_disp32(Reg::Rdx, 8, Reg::Rax);
+            self.buf.mov_mr_disp32(Reg::Rbp, -40, Reg::Rax);
+            self.buf.jmp(sc_linked);
+            self.buf.bind(sc_first);
+            self.buf.mov_mr_disp32(Reg::Rbp, -32, Reg::Rax);
+            self.buf.mov_mr_disp32(Reg::Rbp, -40, Reg::Rax);
+            self.buf.bind(sc_linked);
+            self.buf.jmp(sc_loop);
+            self.buf.bind(sc_done);
+            self.buf.mov_rm_disp32(Reg::Rax, Reg::Rbp, -32);
+            self.buf.add_rsp_imm32(24);
+            self.buf.pop(Reg::R13);
+            self.buf.pop(Reg::R12);
+            self.buf.pop(Reg::Rbx);
+            self.buf.pop(Reg::Rbp);
+            self.buf.ret();
+        }
+
+        if needs.str_find() {
+            // _em_str_find(rdi = s, rsi = sub, rdx = from) -> rax = i64 offset or -1 (leaf)
+            self.buf.bind(str_find_helper);
+            self.buf.mov_rm_disp32(Reg::R8, Reg::Rdi, 0); // n
+            self.buf.mov_rm_disp32(Reg::R9, Reg::Rsi, 0); // m
+            let sf_nonempty = self.buf.new_label();
+            let sf_not_found = self.buf.new_label();
+            self.buf.test_rr(true, Reg::R9, Reg::R9);
+            self.buf.jcc(Cond::Ne, sf_nonempty);
+            self.buf.mov_rr(Reg::Rax, Reg::Rdx);
+            self.buf.ret();
+            self.buf.bind(sf_nonempty);
+            self.buf.cmp_rr(Reg::R9, Reg::R8);
+            self.buf.jcc(Cond::A, sf_not_found);
+            self.buf.sub_rr(Reg::R8, Reg::R9); // limit = n - m
+            self.buf.cmp_rr(Reg::Rdx, Reg::R8);
+            self.buf.jcc(Cond::A, sf_not_found);
+            self.buf.lea_rm_disp32(Reg::Rdi, Reg::Rdi, 8); // hay
+            self.buf.lea_rm_disp32(Reg::Rsi, Reg::Rsi, 8); // needle
+            self.buf.mov_imm32(Reg::Rcx, 0);
+            self.buf.movzx_rm8_indexed(Reg::R10, Reg::Rsi, Reg::Rcx); // needle[0]
+            let sf_outer = self.buf.new_label();
+            let sf_inner = self.buf.new_label();
+            let sf_next = self.buf.new_label();
+            let sf_found = self.buf.new_label();
+            self.buf.bind(sf_outer);
+            self.buf.cmp_rr(Reg::Rdx, Reg::R8);
+            self.buf.jcc(Cond::A, sf_not_found);
+            self.buf.movzx_rm8_indexed(Reg::Rax, Reg::Rdi, Reg::Rdx);
+            self.buf.cmp_rr_sized(false, Reg::Rax, Reg::R10);
+            self.buf.jcc(Cond::Ne, sf_next);
+            self.buf.mov_imm32(Reg::Rcx, 1); // j = 1
+            self.buf.bind(sf_inner);
+            self.buf.cmp_rr(Reg::Rcx, Reg::R9);
+            self.buf.jcc(Cond::Ae, sf_found);
+            self.buf.mov_rr(Reg::R11, Reg::Rdx);
+            self.buf.add_rr(Reg::R11, Reg::Rcx);
+            self.buf.movzx_rm8_indexed(Reg::Rax, Reg::Rdi, Reg::R11);
+            self.buf.movzx_rm8_indexed(Reg::R11, Reg::Rsi, Reg::Rcx);
+            self.buf.cmp_rr_sized(false, Reg::Rax, Reg::R11);
+            self.buf.jcc(Cond::Ne, sf_next);
+            self.buf.add_r_imm32_sized(true, Reg::Rcx, 1);
+            self.buf.jmp(sf_inner);
+            self.buf.bind(sf_next);
+            self.buf.add_r_imm32_sized(true, Reg::Rdx, 1);
+            self.buf.jmp(sf_outer);
+            self.buf.bind(sf_found);
+            self.buf.mov_rr(Reg::Rax, Reg::Rdx);
+            self.buf.ret();
+            self.buf.bind(sf_not_found);
+            self.buf.mov_imm64(Reg::Rax, u64::MAX);
+            self.buf.ret();
+        }
+
+        if needs.contains {
+            // _em_string_contains(rdi = s, rsi = sub) -> rax = 0|1
+            self.buf.bind(self.string_contains_helper);
+            self.buf.push(Reg::Rbp);
+            self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+            self.buf.mov_imm32(Reg::Rdx, 0);
+            self.buf.call(str_find_helper);
+            self.buf.cmp_r_imm32(true, Reg::Rax, 0);
+            self.buf.setcc_bool(Cond::Ge, Reg::Rax);
+            self.buf.pop(Reg::Rbp);
+            self.buf.ret();
+        }
+
+        if needs.starts_with {
+            // _em_string_starts_with(rdi = s, rsi = prefix) -> rax = 0|1 (leaf)
+            self.buf.bind(self.string_starts_with_helper);
+            self.buf.mov_rm_disp32(Reg::R8, Reg::Rdi, 0);
+            self.buf.mov_rm_disp32(Reg::R9, Reg::Rsi, 0);
+            let sw_no = self.buf.new_label();
+            let sw_yes = self.buf.new_label();
+            let sw_loop = self.buf.new_label();
+            self.buf.cmp_rr(Reg::R9, Reg::R8);
+            self.buf.jcc(Cond::A, sw_no);
+            self.buf.lea_rm_disp32(Reg::Rdi, Reg::Rdi, 8);
+            self.buf.lea_rm_disp32(Reg::Rsi, Reg::Rsi, 8);
+            self.buf.mov_imm32(Reg::Rcx, 0);
+            self.buf.bind(sw_loop);
+            self.buf.cmp_rr(Reg::Rcx, Reg::R9);
+            self.buf.jcc(Cond::Ae, sw_yes);
+            self.buf.movzx_rm8_indexed(Reg::Rax, Reg::Rdi, Reg::Rcx);
+            self.buf.movzx_rm8_indexed(Reg::Rdx, Reg::Rsi, Reg::Rcx);
+            self.buf.cmp_rr_sized(false, Reg::Rax, Reg::Rdx);
+            self.buf.jcc(Cond::Ne, sw_no);
+            self.buf.add_r_imm32_sized(true, Reg::Rcx, 1);
+            self.buf.jmp(sw_loop);
+            self.buf.bind(sw_yes);
+            self.buf.mov_imm32(Reg::Rax, 1);
+            self.buf.ret();
+            self.buf.bind(sw_no);
+            self.buf.mov_imm32(Reg::Rax, 0);
+            self.buf.ret();
+        }
+
+        if needs.ends_with {
+            // _em_string_ends_with(rdi = s, rsi = suffix) -> rax = 0|1 (leaf)
+            self.buf.bind(self.string_ends_with_helper);
+            self.buf.mov_rm_disp32(Reg::R8, Reg::Rdi, 0);
+            self.buf.mov_rm_disp32(Reg::R9, Reg::Rsi, 0);
+            let ew_no = self.buf.new_label();
+            let ew_yes = self.buf.new_label();
+            let ew_loop = self.buf.new_label();
+            self.buf.cmp_rr(Reg::R9, Reg::R8);
+            self.buf.jcc(Cond::A, ew_no);
+            self.buf.sub_rr(Reg::R8, Reg::R9);
+            self.buf.add_rr(Reg::Rdi, Reg::R8);
+            self.buf.lea_rm_disp32(Reg::Rdi, Reg::Rdi, 8);
+            self.buf.lea_rm_disp32(Reg::Rsi, Reg::Rsi, 8);
+            self.buf.mov_imm32(Reg::Rcx, 0);
+            self.buf.bind(ew_loop);
+            self.buf.cmp_rr(Reg::Rcx, Reg::R9);
+            self.buf.jcc(Cond::Ae, ew_yes);
+            self.buf.movzx_rm8_indexed(Reg::Rax, Reg::Rdi, Reg::Rcx);
+            self.buf.movzx_rm8_indexed(Reg::Rdx, Reg::Rsi, Reg::Rcx);
+            self.buf.cmp_rr_sized(false, Reg::Rax, Reg::Rdx);
+            self.buf.jcc(Cond::Ne, ew_no);
+            self.buf.add_r_imm32_sized(true, Reg::Rcx, 1);
+            self.buf.jmp(ew_loop);
+            self.buf.bind(ew_yes);
+            self.buf.mov_imm32(Reg::Rax, 1);
+            self.buf.ret();
+            self.buf.bind(ew_no);
+            self.buf.mov_imm32(Reg::Rax, 0);
+            self.buf.ret();
+        }
+
+        if needs.string_split {
+            // _em_string_split(rdi = s, rsi = sep) -> rax = List[String]
+            // Slots: [rbp-32]=n, [rbp-40]=m, [rbp-48]=head, [rbp-56]=tail, [rbp-64]=at/seg.
+            self.buf.bind(self.string_split_helper);
+            self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rsi, 0);
+            let sp_nonempty = self.buf.new_label();
+            self.buf.test_rr(true, Reg::Rcx, Reg::Rcx);
+            self.buf.jcc(Cond::Ne, sp_nonempty);
+            self.buf.jmp(self.string_chars_helper);
+
+            self.buf.bind(sp_nonempty);
+            self.buf.push(Reg::Rbp);
+            self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+            self.buf.push(Reg::Rbx);
+            self.buf.push(Reg::R12);
+            self.buf.push(Reg::R13);
+            self.buf.sub_rsp_imm32(40); // 3 regs(24) + 40 = 64 -> rsp % 16 == 0
+            self.buf.mov_rr(Reg::Rbx, Reg::Rdi); // s
+            self.buf.mov_rr(Reg::R12, Reg::Rsi); // sep
+            self.buf.mov_imm32(Reg::R13, 0); // start
+            self.buf.mov_rm_disp32(Reg::Rax, Reg::Rbx, 0);
+            self.buf.mov_mr_disp32(Reg::Rbp, -32, Reg::Rax); // n
+            self.buf.mov_mr_disp32(Reg::Rbp, -40, Reg::Rcx); // m
+            self.buf.mov_imm32(Reg::Rax, 0);
+            self.buf.mov_mr_disp32(Reg::Rbp, -48, Reg::Rax); // head
+            self.buf.mov_mr_disp32(Reg::Rbp, -56, Reg::Rax); // tail
+
+            let sp_loop = self.buf.new_label();
+            let sp_last = self.buf.new_label();
+            let sp_first = self.buf.new_label();
+            let sp_linked = self.buf.new_label();
+            let sp_last_first = self.buf.new_label();
+            let sp_done = self.buf.new_label();
+
+            self.buf.bind(sp_loop);
+            self.buf.mov_rr(Reg::Rdi, Reg::Rbx);
+            self.buf.mov_rr(Reg::Rsi, Reg::R12);
+            self.buf.mov_rr(Reg::Rdx, Reg::R13);
+            self.buf.call(str_find_helper);
+            self.buf.cmp_r_imm32(true, Reg::Rax, 0);
+            self.buf.jcc(Cond::L, sp_last);
+            self.buf.mov_mr_disp32(Reg::Rbp, -64, Reg::Rax); // at
+            self.buf.lea_rm_disp32(Reg::Rdi, Reg::Rbx, 8);
+            self.buf.add_rr(Reg::Rdi, Reg::R13);
+            self.buf.mov_rr(Reg::Rsi, Reg::Rax);
+            self.buf.sub_rr(Reg::Rsi, Reg::R13);
+            self.buf.mov_rr(Reg::R13, Reg::Rax);
+            self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbp, -40);
+            self.buf.add_rr(Reg::R13, Reg::Rcx); // start = at + m
+            self.buf.call(str_from_slice_helper);
+            self.buf.mov_mr_disp32(Reg::Rbp, -64, Reg::Rax);
+            self.buf.mov_imm32(Reg::Rdi, 16);
+            self.buf.mov_imm32(Reg::Rsi, 3); // List[String] cons: head + tail refs
+            self.buf.call(self.alloc_rc_helper);
+            self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbp, -64);
+            self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::Rcx);
+            self.buf.mov_imm32(Reg::Rcx, 0);
+            self.buf.mov_mr_disp32(Reg::Rax, 8, Reg::Rcx);
+            self.buf.mov_rm_disp32(Reg::Rdx, Reg::Rbp, -56);
+            self.buf.test_rr(true, Reg::Rdx, Reg::Rdx);
+            self.buf.jcc(Cond::E, sp_first);
+            self.buf.mov_mr_disp32(Reg::Rdx, 8, Reg::Rax);
+            self.buf.mov_mr_disp32(Reg::Rbp, -56, Reg::Rax);
+            self.buf.jmp(sp_linked);
+            self.buf.bind(sp_first);
+            self.buf.mov_mr_disp32(Reg::Rbp, -48, Reg::Rax);
+            self.buf.mov_mr_disp32(Reg::Rbp, -56, Reg::Rax);
+            self.buf.bind(sp_linked);
+            self.buf.jmp(sp_loop);
+
+            self.buf.bind(sp_last);
+            self.buf.lea_rm_disp32(Reg::Rdi, Reg::Rbx, 8);
+            self.buf.add_rr(Reg::Rdi, Reg::R13);
+            self.buf.mov_rm_disp32(Reg::Rsi, Reg::Rbp, -32);
+            self.buf.sub_rr(Reg::Rsi, Reg::R13);
+            self.buf.call(str_from_slice_helper);
+            self.buf.mov_mr_disp32(Reg::Rbp, -64, Reg::Rax);
+            self.buf.mov_imm32(Reg::Rdi, 16);
+            self.buf.mov_imm32(Reg::Rsi, 3); // List[String] cons: head + tail refs
+            self.buf.call(self.alloc_rc_helper);
+            self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbp, -64);
+            self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::Rcx);
+            self.buf.mov_imm32(Reg::Rcx, 0);
+            self.buf.mov_mr_disp32(Reg::Rax, 8, Reg::Rcx);
+            self.buf.mov_rm_disp32(Reg::Rdx, Reg::Rbp, -56);
+            self.buf.test_rr(true, Reg::Rdx, Reg::Rdx);
+            self.buf.jcc(Cond::E, sp_last_first);
+            self.buf.mov_mr_disp32(Reg::Rdx, 8, Reg::Rax);
+            self.buf.jmp(sp_done);
+            self.buf.bind(sp_last_first);
+            self.buf.mov_mr_disp32(Reg::Rbp, -48, Reg::Rax);
+            self.buf.bind(sp_done);
+            self.buf.mov_rm_disp32(Reg::Rax, Reg::Rbp, -48);
+            self.buf.add_rsp_imm32(40);
+            self.buf.pop(Reg::R13);
+            self.buf.pop(Reg::R12);
+            self.buf.pop(Reg::Rbx);
+            self.buf.pop(Reg::Rbp);
+            self.buf.ret();
+        }
+
+        if needs.string_trim {
+            // _em_is_white_space(rdi = cp) -> rax = 0|1 (leaf; exact 25 Unicode White_Space scalars)
+            self.buf.bind(is_ws_helper);
+            let ws_yes = self.buf.new_label();
+            let ws_no = self.buf.new_label();
+            let ws_not_ascii = self.buf.new_label();
+            self.buf.cmp_r_imm32(false, Reg::Rdi, 0x20);
+            self.buf.jcc(Cond::E, ws_yes);
+            self.buf.cmp_r_imm32(false, Reg::Rdi, 0x09);
+            self.buf.jcc(Cond::B, ws_no);
+            self.buf.cmp_r_imm32(false, Reg::Rdi, 0x0D);
+            self.buf.jcc(Cond::Be, ws_yes);
+            self.buf.cmp_r_imm32(false, Reg::Rdi, 0x80);
+            self.buf.jcc(Cond::Ae, ws_not_ascii);
+            self.buf.jmp(ws_no);
+            self.buf.bind(ws_not_ascii);
+            self.buf.cmp_r_imm32(false, Reg::Rdi, 0x85);
+            self.buf.jcc(Cond::E, ws_yes);
+            self.buf.cmp_r_imm32(false, Reg::Rdi, 0xA0);
+            self.buf.jcc(Cond::E, ws_yes);
+            self.buf.cmp_r_imm32(false, Reg::Rdi, 0x1680);
+            self.buf.jcc(Cond::E, ws_yes);
+            self.buf.cmp_r_imm32(false, Reg::Rdi, 0x2000);
+            self.buf.jcc(Cond::B, ws_no);
+            self.buf.cmp_r_imm32(false, Reg::Rdi, 0x200A);
+            self.buf.jcc(Cond::Be, ws_yes);
+            for ws_cp in [0x2028i32, 0x2029, 0x202F, 0x205F, 0x3000] {
+                self.buf.cmp_r_imm32(false, Reg::Rdi, ws_cp);
+                self.buf.jcc(Cond::E, ws_yes);
+            }
+            self.buf.bind(ws_no);
+            self.buf.mov_imm32(Reg::Rax, 0);
+            self.buf.ret();
+            self.buf.bind(ws_yes);
+            self.buf.mov_imm32(Reg::Rax, 1);
+            self.buf.ret();
+
+            // _em_string_trim(rdi = borrowed_str_ptr) -> rax = String
+            // Saved: rbx = bytes_ptr, r12 = start, r13 = end.
+            // Slots: [rbp-32]=s, [rbp-40]=n, [rbp-48]=len/at.
+            self.buf.bind(self.string_trim_helper);
+            self.buf.push(Reg::Rbp);
+            self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+            self.buf.push(Reg::Rbx);
+            self.buf.push(Reg::R12);
+            self.buf.push(Reg::R13);
+            self.buf.sub_rsp_imm32(24); // 3 regs(24) + 24 = 48 -> rsp % 16 == 0
+            self.buf.mov_mr_disp32(Reg::Rbp, -32, Reg::Rdi);
+            self.buf.lea_rm_disp32(Reg::Rbx, Reg::Rdi, 8);
+            self.buf.mov_rm_disp32(Reg::R13, Reg::Rdi, 0);
+            self.buf.mov_mr_disp32(Reg::Rbp, -40, Reg::R13);
+            self.buf.mov_imm32(Reg::R12, 0);
+
+            let tr_fwd = self.buf.new_label();
+            let tr_bwd = self.buf.new_label();
+            let tr_bwd_seek = self.buf.new_label();
+            let tr_bwd_dec = self.buf.new_label();
+            let tr_slice = self.buf.new_label();
+            let tr_alloc = self.buf.new_label();
+            let tr_done = self.buf.new_label();
+
+            self.buf.bind(tr_fwd);
+            self.buf.cmp_rr(Reg::R12, Reg::R13);
+            self.buf.jcc(Cond::Ae, tr_bwd);
+            self.buf.mov_rr(Reg::Rdi, Reg::Rbx);
+            self.buf.mov_rr(Reg::Rsi, Reg::R12);
+            self.buf.call(utf8_next_helper);
+            self.buf.mov_mr_disp32(Reg::Rbp, -48, Reg::Rdx);
+            self.buf.mov_rr(Reg::Rdi, Reg::Rax);
+            self.buf.call(is_ws_helper);
+            self.buf.test_rr(false, Reg::Rax, Reg::Rax);
+            self.buf.jcc(Cond::E, tr_bwd);
+            self.buf.mov_rm_disp32(Reg::Rdx, Reg::Rbp, -48);
+            self.buf.add_rr(Reg::R12, Reg::Rdx);
+            self.buf.jmp(tr_fwd);
+
+            self.buf.bind(tr_bwd);
+            self.buf.cmp_rr(Reg::R13, Reg::R12);
+            self.buf.jcc(Cond::Be, tr_slice);
+            self.buf.mov_rr(Reg::Rcx, Reg::R13);
+            self.buf.sub_r_imm32_sized(true, Reg::Rcx, 1);
+            self.buf.mov_imm32(Reg::R8, 0xC0);
+            self.buf.bind(tr_bwd_seek);
+            self.buf.cmp_rr(Reg::Rcx, Reg::R12);
+            self.buf.jcc(Cond::Be, tr_bwd_dec);
+            self.buf.movzx_rm8_indexed(Reg::Rax, Reg::Rbx, Reg::Rcx);
+            self.buf.and_rr(false, Reg::Rax, Reg::R8);
+            self.buf.cmp_r_imm32(false, Reg::Rax, 0x80);
+            self.buf.jcc(Cond::Ne, tr_bwd_dec);
+            self.buf.sub_r_imm32_sized(true, Reg::Rcx, 1);
+            self.buf.jmp(tr_bwd_seek);
+            self.buf.bind(tr_bwd_dec);
+            self.buf.mov_mr_disp32(Reg::Rbp, -48, Reg::Rcx);
+            self.buf.mov_rr(Reg::Rdi, Reg::Rbx);
+            self.buf.mov_rr(Reg::Rsi, Reg::Rcx);
+            self.buf.call(utf8_next_helper);
+            self.buf.mov_rr(Reg::Rdi, Reg::Rax);
+            self.buf.call(is_ws_helper);
+            self.buf.test_rr(false, Reg::Rax, Reg::Rax);
+            self.buf.jcc(Cond::E, tr_slice);
+            self.buf.mov_rm_disp32(Reg::R13, Reg::Rbp, -48);
+            self.buf.jmp(tr_bwd);
+
+            self.buf.bind(tr_slice);
+            self.buf.test_rr(true, Reg::R12, Reg::R12);
+            self.buf.jcc(Cond::Ne, tr_alloc);
+            self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbp, -40);
+            self.buf.cmp_rr(Reg::R13, Reg::Rcx);
+            self.buf.jcc(Cond::Ne, tr_alloc);
+            self.buf.mov_rm_disp32(Reg::Rax, Reg::Rbp, -32);
+            self.emit_inline_dup(Reg::Rax);
+            self.buf.jmp(tr_done);
+            self.buf.bind(tr_alloc);
+            self.buf.mov_rr(Reg::Rdi, Reg::Rbx);
+            self.buf.add_rr(Reg::Rdi, Reg::R12);
+            self.buf.mov_rr(Reg::Rsi, Reg::R13);
+            self.buf.sub_rr(Reg::Rsi, Reg::R12);
+            self.buf.call(str_from_slice_helper);
+            self.buf.bind(tr_done);
+            self.buf.add_rsp_imm32(24);
+            self.buf.pop(Reg::R13);
+            self.buf.pop(Reg::R12);
+            self.buf.pop(Reg::Rbx);
+            self.buf.pop(Reg::Rbp);
+            self.buf.ret();
+        }
+
+        if needs.ascii_case {
+            // _em_ascii_case(rdi = s, rsi = lo, rdx = hi) -> rax = String
+            // Slots: [rbp-32]=lo, [rbp-40]=hi.
+            self.buf.bind(self.ascii_case_helper);
+            self.buf.push(Reg::Rbp);
+            self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+            self.buf.push(Reg::Rbx);
+            self.buf.push(Reg::R12);
+            self.buf.push(Reg::R13);
+            self.buf.sub_rsp_imm32(24); // 3 regs(24) + 24 = 48 -> rsp % 16 == 0
+            self.buf.mov_rr(Reg::Rbx, Reg::Rdi);
+            self.buf.mov_rm_disp32(Reg::R12, Reg::Rbx, 0);
+            self.buf.mov_mr_disp32(Reg::Rbp, -32, Reg::Rsi);
+            self.buf.mov_mr_disp32(Reg::Rbp, -40, Reg::Rdx);
+            self.buf.mov_rr(Reg::Rdi, Reg::R12);
+            self.buf.add_r_imm32_sized(true, Reg::Rdi, 16);
+            self.buf.call(self.alloc_helper);
+            self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::R12);
+            self.buf.lea_rm_disp32(Reg::Rsi, Reg::Rbx, 8);
+            self.buf.lea_rm_disp32(Reg::Rdi, Reg::Rax, 8);
+            self.buf.mov_rm_disp32(Reg::R8, Reg::Rbp, -32);
+            self.buf.mov_rm_disp32(Reg::R9, Reg::Rbp, -40);
+            self.buf.mov_imm32(Reg::R10, 0x20);
+            self.buf.mov_imm32(Reg::Rcx, 0);
+            let ac_loop = self.buf.new_label();
+            let ac_store = self.buf.new_label();
+            let ac_done = self.buf.new_label();
+            self.buf.bind(ac_loop);
+            self.buf.cmp_rr(Reg::Rcx, Reg::R12);
+            self.buf.jcc(Cond::Ae, ac_done);
+            self.buf.movzx_rm8_indexed(Reg::Rdx, Reg::Rsi, Reg::Rcx);
+            self.buf.cmp_rr_sized(false, Reg::Rdx, Reg::R8);
+            self.buf.jcc(Cond::B, ac_store);
+            self.buf.cmp_rr_sized(false, Reg::Rdx, Reg::R9);
+            self.buf.jcc(Cond::A, ac_store);
+            self.buf.xor_rr(false, Reg::Rdx, Reg::R10);
+            self.buf.bind(ac_store);
+            self.buf.mov_mr8_indexed(Reg::Rdi, Reg::Rcx, Reg::Rdx);
+            self.buf.add_r_imm32_sized(true, Reg::Rcx, 1);
+            self.buf.jmp(ac_loop);
+            self.buf.bind(ac_done);
+            self.buf.mov_imm32(Reg::Rdx, 0);
+            self.buf.mov_mr8_indexed(Reg::Rdi, Reg::R12, Reg::Rdx);
+            self.buf.add_rsp_imm32(24);
+            self.buf.pop(Reg::R13);
+            self.buf.pop(Reg::R12);
+            self.buf.pop(Reg::Rbx);
+            self.buf.pop(Reg::Rbp);
+            self.buf.ret();
+        }
+
+        if needs.code_points {
+            // _em_string_code_points(rdi = borrowed_str_ptr) -> rax = List[Int]
+            // Slots: [rbp-32]=head, [rbp-40]=tail, [rbp-48]=cp.
+            self.buf.bind(self.string_code_points_helper);
+            self.buf.push(Reg::Rbp);
+            self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+            self.buf.push(Reg::Rbx);
+            self.buf.push(Reg::R12);
+            self.buf.push(Reg::R13);
+            self.buf.sub_rsp_imm32(24);
+            self.buf.lea_rm_disp32(Reg::Rbx, Reg::Rdi, 8);
+            self.buf.mov_rm_disp32(Reg::R12, Reg::Rdi, 0);
+            self.buf.mov_imm32(Reg::R13, 0);
+            self.buf.mov_imm32(Reg::Rax, 0);
+            self.buf.mov_mr_disp32(Reg::Rbp, -32, Reg::Rax);
+            self.buf.mov_mr_disp32(Reg::Rbp, -40, Reg::Rax);
+            let cp_loop = self.buf.new_label();
+            let cp_first = self.buf.new_label();
+            let cp_linked = self.buf.new_label();
+            let cp_done = self.buf.new_label();
+            self.buf.bind(cp_loop);
+            self.buf.cmp_rr(Reg::R13, Reg::R12);
+            self.buf.jcc(Cond::Ae, cp_done);
+            self.buf.mov_rr(Reg::Rdi, Reg::Rbx);
+            self.buf.mov_rr(Reg::Rsi, Reg::R13);
+            self.buf.call(utf8_next_helper);
+            self.buf.mov_mr_disp32(Reg::Rbp, -48, Reg::Rax);
+            self.buf.add_rr(Reg::R13, Reg::Rdx);
+            self.buf.mov_imm32(Reg::Rdi, 16);
+            self.buf.mov_imm32(Reg::Rsi, 2); // List[Int] cons: tail ref
+            self.buf.call(self.alloc_rc_helper);
+            self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbp, -48);
+            self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::Rcx);
+            self.buf.mov_imm32(Reg::Rcx, 0);
+            self.buf.mov_mr_disp32(Reg::Rax, 8, Reg::Rcx);
+            self.buf.mov_rm_disp32(Reg::Rdx, Reg::Rbp, -40);
+            self.buf.test_rr(true, Reg::Rdx, Reg::Rdx);
+            self.buf.jcc(Cond::E, cp_first);
+            self.buf.mov_mr_disp32(Reg::Rdx, 8, Reg::Rax);
+            self.buf.mov_mr_disp32(Reg::Rbp, -40, Reg::Rax);
+            self.buf.jmp(cp_linked);
+            self.buf.bind(cp_first);
+            self.buf.mov_mr_disp32(Reg::Rbp, -32, Reg::Rax);
+            self.buf.mov_mr_disp32(Reg::Rbp, -40, Reg::Rax);
+            self.buf.bind(cp_linked);
+            self.buf.jmp(cp_loop);
+            self.buf.bind(cp_done);
+            self.buf.mov_rm_disp32(Reg::Rax, Reg::Rbp, -32);
+            self.buf.add_rsp_imm32(24);
+            self.buf.pop(Reg::R13);
+            self.buf.pop(Reg::R12);
+            self.buf.pop(Reg::Rbx);
+            self.buf.pop(Reg::Rbp);
+            self.buf.ret();
+        }
+
+        if needs.from_code_point {
+            // _em_string_from_code_point(rdi = cp_i32) -> rax = Option[String]
+            self.buf.bind(self.string_from_code_point_helper);
+            self.buf.mov_rr32(Reg::Rdi, Reg::Rdi);
+            let fcp_none = self.buf.new_label();
+            let fcp_ok = self.buf.new_label();
+            self.buf.cmp_r_imm32(false, Reg::Rdi, 0x10_FFFF);
+            self.buf.jcc(Cond::A, fcp_none);
+            self.buf.cmp_r_imm32(false, Reg::Rdi, 0xD800);
+            self.buf.jcc(Cond::B, fcp_ok);
+            self.buf.cmp_r_imm32(false, Reg::Rdi, 0xDFFF);
+            self.buf.jcc(Cond::Be, fcp_none);
+
+            self.buf.bind(fcp_ok);
+            self.buf.push(Reg::Rbp);
+            self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+            self.buf.push(Reg::Rbx);
+            self.buf.push(Reg::R12); // 2 regs -> rsp % 16 == 0
+            self.buf.mov_rr32(Reg::Rbx, Reg::Rdi);
+            self.buf.mov_imm32(Reg::Rdi, 16);
+            self.buf.call(self.alloc_helper);
+            self.buf.mov_rr(Reg::R12, Reg::Rax); // str_obj
+            self.buf.lea_rm_disp32(Reg::Rdi, Reg::R12, 8); // bytes ptr (safe base!)
+
+            let fcp_2 = self.buf.new_label();
+            let fcp_3 = self.buf.new_label();
+            let fcp_4 = self.buf.new_label();
+            let fcp_wrap = self.buf.new_label();
+
+            self.buf.cmp_r_imm32(false, Reg::Rbx, 0x80);
+            self.buf.jcc(Cond::Ae, fcp_2);
+            self.buf.mov_imm32(Reg::Rcx, 1);
+            self.buf.mov_mr_disp32(Reg::R12, 0, Reg::Rcx);
+            self.buf.mov_imm32(Reg::Rcx, 0);
+            self.buf.mov_mr8_indexed(Reg::Rdi, Reg::Rcx, Reg::Rbx);
+            self.buf.mov_imm32(Reg::Rcx, 1);
+            self.buf.mov_imm32(Reg::Rdx, 0);
+            self.buf.mov_mr8_indexed(Reg::Rdi, Reg::Rcx, Reg::Rdx);
+            self.buf.jmp(fcp_wrap);
+
+            self.buf.bind(fcp_2);
+            self.buf.cmp_r_imm32(false, Reg::Rbx, 0x800);
+            self.buf.jcc(Cond::Ae, fcp_3);
+            self.buf.mov_imm32(Reg::Rcx, 2);
+            self.buf.mov_mr_disp32(Reg::R12, 0, Reg::Rcx);
+            self.buf.mov_rr32(Reg::Rdx, Reg::Rbx);
+            self.buf.shr_imm(false, Reg::Rdx, 6);
+            self.buf.mov_imm32(Reg::R8, 0xC0);
+            self.buf.or_rr(false, Reg::Rdx, Reg::R8);
+            self.buf.mov_imm32(Reg::Rcx, 0);
+            self.buf.mov_mr8_indexed(Reg::Rdi, Reg::Rcx, Reg::Rdx);
+            self.buf.mov_rr32(Reg::Rdx, Reg::Rbx);
+            self.buf.and_r_imm8(false, Reg::Rdx, 0x3F);
+            self.buf.mov_imm32(Reg::R8, 0x80);
+            self.buf.or_rr(false, Reg::Rdx, Reg::R8);
+            self.buf.mov_imm32(Reg::Rcx, 1);
+            self.buf.mov_mr8_indexed(Reg::Rdi, Reg::Rcx, Reg::Rdx);
+            self.buf.mov_imm32(Reg::Rcx, 2);
+            self.buf.mov_imm32(Reg::Rdx, 0);
+            self.buf.mov_mr8_indexed(Reg::Rdi, Reg::Rcx, Reg::Rdx);
+            self.buf.jmp(fcp_wrap);
+
+            self.buf.bind(fcp_3);
+            self.buf.cmp_r_imm32(false, Reg::Rbx, 0xFFFF);
+            self.buf.jcc(Cond::A, fcp_4);
+            self.buf.mov_imm32(Reg::Rcx, 3);
+            self.buf.mov_mr_disp32(Reg::R12, 0, Reg::Rcx);
+            self.buf.mov_imm32(Reg::R8, 0x80);
+            self.buf.mov_rr32(Reg::Rdx, Reg::Rbx);
+            self.buf.shr_imm(false, Reg::Rdx, 12);
+            self.buf.mov_imm32(Reg::R9, 0xE0);
+            self.buf.or_rr(false, Reg::Rdx, Reg::R9);
+            self.buf.mov_imm32(Reg::Rcx, 0);
+            self.buf.mov_mr8_indexed(Reg::Rdi, Reg::Rcx, Reg::Rdx);
+            self.buf.mov_rr32(Reg::Rdx, Reg::Rbx);
+            self.buf.shr_imm(false, Reg::Rdx, 6);
+            self.buf.and_r_imm8(false, Reg::Rdx, 0x3F);
+            self.buf.or_rr(false, Reg::Rdx, Reg::R8);
+            self.buf.mov_imm32(Reg::Rcx, 1);
+            self.buf.mov_mr8_indexed(Reg::Rdi, Reg::Rcx, Reg::Rdx);
+            self.buf.mov_rr32(Reg::Rdx, Reg::Rbx);
+            self.buf.and_r_imm8(false, Reg::Rdx, 0x3F);
+            self.buf.or_rr(false, Reg::Rdx, Reg::R8);
+            self.buf.mov_imm32(Reg::Rcx, 2);
+            self.buf.mov_mr8_indexed(Reg::Rdi, Reg::Rcx, Reg::Rdx);
+            self.buf.mov_imm32(Reg::Rcx, 3);
+            self.buf.mov_imm32(Reg::Rdx, 0);
+            self.buf.mov_mr8_indexed(Reg::Rdi, Reg::Rcx, Reg::Rdx);
+            self.buf.jmp(fcp_wrap);
+
+            self.buf.bind(fcp_4);
+            self.buf.mov_imm32(Reg::Rcx, 4);
+            self.buf.mov_mr_disp32(Reg::R12, 0, Reg::Rcx);
+            self.buf.mov_imm32(Reg::R8, 0x80);
+            self.buf.mov_rr32(Reg::Rdx, Reg::Rbx);
+            self.buf.shr_imm(false, Reg::Rdx, 18);
+            self.buf.mov_imm32(Reg::R9, 0xF0);
+            self.buf.or_rr(false, Reg::Rdx, Reg::R9);
+            self.buf.mov_imm32(Reg::Rcx, 0);
+            self.buf.mov_mr8_indexed(Reg::Rdi, Reg::Rcx, Reg::Rdx);
+            self.buf.mov_rr32(Reg::Rdx, Reg::Rbx);
+            self.buf.shr_imm(false, Reg::Rdx, 12);
+            self.buf.and_r_imm8(false, Reg::Rdx, 0x3F);
+            self.buf.or_rr(false, Reg::Rdx, Reg::R8);
+            self.buf.mov_imm32(Reg::Rcx, 1);
+            self.buf.mov_mr8_indexed(Reg::Rdi, Reg::Rcx, Reg::Rdx);
+            self.buf.mov_rr32(Reg::Rdx, Reg::Rbx);
+            self.buf.shr_imm(false, Reg::Rdx, 6);
+            self.buf.and_r_imm8(false, Reg::Rdx, 0x3F);
+            self.buf.or_rr(false, Reg::Rdx, Reg::R8);
+            self.buf.mov_imm32(Reg::Rcx, 2);
+            self.buf.mov_mr8_indexed(Reg::Rdi, Reg::Rcx, Reg::Rdx);
+            self.buf.mov_rr32(Reg::Rdx, Reg::Rbx);
+            self.buf.and_r_imm8(false, Reg::Rdx, 0x3F);
+            self.buf.or_rr(false, Reg::Rdx, Reg::R8);
+            self.buf.mov_imm32(Reg::Rcx, 3);
+            self.buf.mov_mr8_indexed(Reg::Rdi, Reg::Rcx, Reg::Rdx);
+            self.buf.mov_imm32(Reg::Rcx, 4);
+            self.buf.mov_imm32(Reg::Rdx, 0);
+            self.buf.mov_mr8_indexed(Reg::Rdi, Reg::Rcx, Reg::Rdx);
+
+            self.buf.bind(fcp_wrap);
+            self.buf.mov_imm32(Reg::Rdi, 16);
+            self.buf.mov_imm32(Reg::Rsi, 2); // Some(String): field 0 at slot 1 is ref
+            self.buf.call(self.alloc_rc_helper);
+            self.buf.mov_imm32(Reg::Rcx, 0);
+            self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::Rcx);
+            self.buf.mov_mr_disp32(Reg::Rax, 8, Reg::R12);
+            self.buf.pop(Reg::R12);
+            self.buf.pop(Reg::Rbx);
+            self.buf.pop(Reg::Rbp);
+            self.buf.ret();
+
+            self.buf.bind(fcp_none);
+            self.buf.lea_rip_label(Reg::Rax, option_none);
+            self.buf.ret();
+        }
+
+        if needs.str_cmp {
+            // _em_str_eq(rdi = a, rsi = b) -> rax = 0|1 (leaf)
+            self.buf.bind(self.str_eq_helper);
+            let eq_yes = self.buf.new_label();
+            let eq_no = self.buf.new_label();
+            let eq_loop = self.buf.new_label();
+            self.buf.cmp_rr(Reg::Rdi, Reg::Rsi);
+            self.buf.jcc(Cond::E, eq_yes);
+            self.buf.mov_rm_disp32(Reg::R8, Reg::Rdi, 0);
+            self.buf.mov_rm_disp32(Reg::R9, Reg::Rsi, 0);
+            self.buf.cmp_rr(Reg::R8, Reg::R9);
+            self.buf.jcc(Cond::Ne, eq_no);
+            self.buf.lea_rm_disp32(Reg::Rdi, Reg::Rdi, 8);
+            self.buf.lea_rm_disp32(Reg::Rsi, Reg::Rsi, 8);
+            self.buf.mov_imm32(Reg::Rcx, 0);
+            self.buf.bind(eq_loop);
+            self.buf.cmp_rr(Reg::Rcx, Reg::R8);
+            self.buf.jcc(Cond::Ae, eq_yes);
+            self.buf.movzx_rm8_indexed(Reg::Rax, Reg::Rdi, Reg::Rcx);
+            self.buf.movzx_rm8_indexed(Reg::Rdx, Reg::Rsi, Reg::Rcx);
+            self.buf.cmp_rr_sized(false, Reg::Rax, Reg::Rdx);
+            self.buf.jcc(Cond::Ne, eq_no);
+            self.buf.add_r_imm32_sized(true, Reg::Rcx, 1);
+            self.buf.jmp(eq_loop);
+            self.buf.bind(eq_yes);
+            self.buf.mov_imm32(Reg::Rax, 1);
+            self.buf.ret();
+            self.buf.bind(eq_no);
+            self.buf.mov_imm32(Reg::Rax, 0);
+            self.buf.ret();
+
+            // _em_str_cmp(rdi = a, rsi = b) -> rax = i64 (-1|0|1) (leaf; unsigned UTF-8 byte order)
+            self.buf.bind(self.str_cmp_helper);
+            let cmp_loop = self.buf.new_label();
+            let cmp_tail = self.buf.new_label();
+            let cmp_lt = self.buf.new_label();
+            let cmp_gt = self.buf.new_label();
+            self.buf.mov_rm_disp32(Reg::R8, Reg::Rdi, 0);
+            self.buf.mov_rm_disp32(Reg::R9, Reg::Rsi, 0);
+            self.buf.mov_rr(Reg::R10, Reg::R8);
+            self.buf.cmp_rr(Reg::R8, Reg::R9);
+            self.buf.cmov_rr(true, Cond::A, Reg::R10, Reg::R9); // min(na, nb)
+            self.buf.lea_rm_disp32(Reg::Rdi, Reg::Rdi, 8);
+            self.buf.lea_rm_disp32(Reg::Rsi, Reg::Rsi, 8);
+            self.buf.mov_imm32(Reg::Rcx, 0);
+            self.buf.bind(cmp_loop);
+            self.buf.cmp_rr(Reg::Rcx, Reg::R10);
+            self.buf.jcc(Cond::Ae, cmp_tail);
+            self.buf.movzx_rm8_indexed(Reg::Rax, Reg::Rdi, Reg::Rcx);
+            self.buf.movzx_rm8_indexed(Reg::Rdx, Reg::Rsi, Reg::Rcx);
+            self.buf.cmp_rr_sized(false, Reg::Rax, Reg::Rdx);
+            self.buf.jcc(Cond::B, cmp_lt);
+            self.buf.jcc(Cond::A, cmp_gt);
+            self.buf.add_r_imm32_sized(true, Reg::Rcx, 1);
+            self.buf.jmp(cmp_loop);
+            self.buf.bind(cmp_tail);
+            self.buf.cmp_rr(Reg::R8, Reg::R9);
+            self.buf.jcc(Cond::B, cmp_lt);
+            self.buf.jcc(Cond::A, cmp_gt);
+            self.buf.mov_imm32(Reg::Rax, 0);
+            self.buf.ret();
+            self.buf.bind(cmp_lt);
+            self.buf.mov_imm64(Reg::Rax, u64::MAX);
+            self.buf.ret();
+            self.buf.bind(cmp_gt);
+            self.buf.mov_imm32(Reg::Rax, 1);
+            self.buf.ret();
+        }
+
+        if needs.show_string {
+            // _em_show_string(rdi = borrowed_str_ptr) -> rax = quoted/escaped String
+            // Saved: rbx = src_bytes, r12 = n, r13 = i.
+            // Slots: [rbp-32] = out. Cursor stays in rdi (safe base for `mov_mr8_disp0`).
+            self.buf.bind(self.show_string_helper);
+            self.buf.push(Reg::Rbp);
+            self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+            self.buf.push(Reg::Rbx);
+            self.buf.push(Reg::R12);
+            self.buf.push(Reg::R13);
+            self.buf.sub_rsp_imm32(8); // 3 regs(24) + 8 = 32 -> rsp % 16 == 0
+            self.buf.lea_rm_disp32(Reg::Rbx, Reg::Rdi, 8);
+            self.buf.mov_rm_disp32(Reg::R12, Reg::Rdi, 0);
+            self.buf.mov_rr(Reg::Rdi, Reg::R12);
+            self.buf.shl_imm(true, Reg::Rdi, 1);
+            self.buf.mov_rr(Reg::Rcx, Reg::R12);
+            self.buf.shl_imm(true, Reg::Rcx, 2);
+            self.buf.add_rr(Reg::Rdi, Reg::Rcx);
+            self.buf.add_r_imm32_sized(true, Reg::Rdi, 19);
+            self.buf.call(self.alloc_helper);
+            self.buf.mov_mr_disp32(Reg::Rbp, -32, Reg::Rax);
+            self.buf.lea_rm_disp32(Reg::Rdi, Reg::Rax, 8);
+            self.buf.mov_imm32(Reg::Rcx, u32::from(b'"'));
+            self.buf.mov_mr8_disp0(Reg::Rdi, Reg::Rcx);
+            self.buf.add_r_imm32_sized(true, Reg::Rdi, 1);
+            self.buf.mov_imm32(Reg::R13, 0);
+
+            let ss_loop = self.buf.new_label();
+            let ss_done = self.buf.new_label();
+            let ss_next = self.buf.new_label();
+            let ss_not_quote = self.buf.new_label();
+            let ss_not_bs = self.buf.new_label();
+            let ss_not_hash = self.buf.new_label();
+            let ss_not_nl = self.buf.new_label();
+            let ss_not_tab = self.buf.new_label();
+            let ss_not_cr = self.buf.new_label();
+            let ss_ctrl = self.buf.new_label();
+            let ss_raw = self.buf.new_label();
+            let ss_low_hex = self.buf.new_label();
+            let ss_hi_alpha = self.buf.new_label();
+            let ss_hi_emit = self.buf.new_label();
+            let ss_lo_alpha = self.buf.new_label();
+            let ss_lo_emit = self.buf.new_label();
+
+            self.buf.bind(ss_loop);
+            self.buf.cmp_rr(Reg::R13, Reg::R12);
+            self.buf.jcc(Cond::Ae, ss_done);
+            self.buf.movzx_rm8_indexed(Reg::Rax, Reg::Rbx, Reg::R13);
+
+            self.buf.cmp_r_imm32(false, Reg::Rax, i32::from(b'"'));
+            self.buf.jcc(Cond::Ne, ss_not_quote);
+            self.buf.mov_imm32(Reg::Rcx, u32::from(b'\\'));
+            self.buf.mov_mr8_disp0(Reg::Rdi, Reg::Rcx);
+            self.buf.add_r_imm32_sized(true, Reg::Rdi, 1);
+            self.buf.mov_imm32(Reg::Rcx, u32::from(b'"'));
+            self.buf.mov_mr8_disp0(Reg::Rdi, Reg::Rcx);
+            self.buf.add_r_imm32_sized(true, Reg::Rdi, 1);
+            self.buf.jmp(ss_next);
+
+            self.buf.bind(ss_not_quote);
+            self.buf.cmp_r_imm32(false, Reg::Rax, i32::from(b'\\'));
+            self.buf.jcc(Cond::Ne, ss_not_bs);
+            self.buf.mov_imm32(Reg::Rcx, u32::from(b'\\'));
+            self.buf.mov_mr8_disp0(Reg::Rdi, Reg::Rcx);
+            self.buf.add_r_imm32_sized(true, Reg::Rdi, 1);
+            self.buf.mov_mr8_disp0(Reg::Rdi, Reg::Rcx);
+            self.buf.add_r_imm32_sized(true, Reg::Rdi, 1);
+            self.buf.jmp(ss_next);
+
+            self.buf.bind(ss_not_bs);
+            self.buf.cmp_r_imm32(false, Reg::Rax, i32::from(b'#'));
+            self.buf.jcc(Cond::Ne, ss_not_hash);
+            self.buf.mov_rr(Reg::Rcx, Reg::R13);
+            self.buf.add_r_imm32_sized(true, Reg::Rcx, 1);
+            self.buf.cmp_rr(Reg::Rcx, Reg::R12);
+            self.buf.jcc(Cond::Ae, ss_raw);
+            self.buf.movzx_rm8_indexed(Reg::Rdx, Reg::Rbx, Reg::Rcx);
+            self.buf.cmp_r_imm32(false, Reg::Rdx, i32::from(b'{'));
+            self.buf.jcc(Cond::Ne, ss_raw);
+            self.buf.mov_imm32(Reg::Rcx, u32::from(b'\\'));
+            self.buf.mov_mr8_disp0(Reg::Rdi, Reg::Rcx);
+            self.buf.add_r_imm32_sized(true, Reg::Rdi, 1);
+            self.buf.mov_imm32(Reg::Rcx, u32::from(b'#'));
+            self.buf.mov_mr8_disp0(Reg::Rdi, Reg::Rcx);
+            self.buf.add_r_imm32_sized(true, Reg::Rdi, 1);
+            self.buf.jmp(ss_next);
+
+            self.buf.bind(ss_not_hash);
+            self.buf.cmp_r_imm32(false, Reg::Rax, i32::from(b'\n'));
+            self.buf.jcc(Cond::Ne, ss_not_nl);
+            self.buf.mov_imm32(Reg::Rcx, u32::from(b'\\'));
+            self.buf.mov_mr8_disp0(Reg::Rdi, Reg::Rcx);
+            self.buf.add_r_imm32_sized(true, Reg::Rdi, 1);
+            self.buf.mov_imm32(Reg::Rcx, u32::from(b'n'));
+            self.buf.mov_mr8_disp0(Reg::Rdi, Reg::Rcx);
+            self.buf.add_r_imm32_sized(true, Reg::Rdi, 1);
+            self.buf.jmp(ss_next);
+
+            self.buf.bind(ss_not_nl);
+            self.buf.cmp_r_imm32(false, Reg::Rax, i32::from(b'\t'));
+            self.buf.jcc(Cond::Ne, ss_not_tab);
+            self.buf.mov_imm32(Reg::Rcx, u32::from(b'\\'));
+            self.buf.mov_mr8_disp0(Reg::Rdi, Reg::Rcx);
+            self.buf.add_r_imm32_sized(true, Reg::Rdi, 1);
+            self.buf.mov_imm32(Reg::Rcx, u32::from(b't'));
+            self.buf.mov_mr8_disp0(Reg::Rdi, Reg::Rcx);
+            self.buf.add_r_imm32_sized(true, Reg::Rdi, 1);
+            self.buf.jmp(ss_next);
+
+            self.buf.bind(ss_not_tab);
+            self.buf.cmp_r_imm32(false, Reg::Rax, i32::from(b'\r'));
+            self.buf.jcc(Cond::Ne, ss_not_cr);
+            self.buf.mov_imm32(Reg::Rcx, u32::from(b'\\'));
+            self.buf.mov_mr8_disp0(Reg::Rdi, Reg::Rcx);
+            self.buf.add_r_imm32_sized(true, Reg::Rdi, 1);
+            self.buf.mov_imm32(Reg::Rcx, u32::from(b'r'));
+            self.buf.mov_mr8_disp0(Reg::Rdi, Reg::Rcx);
+            self.buf.add_r_imm32_sized(true, Reg::Rdi, 1);
+            self.buf.jmp(ss_next);
+
+            self.buf.bind(ss_not_cr);
+            self.buf.cmp_r_imm32(false, Reg::Rax, 0x20);
+            self.buf.jcc(Cond::B, ss_ctrl);
+            self.buf.cmp_r_imm32(false, Reg::Rax, 0x7F);
+            self.buf.jcc(Cond::Ne, ss_raw);
+
+            self.buf.bind(ss_ctrl);
+            self.buf.mov_imm32(Reg::Rcx, u32::from(b'\\'));
+            self.buf.mov_mr8_disp0(Reg::Rdi, Reg::Rcx);
+            self.buf.add_r_imm32_sized(true, Reg::Rdi, 1);
+            self.buf.mov_imm32(Reg::Rcx, u32::from(b'u'));
+            self.buf.mov_mr8_disp0(Reg::Rdi, Reg::Rcx);
+            self.buf.add_r_imm32_sized(true, Reg::Rdi, 1);
+            self.buf.mov_imm32(Reg::Rcx, u32::from(b'{'));
+            self.buf.mov_mr8_disp0(Reg::Rdi, Reg::Rcx);
+            self.buf.add_r_imm32_sized(true, Reg::Rdi, 1);
+            self.buf.cmp_r_imm32(false, Reg::Rax, 0x10);
+            self.buf.jcc(Cond::B, ss_low_hex);
+            self.buf.mov_rr32(Reg::Rcx, Reg::Rax);
+            self.buf.shr_imm(false, Reg::Rcx, 4);
+            self.buf.cmp_r_imm32(false, Reg::Rcx, 10);
+            self.buf.jcc(Cond::Ae, ss_hi_alpha);
+            self.buf.add_r_imm32_sized(false, Reg::Rcx, i32::from(b'0'));
+            self.buf.jmp(ss_hi_emit);
+            self.buf.bind(ss_hi_alpha);
+            self.buf.add_r_imm32_sized(false, Reg::Rcx, 0x57);
+            self.buf.bind(ss_hi_emit);
+            self.buf.mov_mr8_disp0(Reg::Rdi, Reg::Rcx);
+            self.buf.add_r_imm32_sized(true, Reg::Rdi, 1);
+            self.buf.bind(ss_low_hex);
+            self.buf.mov_rr32(Reg::Rcx, Reg::Rax);
+            self.buf.and_r_imm8(false, Reg::Rcx, 0x0F);
+            self.buf.cmp_r_imm32(false, Reg::Rcx, 10);
+            self.buf.jcc(Cond::Ae, ss_lo_alpha);
+            self.buf.add_r_imm32_sized(false, Reg::Rcx, i32::from(b'0'));
+            self.buf.jmp(ss_lo_emit);
+            self.buf.bind(ss_lo_alpha);
+            self.buf.add_r_imm32_sized(false, Reg::Rcx, 0x57);
+            self.buf.bind(ss_lo_emit);
+            self.buf.mov_mr8_disp0(Reg::Rdi, Reg::Rcx);
+            self.buf.add_r_imm32_sized(true, Reg::Rdi, 1);
+            self.buf.mov_imm32(Reg::Rcx, u32::from(b'}'));
+            self.buf.mov_mr8_disp0(Reg::Rdi, Reg::Rcx);
+            self.buf.add_r_imm32_sized(true, Reg::Rdi, 1);
+            self.buf.jmp(ss_next);
+
+            self.buf.bind(ss_raw);
+            self.buf.mov_mr8_disp0(Reg::Rdi, Reg::Rax);
+            self.buf.add_r_imm32_sized(true, Reg::Rdi, 1);
+
+            self.buf.bind(ss_next);
+            self.buf.add_r_imm32_sized(true, Reg::R13, 1);
+            self.buf.jmp(ss_loop);
+
+            self.buf.bind(ss_done);
+            self.buf.mov_imm32(Reg::Rcx, u32::from(b'"'));
+            self.buf.mov_mr8_disp0(Reg::Rdi, Reg::Rcx);
+            self.buf.add_r_imm32_sized(true, Reg::Rdi, 1);
+            self.buf.mov_imm32(Reg::Rcx, 0);
+            self.buf.mov_mr8_disp0(Reg::Rdi, Reg::Rcx);
+            self.buf.mov_rm_disp32(Reg::Rax, Reg::Rbp, -32);
+            self.buf.sub_rr(Reg::Rdi, Reg::Rax);
+            self.buf.sub_r_imm32_sized(true, Reg::Rdi, 8);
+            self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::Rdi);
+            self.buf.add_rsp_imm32(8);
+            self.buf.pop(Reg::R13);
+            self.buf.pop(Reg::R12);
+            self.buf.pop(Reg::Rbx);
+            self.buf.pop(Reg::Rbp);
             self.buf.ret();
         }
     }
 
-    fn is_array_var(&self, f: &Function, v: VarId) -> bool {
-        matches!(self.m.core.ty(f.vars[v].ty), emela_core::Type::Array(_))
-    }
-
-    fn is_list_var(&self, f: &Function, v: VarId) -> bool {
-        matches!(self.m.core.ty(f.vars[v].ty), emela_core::Type::List(_))
-    }
-
-    fn is_rc_tracked_type(&self, ty: emela_core::TypeId) -> bool {
-        matches!(
-            self.m.core.ty(ty),
-            emela_core::Type::Array(_) | emela_core::Type::List(_)
-        ) || super::rc_block_size_class(&self.m.core, ty).is_some()
-    }
-
-    fn is_rc_tracked_var(&self, f: &Function, v: VarId) -> bool {
-        self.is_rc_tracked_type(f.vars[v].ty)
-    }
-
-    fn is_rc_tracked_operand(&self, f: &Function, op: &Operand) -> bool {
-        matches!(op, Operand::Var(v) if self.is_rc_tracked_var(f, *v))
-    }
-
-    fn emit_rc_dup_reg(&mut self, r: Reg) {
-        let tmp = if r == Reg::Rcx { Reg::Rdx } else { Reg::Rcx };
-        let skip = self.buf.new_label();
-        self.buf.test_rr(true, r, r);
-        self.buf.jcc(Cond::E, skip);
-        self.buf.mov_rm_disp32(tmp, r, -8);
-        self.buf.test_rr(true, tmp, tmp);
-        self.buf.jcc(Cond::Le, skip); // rc == 0 (static .rodata) or rc < 0 (sticky-pinned)
-        self.buf.add_r_imm32(tmp, 1);
-        self.buf.mov_mr_disp32(r, -8, tmp);
-        self.buf.bind(skip);
-    }
-
-    fn emit_rc_dup_reg_preserve_rcx(&mut self, r: Reg) {
-        let tmp = if r == Reg::R11 { Reg::R10 } else { Reg::R11 };
-        let skip = self.buf.new_label();
-        self.buf.test_rr(true, r, r);
-        self.buf.jcc(Cond::E, skip);
-        self.buf.mov_rm_disp32(tmp, r, -8);
-        self.buf.test_rr(true, tmp, tmp);
-        self.buf.jcc(Cond::Le, skip);
-        self.buf.add_r_imm32(tmp, 1);
-        self.buf.mov_mr_disp32(r, -8, tmp);
-        self.buf.bind(skip);
-    }
-
-    fn emit_rc_dup(&mut self, f: &Function, ctx: &FnCtx, v: VarId) {
-        if !self.is_rc_tracked_var(f, v) {
-            return;
-        }
-        let r = self.gpr_operand(ctx, &Operand::Var(v), Reg::Rax);
-        self.emit_rc_dup_reg(r);
-    }
-
-    fn emit_rc_drop(&mut self, f: &Function, ctx: &FnCtx, v: VarId) {
-        if self.is_list_var(f, v) {
-            match super::list_drop_mode(&self.m.core, &self.deep_drop_plans, f.vars[v].ty) {
-                super::ListDropMode::Plain => {
-                    self.load_var(ctx, v, Reg::Rax);
-                    self.buf.call(self.drop_list_helper);
-                }
-                super::ListDropMode::BlockElem(class) => {
-                    self.load_var(ctx, v, Reg::Rax);
-                    self.buf.mov_imm32(Reg::R11, class as u32);
-                    self.buf.call(self.drop_list_block_helper);
-                }
-                super::ListDropMode::ListOfList(None) => {
-                    self.load_var(ctx, v, Reg::Rax);
-                    self.buf.mov_imm64(Reg::R11, u64::MAX);
-                    self.buf.call(self.drop_list_of_list_helper);
-                }
-                super::ListDropMode::ListOfList(Some(class)) => {
-                    self.load_var(ctx, v, Reg::Rax);
-                    self.buf.mov_imm32(Reg::R11, class as u32);
-                    self.buf.call(self.drop_list_of_list_helper);
-                }
-                super::ListDropMode::DeepElem(elem_ty) => {
-                    let drop_lbl = self.deep_drop_labels[&elem_ty];
-                    self.load_var(ctx, v, Reg::Rdi);
-                    self.buf.lea_rip_label(Reg::Rsi, drop_lbl);
-                    self.buf.call(self.drop_list_fn_helper);
-                }
-            }
-            return;
-        }
-        if self.is_array_var(f, v) {
-            if let Some(elem_ty) =
-                super::array_deep_elem(&self.m.core, &self.deep_drop_plans, f.vars[v].ty)
-            {
-                let drop_lbl = self.deep_drop_labels[&elem_ty];
-                self.load_var(ctx, v, Reg::Rdi);
-                self.buf.lea_rip_label(Reg::Rsi, drop_lbl);
-                self.buf.call(self.drop_array_fn_helper);
-                return;
-            }
-            let r = self.gpr_operand(ctx, &Operand::Var(v), Reg::Rax);
-            let tmp = if r == Reg::Rcx { Reg::Rdx } else { Reg::Rcx };
-            let skip = self.buf.new_label();
-            let dec_only = self.buf.new_label();
-            self.buf.test_rr(true, r, r);
-            self.buf.jcc(Cond::E, skip);
-            self.buf.mov_rm_disp32(tmp, r, -8);
-            self.buf.test_rr(true, tmp, tmp);
-            self.buf.jcc(Cond::Le, skip);
-            self.buf.cmp_r_imm32(true, tmp, 1);
-            self.buf.jcc(Cond::Ne, dec_only);
-            if r != Reg::Rax {
-                self.buf.mov_rr(Reg::Rax, r);
-            }
-            self.buf.call(self.recycle_array_helper);
-            self.buf.jmp(skip);
-            self.buf.bind(dec_only);
-            self.buf.sub_r_imm32(tmp, 1);
-            self.buf.mov_mr_disp32(r, -8, tmp);
-            self.buf.bind(skip);
-            return;
-        }
-        let Some(class) = super::rc_block_size_class(&self.m.core, f.vars[v].ty) else {
+    /// Fast inline RC allocation for compile-time fixed payload size and inline 56-bit `desc_flags`
+    /// (zero call overhead on LIFO bin-pop and slab bump!). Returns payload pointer in `rax`;
+    /// clobbers `rcx, rdx, r8` (and `rdi, rsi` on slow-path call).
+    pub(super) fn emit_inline_alloc_rc(&mut self, bytes: u32, desc_flags: u64) {
+        let Some((bin_idx, block_size)) = super::rc_size_class(bytes as usize) else {
+            self.buf.mov_imm32(Reg::Rdi, bytes);
+            self.buf.mov_imm64(Reg::Rsi, desc_flags);
+            self.buf.call(self.alloc_rc_helper);
             return;
         };
-        let shallow_fields =
-            super::shallow_rc_fields(&self.m.core, &self.deep_drop_plans, f.vars[v].ty);
-        if shallow_fields.is_none()
-            && let Some(&drop_lbl) = self.deep_drop_labels.get(&f.vars[v].ty)
-        {
-            self.load_var(ctx, v, Reg::Rdi);
-            self.buf.call(drop_lbl);
-            return;
-        }
-        let r = self.gpr_operand(ctx, &Operand::Var(v), Reg::Rax);
-        let tmp = if r == Reg::Rcx { Reg::Rdx } else { Reg::Rcx };
-        let skip = self.buf.new_label();
-        let dec_only = self.buf.new_label();
-        self.buf.test_rr(true, r, r);
-        self.buf.jcc(Cond::E, skip);
-        self.buf.mov_rm_disp32(tmp, r, -8);
-        self.buf.test_rr(true, tmp, tmp);
-        self.buf.jcc(Cond::Le, skip); // rc == 0 (static .rodata) or rc < 0 (sticky-pinned)
-        self.buf.cmp_r_imm32(true, tmp, 1);
-        self.buf.jcc(Cond::Ne, dec_only);
-        // Last reference (rc == 1): drop any shallow RC fields first, then recycle block!
-        let mut obj_r = r;
-        if let Some(fields) = &shallow_fields
-            && !fields.is_empty()
-        {
-            self.buf.push(r);
-            self.emit_drop_shallow_fields_on_stack(fields);
-            self.buf.pop(Reg::Rax);
-            obj_r = Reg::Rax;
-        }
-        self.buf.test_rr(true, Reg::R15, Reg::R15);
-        self.buf.jcc(Cond::E, skip);
-        let fl_tmp = if obj_r == Reg::Rcx {
-            Reg::Rdx
-        } else {
-            Reg::Rcx
-        };
-        self.buf.mov_rm_disp32(fl_tmp, Reg::R15, (class * 8) as i32);
-        self.buf.mov_mr_disp32(obj_r, 0, fl_tmp);
-        self.buf.mov_mr_disp32(Reg::R15, (class * 8) as i32, obj_r);
-        self.buf.jmp(skip);
-        self.buf.bind(dec_only);
-        self.buf.sub_r_imm32(tmp, 1);
-        self.buf.mov_mr_disp32(r, -8, tmp);
-        self.buf.bind(skip);
-    }
-
-    /// Drops 1-level RC fields of the object saved at `[rsp]` (leaf-safe; only clobbers rax/rcx/rdx/r11).
-    fn emit_drop_shallow_fields_on_stack(&mut self, fields: &[(u32, super::ShallowDropField)]) {
-        for &(off, kind) in fields {
-            self.buf.mov_rm_disp32(Reg::Rax, Reg::Rsp, 0);
-            self.buf.mov_rm_disp32(Reg::Rax, Reg::Rax, off as i32);
-            match kind {
-                super::ShallowDropField::List(super::ListDropMode::Plain) => {
-                    self.buf.call(self.drop_list_helper);
-                }
-                super::ShallowDropField::List(super::ListDropMode::BlockElem(c)) => {
-                    self.buf.mov_imm32(Reg::R11, c as u32);
-                    self.buf.call(self.drop_list_block_helper);
-                }
-                super::ShallowDropField::List(super::ListDropMode::ListOfList(None)) => {
-                    self.buf.mov_imm64(Reg::R11, u64::MAX);
-                    self.buf.call(self.drop_list_of_list_helper);
-                }
-                super::ShallowDropField::List(super::ListDropMode::ListOfList(Some(c))) => {
-                    self.buf.mov_imm32(Reg::R11, c as u32);
-                    self.buf.call(self.drop_list_of_list_helper);
-                }
-                super::ShallowDropField::List(super::ListDropMode::DeepElem(_)) => {
-                    unreachable!("DeepElem lists are handled via deep_drop_plans, never shallow")
-                }
-                super::ShallowDropField::Array => {
-                    let f_skip = self.buf.new_label();
-                    let f_dec = self.buf.new_label();
-                    self.buf.test_rr(true, Reg::Rax, Reg::Rax);
-                    self.buf.jcc(Cond::E, f_skip);
-                    self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rax, -8);
-                    self.buf.test_rr(true, Reg::Rcx, Reg::Rcx);
-                    self.buf.jcc(Cond::Le, f_skip);
-                    self.buf.cmp_r_imm32(true, Reg::Rcx, 1);
-                    self.buf.jcc(Cond::Ne, f_dec);
-                    self.buf.call(self.recycle_array_helper);
-                    self.buf.jmp(f_skip);
-                    self.buf.bind(f_dec);
-                    self.buf.sub_r_imm32(Reg::Rcx, 1);
-                    self.buf.mov_mr_disp32(Reg::Rax, -8, Reg::Rcx);
-                    self.buf.bind(f_skip);
-                }
-                super::ShallowDropField::Block(c) => {
-                    let f_skip = self.buf.new_label();
-                    let f_dec = self.buf.new_label();
-                    self.buf.test_rr(true, Reg::Rax, Reg::Rax);
-                    self.buf.jcc(Cond::E, f_skip);
-                    self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rax, -8);
-                    self.buf.test_rr(true, Reg::Rcx, Reg::Rcx);
-                    self.buf.jcc(Cond::Le, f_skip);
-                    self.buf.cmp_r_imm32(true, Reg::Rcx, 1);
-                    self.buf.jcc(Cond::Ne, f_dec);
-                    self.buf.test_rr(true, Reg::R15, Reg::R15);
-                    self.buf.jcc(Cond::E, f_skip);
-                    self.buf.mov_rm_disp32(Reg::Rcx, Reg::R15, (c * 8) as i32);
-                    self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::Rcx);
-                    self.buf.mov_mr_disp32(Reg::R15, (c * 8) as i32, Reg::Rax);
-                    self.buf.jmp(f_skip);
-                    self.buf.bind(f_dec);
-                    self.buf.sub_r_imm32(Reg::Rcx, 1);
-                    self.buf.mov_mr_disp32(Reg::Rax, -8, Reg::Rcx);
-                    self.buf.bind(f_skip);
-                }
-            }
-        }
-    }
-
-    fn emit_pin_rc_shared_reg(&mut self, reg: Reg) {
-        let tmp = if reg == Reg::Rcx { Reg::R11 } else { Reg::Rcx };
-        let skip = self.buf.new_label();
-        self.buf.test_rr(true, reg, reg);
-        self.buf.jcc(Cond::E, skip);
-        self.buf.mov_rm_disp32(tmp, reg, -8);
-        self.buf.test_rr(true, tmp, tmp);
-        self.buf.jcc(Cond::Le, skip); // rc == 0 (.rodata) or already sticky-pinned (< 0)
-        self.buf.mov_imm64(tmp, 0x8000_0000_0000_0000u64); // i64::MIN: never erodes!
-        self.buf.mov_mr_disp32(reg, -8, tmp);
-        self.buf.bind(skip);
-    }
-
-    /// Allocates a `DropKind::Block` object of `size_class` into `rax` with `[rax - 8] = 1`:
-    /// pops the L1-hot LIFO free-list `[r15 + class*8]` first, falling back to inline bump alloc!
-    fn emit_inline_alloc_block_rc(&mut self, class: usize) {
+        let bin_off = (super::RT_STATE_BINS_OFF + (bin_idx as u32) * 8) as i32;
+        let slow_lbl = self.buf.new_label();
         let bump_lbl = self.buf.new_label();
+        let init_lbl = self.buf.new_label();
         let done_lbl = self.buf.new_label();
-        let total_bytes = ((class + 2) * 8) as u32; // +8B for rc header at [ptr - 8]
+
         self.buf.test_rr(true, Reg::R15, Reg::R15);
+        self.buf.jcc(Cond::E, slow_lbl);
+        self.buf.mov_rm_disp32(Reg::Rcx, Reg::R15, bin_off); // head
+        self.buf.test_rr(true, Reg::Rcx, Reg::Rcx);
         self.buf.jcc(Cond::E, bump_lbl);
-        self.buf
-            .mov_rm_disp32(Reg::Rax, Reg::R15, (class * 8) as i32);
-        self.buf.test_rr(true, Reg::Rax, Reg::Rax);
-        self.buf.jcc(Cond::E, bump_lbl);
-        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rax, 0);
-        self.buf
-            .mov_mr_disp32(Reg::R15, (class * 8) as i32, Reg::Rcx);
-        self.buf.mov_imm32(Reg::Rcx, 1);
-        self.buf.mov_mr_disp32(Reg::Rax, -8, Reg::Rcx);
-        self.buf.jmp(done_lbl);
+        self.buf.mov_rm_disp32(Reg::Rdx, Reg::Rcx, 0); // next
+        self.buf.mov_mr_disp32(Reg::R15, bin_off, Reg::Rdx);
+        self.buf.jmp(init_lbl);
 
         self.buf.bind(bump_lbl);
-        self.emit_inline_alloc(total_bytes);
-        self.buf.mov_imm32(Reg::Rcx, 1);
-        self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::Rcx);
-        self.buf.add_r_imm32(Reg::Rax, 8);
-        self.buf.bind(done_lbl);
-    }
-
-    fn emit_inline_alloc(&mut self, bytes: u32) {
-        // Fast path (4 executed insns, zero `call`/`ret`): bump `r14` against `r15`, result in `rax`!
-        let aligned = (bytes + 7) & !7;
-        let slow_lbl = self.buf.new_label();
-        let done_lbl = self.buf.new_label();
-        self.buf.lea_rm_disp32(Reg::Rcx, Reg::R14, aligned as i32);
-        self.buf.cmp_rr(Reg::Rcx, Reg::R15);
+        self.buf.mov_rr(Reg::Rcx, Reg::R14); // raw = arena_cur
+        self.buf
+            .lea_rm_disp32(Reg::Rdx, Reg::R14, block_size as i32);
+        self.buf.mov_rm_disp32(Reg::R8, Reg::R15, 0); // arena_end
+        self.buf.cmp_rr(Reg::Rdx, Reg::R8);
         self.buf.jcc(Cond::A, slow_lbl);
-        self.buf.mov_rr(Reg::Rax, Reg::R14);
-        self.buf.mov_rr(Reg::R14, Reg::Rcx);
+        self.buf.mov_rr(Reg::R14, Reg::Rdx);
+
+        self.buf.bind(init_lbl);
+        self.buf.mov_imm32(Reg::Rdx, 1);
+        self.buf.mov_mr_disp32(Reg::Rcx, 0, Reg::Rdx); // rc = 1, aux = 0
+        self.buf
+            .mov_imm64(Reg::R8, (bin_idx << super::DESC_BIN_SHIFT) | desc_flags);
+        self.buf.mov_mr_disp32(Reg::Rcx, 8, Reg::R8);
+        self.buf
+            .mov_rm_disp32(Reg::Rdx, Reg::R15, super::RT_STATE_LIVE_OFF as i32);
+        self.buf.add_r_imm32_sized(true, Reg::Rdx, 1);
+        self.buf
+            .mov_mr_disp32(Reg::R15, super::RT_STATE_LIVE_OFF as i32, Reg::Rdx);
+        self.buf.lea_rm_disp32(Reg::Rax, Reg::Rcx, 16);
         self.buf.jmp(done_lbl);
+
         self.buf.bind(slow_lbl);
-        self.buf.mov_imm32(Reg::Rdi, aligned);
-        self.buf.call(self.alloc_helper);
+        self.buf.mov_imm32(Reg::Rdi, bytes);
+        self.buf.mov_imm64(Reg::Rsi, desc_flags);
+        self.buf.call(self.alloc_rc_helper);
         self.buf.bind(done_lbl);
     }
 
@@ -3456,6 +5174,7 @@ impl<'a> X86Emitter<'a> {
         let frame_size = (total_below_rbp - saved_bytes) as u32;
         let epilogue = self.buf.new_label();
         let mut ctx = FnCtx {
+            fn_id,
             slots,
             gprs,
             fprs: FxHashMap::default(),
@@ -3470,6 +5189,11 @@ impl<'a> X86Emitter<'a> {
             in_bounds_iv: None,
             in_bounds_arrays: Vec::new(),
             fused_builder: None,
+            has_control_edges: false,
+            resumes: Vec::new(),
+            temp_rs_slot: None,
+            resume_fr_slot: None,
+            resume_in_slot: None,
         };
 
         // Keep `rsp % 16 == 0` before nested `call`s!
@@ -3549,7 +5273,6 @@ impl<'a> X86Emitter<'a> {
 
         self.emit_base_expr_into_rax(f, Some(&ctx), &tco.base_expr);
         self.buf.add_rr_sized(is64, Reg::Rax, acc_reg);
-        self.buf.mov_imm32(Reg::Rdx, 0);
 
         self.buf.bind(ctx.epilogue);
         if pad_rsp8 {
@@ -3576,16 +5299,9 @@ impl<'a> X86Emitter<'a> {
         let Some(body) = f.body else {
             return;
         };
-        if f.suspends {
-            self.errors.push(AsmError::new(
-                AsmErrorKind::Unsupported,
-                format!(
-                    "function `{}` suspends, which target `asm` does not support yet",
-                    f.name
-                ),
-            ));
-            return;
-        }
+        let is_mach = super::is_machine(f);
+        let needs_rs_slot = super::fn_has_suspending_op(self.m, f);
+        let has_control_edges = f.suspends || f.fails || super::seq_has_control_edges(f, body);
 
         // Score variables with loop-invariant boost and coalesce loop-recur temporaries.
         let mut def_depth = FxHashMap::default();
@@ -3597,24 +5313,38 @@ impl<'a> X86Emitter<'a> {
         }
         super::analyze_seq(f, body, 0, &mut def_depth, &mut scores, &mut use_counts);
 
-        if let Some(tco) = super::match_additive_tail_rec(f, fn_id, &use_counts) {
+        if !has_control_edges
+            && let Some(tco) = super::match_additive_tail_rec(f, fn_id, &use_counts)
+        {
             self.emit_additive_tail_rec(fn_id, f, &tco, use_counts);
             return;
         }
 
-        let if_conv_prot = super::collect_if_conv_protection(f, body, &use_counts);
+        let if_conv_prot = if has_control_edges {
+            super::IfConvProtection {
+                no_coalesce_seqs: FxHashSet::default(),
+                protected_vars: FxHashSet::default(),
+                skipped_vars: FxHashSet::default(),
+                recur_leaf_seqs: FxHashSet::default(),
+                recur_leaf_output_groups: Vec::new(),
+            }
+        } else {
+            super::collect_if_conv_protection(f, body, &use_counts)
+        };
         let mut coalesced = FxHashMap::default();
-        super::collect_loop_coalescing(
-            f,
-            body,
-            &use_counts,
-            &if_conv_prot.no_coalesce_seqs,
-            &mut coalesced,
-        );
+        if !has_control_edges {
+            super::collect_loop_coalescing(
+                f,
+                body,
+                &use_counts,
+                &if_conv_prot.no_coalesce_seqs,
+                &mut coalesced,
+            );
+        }
         if let Some(fb) = &fused_builder {
             coalesced.retain(|_, &mut lv| lv != fb.iv);
         }
-        let is_leaf = !super::fn_has_calls(&self.m.core, &self.deep_drop_plans, f, body);
+        let is_leaf = !has_control_edges && !super::fn_has_calls(f, body);
 
         // Assign straight-line call-free local integer temporaries to caller-saved scratch regs:
         // - Non-leaf functions use `[R8, R9, R10]` (reused across disjoint `If`/`Switch` arms).
@@ -3637,7 +5367,7 @@ impl<'a> X86Emitter<'a> {
             is_leaf && total_int_vars > CALLEE_REGS.len() + LEAF_EXTRA_REGS.len();
 
         let mut local_scratch_gprs = FxHashMap::default();
-        if !is_leaf {
+        if !has_control_edges && !is_leaf {
             super::assign_call_free_seq_locals(
                 f,
                 body,
@@ -3788,6 +5518,22 @@ impl<'a> X86Emitter<'a> {
                 slots.insert(tmp, off);
             }
         }
+        let temp_rs_slot = if needs_rs_slot {
+            let s = next_off;
+            next_off += 8;
+            Some(s)
+        } else {
+            None
+        };
+        let (resume_fr_slot, resume_in_slot) = if is_mach {
+            let fr_s = next_off;
+            next_off += 8;
+            let in_s = next_off;
+            next_off += 8;
+            (Some(fr_s), Some(in_s))
+        } else {
+            (None, None)
+        };
         // Keep `rsp` 16-byte aligned after `push rbp` + `sub rsp, frame_size` + `saved_gprs`:
         // After `push rbp`, `rsp % 16 == 0`. Total bytes below `rbp` = `frame_size + saved_gprs.len()*8`
         // must be a multiple of 16!
@@ -3797,6 +5543,7 @@ impl<'a> X86Emitter<'a> {
         let frame_size = (total_below_rbp - saved_bytes) as u32;
         let epilogue = self.buf.new_label();
         let mut ctx = FnCtx {
+            fn_id,
             slots,
             gprs,
             fprs,
@@ -3811,17 +5558,15 @@ impl<'a> X86Emitter<'a> {
             in_bounds_iv: None,
             in_bounds_arrays: Vec::new(),
             fused_builder,
+            has_control_edges,
+            resumes: Vec::new(),
+            temp_rs_slot,
+            resume_fr_slot,
+            resume_in_slot,
         };
 
         // Prologue: push rbp; mov rbp, rsp; sub rsp, frame_size; push saved_gprs (keeps rsp%16==0!)
-        self.buf.push(Reg::Rbp);
-        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
-        if ctx.frame_size > 0 {
-            self.buf.sub_rsp_imm32(ctx.frame_size);
-        }
-        for &reg in &ctx.saved_gprs {
-            self.buf.push(reg);
-        }
+        self.emit_fn_prologue(&ctx);
         for (bits, xmm) in hoisted_f64_list {
             let lbl = self.intern_f64(bits);
             self.buf.movsd_rip_label(xmm, lbl);
@@ -3861,8 +5606,26 @@ impl<'a> X86Emitter<'a> {
         }
 
         self.emit_seq(f, &mut ctx, body, None);
+        if is_mach {
+            self.emit_m7_resume_dispatch(f, &mut ctx, fn_id);
+        }
 
         self.buf.bind(ctx.epilogue);
+        self.emit_fn_epilogue(&ctx);
+    }
+
+    pub(super) fn emit_fn_prologue(&mut self, ctx: &FnCtx) {
+        self.buf.push(Reg::Rbp);
+        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+        if ctx.frame_size > 0 {
+            self.buf.sub_rsp_imm32(ctx.frame_size);
+        }
+        for &reg in &ctx.saved_gprs {
+            self.buf.push(reg);
+        }
+    }
+
+    pub(super) fn emit_fn_epilogue(&mut self, ctx: &FnCtx) {
         for &reg in ctx.saved_gprs.iter().rev() {
             self.buf.pop(reg);
         }
@@ -3871,7 +5634,7 @@ impl<'a> X86Emitter<'a> {
         self.buf.ret();
     }
 
-    fn store_var(&mut self, ctx: &FnCtx, var: VarId, reg: Reg) {
+    pub(super) fn store_var(&mut self, ctx: &FnCtx, var: VarId, reg: Reg) {
         if let Some(&r) = ctx.gprs.get(&var) {
             if r != reg {
                 self.buf.mov_rr(r, reg);
@@ -3886,7 +5649,7 @@ impl<'a> X86Emitter<'a> {
         self.buf.mov_mr_disp32(Reg::Rbp, -off, reg);
     }
 
-    fn load_var(&mut self, ctx: &FnCtx, var: VarId, reg: Reg) {
+    pub(super) fn load_var(&mut self, ctx: &FnCtx, var: VarId, reg: Reg) {
         if let Some(&r) = ctx.gprs.get(&var) {
             if r != reg {
                 self.buf.mov_rr(reg, r);
@@ -3954,7 +5717,7 @@ impl<'a> X86Emitter<'a> {
         }
     }
 
-    fn gpr_operand(&mut self, ctx: &FnCtx, op: &Operand, fallback: Reg) -> Reg {
+    pub(super) fn gpr_operand(&mut self, ctx: &FnCtx, op: &Operand, fallback: Reg) -> Reg {
         if let Operand::Var(v) = op
             && let Some(&r) = ctx.gprs.get(v)
         {
@@ -3964,7 +5727,7 @@ impl<'a> X86Emitter<'a> {
         fallback
     }
 
-    fn load_operand(&mut self, ctx: &FnCtx, op: &Operand, reg: Reg) {
+    pub(super) fn load_operand(&mut self, ctx: &FnCtx, op: &Operand, reg: Reg) {
         match op {
             Operand::Var(v) => self.load_var(ctx, *v, reg),
             Operand::Const(c) => match c {
@@ -4024,8 +5787,9 @@ impl<'a> X86Emitter<'a> {
         let mut idx = 0;
         while idx < stmts.len() {
             // 0. Zero-list `Array.from_list(cons_builder(...))` stream fusion:
-            if let Some((cid, call_args, arr_dst, consumed)) =
-                super::match_array_from_list_call_fusion(f, stmts, idx, &ctx.use_counts)
+            if !super::stmt_has_control_edges(&f.stmts[stmts[idx]])
+                && let Some((cid, call_args, arr_dst, consumed)) =
+                    super::match_array_from_list_call_fusion(f, stmts, idx, &ctx.use_counts)
                 && let Some((flbl, fb)) = self.fused_array_labels.get(&cid).cloned()
                 && super::call_args_match_fused_builder(f, &stmts[..idx], &call_args, &fb)
             {
@@ -4036,38 +5800,58 @@ impl<'a> X86Emitter<'a> {
                 if let Some(d) = arr_dst {
                     self.store_var(ctx, d, Reg::Rax);
                 }
+                if let Stmt::Let {
+                    dst: Some(list_v), ..
+                } = &f.stmts[stmts[idx]]
+                {
+                    // Zero out skipped list binding so any later `Stmt::Drop(list_v)` is a no-op.
+                    self.buf.mov_imm32(Reg::Rax, 0);
+                    self.store_var(ctx, *list_v, Reg::Rax);
+                    for &mid_sid in &stmts[idx + 1..idx + consumed - 1] {
+                        match &f.stmts[mid_sid] {
+                            Stmt::Drop(v) if v == list_v => {}
+                            Stmt::Dup(_) | Stmt::Drop(_) => {
+                                self.emit_stmt(f, ctx, mid_sid);
+                            }
+                            Stmt::Let { .. }
+                            | Stmt::If { .. }
+                            | Stmt::Switch { .. }
+                            | Stmt::Loop { .. }
+                            | Stmt::Block { .. }
+                            | Stmt::Protect { .. } => {
+                                unreachable!("fusion window contains only Dup/Drop")
+                            }
+                        }
+                    }
+                }
                 idx += consumed;
                 continue;
             }
-            // 1a. Branchless Diamond `Recur` if-conversion (x86_64 `CMOV` + SSE2 `cmpsd` blend):
-            if let Some((hdr_lbl, loop_vars)) = ctx.loops.last().cloned()
-                && let Some(plan) =
-                    super::match_if_conv_recur(f, stmts, idx, &ctx.use_counts, &loop_vars)
-                && self.can_emit_if_conv_recur_x64(f, &plan, &loop_vars)
+            // 1a. Perceus dynamic FBIP reuse on the universal 16-byte RC header:
+            if !ctx.has_control_edges
+                && let Some(plan) = super::match_dynamic_perceus_reuse(&self.m.core, f, stmts, idx)
             {
-                self.emit_if_conv_recur(f, ctx, &plan, &loop_vars, hdr_lbl);
-                return;
-            }
-            // 1a. Perceus dynamic FBIP reuse: `Drop(old_v) ... pure scalar/field stmts ... Make(d)`
-            // of the same `block_rc_size_class` -> reuse `old_v` directly in-place when `rc == 1`!
-            if let Some(plan) = super::match_dynamic_perceus_reuse(&self.m.core, f, stmts, idx) {
                 for &mid_sid in &stmts[idx + 1..plan.make_idx] {
                     self.emit_stmt(f, ctx, mid_sid);
                 }
+                let slow_drop = self.buf.new_label();
                 let slow_alloc = self.buf.new_label();
                 let init_fields = self.buf.new_label();
                 self.load_var(ctx, plan.old_v, Reg::R11);
                 self.buf.test_rr(true, Reg::R11, Reg::R11);
                 self.buf.jcc(Cond::E, slow_alloc);
+                self.buf.mov_rm32_disp32(Reg::Rcx, Reg::R11, -16);
+                self.buf.cmp_r_imm32(false, Reg::Rcx, 1);
+                self.buf.jcc(Cond::Ne, slow_drop);
                 self.buf.mov_rm_disp32(Reg::Rcx, Reg::R11, -8);
-                self.buf.cmp_r_imm32(true, Reg::Rcx, 1);
+                self.buf
+                    .shr_imm(true, Reg::Rcx, super::DESC_BIN_SHIFT as u8);
+                self.buf.cmp_r_imm32(true, Reg::Rcx, plan.new_bin as i32);
                 self.buf.jcc(Cond::E, init_fields);
-                self.buf.test_rr(true, Reg::Rcx, Reg::Rcx);
-                self.buf.jcc(Cond::Le, slow_alloc);
-                self.buf.sub_r_imm32(Reg::Rcx, 1);
-                self.buf.mov_mr_disp32(Reg::R11, -8, Reg::Rcx);
+                self.buf.bind(slow_drop);
+                self.emit_inline_drop(Reg::R11);
                 self.buf.bind(slow_alloc);
-                self.emit_inline_alloc_block_rc(plan.class);
+                self.emit_inline_alloc_rc(plan.bytes, 0);
                 self.buf.mov_rr(Reg::R11, Reg::Rax);
 
                 self.buf.bind(init_fields);
@@ -4081,8 +5865,20 @@ impl<'a> X86Emitter<'a> {
                 idx = plan.make_idx + 1;
                 continue;
             }
-            // 1b. Branchless Value-producing `If` if-conversion (x86_64 `CMOV` + SSE2 blend):
-            if let Some(val_if) = super::match_if_conv_value(f, stmts, idx, &ctx.use_counts) {
+            // 1b. Branchless Diamond `Recur` if-conversion (x86_64 `CMOV` + SSE2 `cmpsd` blend):
+            if !ctx.has_control_edges
+                && let Some((hdr_lbl, loop_vars)) = ctx.loops.last().cloned()
+                && let Some(plan) =
+                    super::match_if_conv_recur(f, stmts, idx, &ctx.use_counts, &loop_vars)
+                && self.can_emit_if_conv_recur_x64(f, &plan, &loop_vars)
+            {
+                self.emit_if_conv_recur(f, ctx, &plan, &loop_vars, hdr_lbl);
+                return;
+            }
+            // 1c. Branchless Value-producing `If` if-conversion (x86_64 `CMOV` + SSE2 blend):
+            if !ctx.has_control_edges
+                && let Some(val_if) = super::match_if_conv_value(f, stmts, idx, &ctx.use_counts)
+            {
                 self.emit_if_conv_value(f, ctx, &val_if);
                 idx += 2;
                 continue;
@@ -4090,6 +5886,7 @@ impl<'a> X86Emitter<'a> {
             // Fused integer or IEEE-754 F64 compare-and-branch:
             // `let c = a <cmp> b; if c { then } else { else_ }`
             if idx + 1 < stmts.len()
+                && !super::stmt_has_control_edges(&f.stmts[stmts[idx]])
                 && let Stmt::Let {
                     dst: Some(cond_var),
                     value: Value::Prim { op, ty, args },
@@ -4672,7 +6469,6 @@ impl<'a> X86Emitter<'a> {
                 } else {
                     self.buf.mov_imm32(Reg::Rax, 0);
                 }
-                self.buf.mov_imm32(Reg::Rdx, 0);
                 self.buf.jmp(ctx.epilogue);
             }
             Term::Break { label, value } => {
@@ -4705,14 +6501,10 @@ impl<'a> X86Emitter<'a> {
                     ));
                 }
             }
-            Term::Unwind | Term::Unreachable => {
+            Term::Unwind | Term::Fail(_) => self.emit_m7_term(f, ctx, &seq.term),
+            Term::Unreachable => {
                 self.buf.mov_imm32(Reg::Rdi, 101);
                 self.buf.call(self.exit_helper);
-            }
-            Term::Fail(op) => {
-                self.load_operand(ctx, op, Reg::Rdx);
-                self.buf.mov_imm32(Reg::Rax, 0);
-                self.buf.jmp(ctx.epilogue);
             }
             Term::Defect(op, _) => {
                 self.load_operand(ctx, op, Reg::Rdi);
@@ -4721,7 +6513,13 @@ impl<'a> X86Emitter<'a> {
         }
     }
 
-    fn emit_seq(&mut self, f: &Function, ctx: &mut FnCtx, seq_id: SeqId, yield_dst: Option<VarId>) {
+    pub(super) fn emit_seq(
+        &mut self,
+        f: &Function,
+        ctx: &mut FnCtx,
+        seq_id: SeqId,
+        yield_dst: Option<VarId>,
+    ) {
         self.emit_seq_stmts(f, ctx, seq_id);
         self.emit_term(f, ctx, seq_id, yield_dst);
     }
@@ -4732,21 +6530,20 @@ impl<'a> X86Emitter<'a> {
             Stmt::Let {
                 dst,
                 value,
+                on_defect,
                 on_suspend,
-                ..
             } => {
-                if on_suspend.is_some() {
-                    self.errors.push(AsmError::new(
-                        AsmErrorKind::Unsupported,
-                        format!(
-                            "suspension in `{}` is not supported on target `asm` yet",
-                            f.name
-                        ),
-                    ));
-                    return;
-                }
                 let reuse_var = f.reuse.get(&sid).copied();
-                self.emit_value(f, ctx, *dst, value, reuse_var);
+                self.emit_m7_stmt_let(
+                    f,
+                    ctx,
+                    sid,
+                    *dst,
+                    value,
+                    *on_defect,
+                    on_suspend.as_ref(),
+                    reuse_var,
+                );
             }
             Stmt::If {
                 dst,
@@ -4840,16 +6637,36 @@ impl<'a> X86Emitter<'a> {
                 if let Some(fb) = ctx.fused_builder.clone()
                     && fb.loop_body == *body
                 {
-                    // Allocate power-of-2 pooled array once (`[rc=1, len=n, elems...]`)!
-                    self.load_operand(ctx, &fb.limit, Reg::Rdi);
-                    self.buf.movsxd(Reg::Rdi, Reg::Rdi);
+                    // Allocate `(max(0, limit) + 1) * 8` array once and write `[len = n]` into `acc`!
+                    self.load_operand(ctx, &fb.limit, Reg::Rax);
+                    self.buf.movsxd(Reg::Rax, Reg::Rax);
                     self.buf.mov_imm32(Reg::Rcx, 0);
-                    self.buf.test_rr(true, Reg::Rdi, Reg::Rdi);
-                    self.buf.cmov_rr(true, Cond::L, Reg::Rdi, Reg::Rcx);
-                    self.buf.call(self.alloc_array_helper);
+                    self.buf.test_rr(true, Reg::Rax, Reg::Rax);
+                    self.buf.cmov_rr(true, Cond::L, Reg::Rax, Reg::Rcx);
+                    self.buf.mov_rr(Reg::Rdi, Reg::Rax);
+                    self.buf.add_r_imm32(Reg::Rdi, 1);
+                    self.buf.shl_imm(true, Reg::Rdi, 3);
+                    self.buf.mov_imm64(
+                        Reg::Rsi,
+                        if fb.elem_is_ref {
+                            super::DESC_REF_ARRAY
+                        } else {
+                            0
+                        },
+                    );
+                    self.buf.call(self.alloc_rc_helper);
+                    self.load_operand(ctx, &fb.limit, Reg::Rcx);
+                    self.buf.movsxd(Reg::Rcx, Reg::Rcx);
+                    self.buf.mov_imm32(Reg::Rdx, 0);
+                    self.buf.test_rr(true, Reg::Rcx, Reg::Rcx);
+                    self.buf.cmov_rr(true, Cond::L, Reg::Rcx, Reg::Rdx);
+                    self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::Rcx);
                     self.store_var(ctx, fb.acc, Reg::Rax);
                 }
-                if let Some(gl) = super::match_guarded_array_loop(f, vars, *body, &ctx.use_counts) {
+                if !super::seq_has_control_edges(f, *body)
+                    && let Some(gl) =
+                        super::match_guarded_array_loop(f, vars, *body, &ctx.use_counts)
+                {
                     let exit_lbl = self.buf.new_label();
                     let slow_lbl = self.buf.new_label();
                     let fast4_lbl = self.buf.new_label();
@@ -4954,7 +6771,9 @@ impl<'a> X86Emitter<'a> {
                     self.emit_seq(f, ctx, gl.exit_seq, gl.if_dst);
                     self.emit_term(f, ctx, *body, *dst);
                     self.buf.bind(done_lbl);
-                } else if let Some(cl) = super::match_canonical_loop(f, *body, &ctx.use_counts) {
+                } else if !super::seq_has_control_edges(f, *body)
+                    && let Some(cl) = super::match_canonical_loop(f, *body, &ctx.use_counts)
+                {
                     if cl.cmp_ty == PrimTy::F64 {
                         let hdr_lbl = self.buf.new_label();
                         self.buf.bind(hdr_lbl);
@@ -5049,8 +6868,9 @@ impl<'a> X86Emitter<'a> {
                     self.buf.bind(exit_lbl);
                     self.emit_seq(f, ctx, cl.exit_seq, cl.if_dst);
                     self.emit_term(f, ctx, *body, *dst);
-                } else if let Some(bl) =
-                    super::match_branching_array_loop(f, vars, *body, &ctx.use_counts)
+                } else if !super::seq_has_control_edges(f, *body)
+                    && let Some(bl) =
+                        super::match_branching_array_loop(f, vars, *body, &ctx.use_counts)
                 {
                     let exit_lbl = self.buf.new_label();
                     let slow_lbl = self.buf.new_label();
@@ -5113,7 +6933,8 @@ impl<'a> X86Emitter<'a> {
                     self.emit_seq(f, ctx, bl.exit_seq, bl.if_dst);
                     self.emit_term(f, ctx, *body, *dst);
                     self.buf.bind(done_lbl);
-                } else if let Some(bt) = super::match_branching_tail_loop(f, *body, &ctx.use_counts)
+                } else if !super::seq_has_control_edges(f, *body)
+                    && let Some(bt) = super::match_branching_tail_loop(f, *body, &ctx.use_counts)
                 {
                     let exit_lbl = self.buf.new_label();
                     let body_hdr = self.buf.new_label();
@@ -5158,8 +6979,18 @@ impl<'a> X86Emitter<'a> {
                 self.buf.bind(exit_lbl);
                 ctx.blocks.remove(label);
             }
-            Stmt::Dup(v) => self.emit_rc_dup(f, ctx, *v),
-            Stmt::Drop(v) => self.emit_rc_drop(f, ctx, *v),
+            Stmt::Dup(v) => {
+                if f.vars[*v].repr == Repr::Ref {
+                    let r = self.gpr_operand(ctx, &Operand::Var(*v), Reg::Rax);
+                    self.emit_inline_dup(r);
+                }
+            }
+            Stmt::Drop(v) => {
+                if f.vars[*v].repr == Repr::Ref {
+                    let r = self.gpr_operand(ctx, &Operand::Var(*v), Reg::Rax);
+                    self.emit_inline_drop(r);
+                }
+            }
             Stmt::Protect { .. } => {
                 self.errors.push(AsmError::new(
                     AsmErrorKind::Internal,
@@ -5172,7 +7003,7 @@ impl<'a> X86Emitter<'a> {
         }
     }
 
-    fn emit_value(
+    pub(super) fn emit_value(
         &mut self,
         f: &Function,
         ctx: &mut FnCtx,
@@ -5188,90 +7019,61 @@ impl<'a> X86Emitter<'a> {
                 }
             }
             Value::Prim { op, ty, args } => self.emit_prim(ctx, dst, *op, *ty, args),
-            Value::Call {
-                callee,
-                args,
-                on_fail,
-                ..
-            } => {
-                let mut did_call = false;
-                match callee {
-                    Callee::Direct(target_id) => {
-                        let extra = args.len().saturating_sub(8);
-                        let stack_bytes = (((extra * 8) + 15) & !15) as u32;
-                        if stack_bytes > 0 {
-                            self.buf.sub_rsp_imm32(stack_bytes);
-                            for (k, arg) in args[8..].iter().enumerate() {
-                                self.load_operand(ctx, arg, Reg::Rax);
-                                self.buf.mov_mr_disp32(Reg::Rsp, (k * 8) as i32, Reg::Rax);
-                            }
+            Value::Call { callee, args, .. } => match callee {
+                Callee::Direct(target_id) => {
+                    let extra = args.len().saturating_sub(8);
+                    let stack_bytes = (((extra * 8) + 15) & !15) as u32;
+                    if stack_bytes > 0 {
+                        self.buf.sub_rsp_imm32(stack_bytes);
+                        for (k, arg) in args[8..].iter().enumerate() {
+                            self.load_operand(ctx, arg, Reg::Rax);
+                            self.buf.mov_mr_disp32(Reg::Rsp, (k * 8) as i32, Reg::Rax);
                         }
-                        for (i, arg) in args.iter().take(8).enumerate() {
-                            self.load_operand(ctx, arg, Reg::from_arg_idx(i));
-                        }
-                        let lbl = self.fn_labels[target_id];
-                        self.buf.call(lbl);
-                        if stack_bytes > 0 {
-                            self.buf.add_rsp_imm32(stack_bytes);
-                        }
-                        did_call = true;
                     }
-                    Callee::Indirect(cls_var) => {
-                        let extra = args.len().saturating_sub(7);
-                        let stack_bytes = (((extra * 8) + 15) & !15) as u32;
-                        if stack_bytes > 0 {
-                            self.buf.sub_rsp_imm32(stack_bytes);
-                            for (k, arg) in args[7..].iter().enumerate() {
-                                self.load_operand(ctx, arg, Reg::Rax);
-                                self.buf.mov_mr_disp32(Reg::Rsp, (k * 8) as i32, Reg::Rax);
-                            }
-                        }
-                        self.load_var(ctx, *cls_var, Reg::from_arg_idx(0));
-                        for (i, arg) in args.iter().take(7).enumerate() {
-                            self.load_operand(ctx, arg, Reg::from_arg_idx(i + 1));
-                        }
-                        // Closure object layout: [fn_ptr, capture_0, capture_1, ...]
-                        self.buf.mov_rm_disp32(Reg::Rax, Reg::Rdi, 0);
-                        self.buf.call_r(Reg::Rax);
-                        if stack_bytes > 0 {
-                            self.buf.add_rsp_imm32(stack_bytes);
-                        }
-                        did_call = true;
+                    for (i, arg) in args.iter().take(8).enumerate() {
+                        self.load_operand(ctx, arg, Reg::from_arg_idx(i));
                     }
-                    Callee::Op { .. } => {
-                        self.errors.push(AsmError::new(
-                            AsmErrorKind::Unsupported,
-                            format!(
-                                "effect call in `{}` is not supported on target `asm` yet",
-                                f.name
-                            ),
-                        ));
-                    }
-                }
-                if did_call {
-                    if let Some(fail_edge) = on_fail {
-                        match fail_edge {
-                            emela_lir::OnFail::Handle { error, body } => {
-                                let ok_lbl = self.buf.new_label();
-                                self.buf.test_rr(true, Reg::Rdx, Reg::Rdx);
-                                self.buf.jcc(Cond::E, ok_lbl);
-                                self.store_var(ctx, *error, Reg::Rdx);
-                                self.emit_seq(f, ctx, *body, None);
-                                self.buf.bind(ok_lbl);
-                            }
-                            emela_lir::OnFail::Break(_) | emela_lir::OnFail::Propagate => {
-                                self.errors.push(AsmError::new(
-                                    AsmErrorKind::Internal,
-                                    format!("unlowered Flow IR failure edge in `{}`", f.name),
-                                ));
-                            }
-                        }
+                    let lbl = self.fn_labels[target_id];
+                    self.buf.call(lbl);
+                    if stack_bytes > 0 {
+                        self.buf.add_rsp_imm32(stack_bytes);
                     }
                     if let Some(d) = dst {
                         self.store_var(ctx, d, Reg::Rax);
                     }
                 }
-            }
+                Callee::Indirect(cls_var) => {
+                    let extra = args.len().saturating_sub(7);
+                    let stack_bytes = (((extra * 8) + 15) & !15) as u32;
+                    if stack_bytes > 0 {
+                        self.buf.sub_rsp_imm32(stack_bytes);
+                        for (k, arg) in args[7..].iter().enumerate() {
+                            self.load_operand(ctx, arg, Reg::Rax);
+                            self.buf.mov_mr_disp32(Reg::Rsp, (k * 8) as i32, Reg::Rax);
+                        }
+                    }
+                    self.load_var(ctx, *cls_var, Reg::from_arg_idx(0));
+                    for (i, arg) in args.iter().take(7).enumerate() {
+                        self.load_operand(ctx, arg, Reg::from_arg_idx(i + 1));
+                    }
+                    // Closure object layout: [fn_ptr, capture_0, capture_1, ...]
+                    self.buf.mov_rm_disp32(Reg::Rax, Reg::Rdi, 0);
+                    self.buf.call_r(Reg::Rax);
+                    if stack_bytes > 0 {
+                        self.buf.add_rsp_imm32(stack_bytes);
+                    }
+                    if let Some(d) = dst {
+                        self.store_var(ctx, d, Reg::Rax);
+                    }
+                }
+                Callee::Op {
+                    handler,
+                    effect,
+                    op,
+                } => {
+                    self.emit_m7_callee_op(f, ctx, dst, *handler, *effect, *op, args);
+                }
+            },
             Value::Runtime { op, args } => match op {
                 RuntimeOp::DebugPrint => {
                     if let Some(arg) = args.first() {
@@ -5282,21 +7084,10 @@ impl<'a> X86Emitter<'a> {
                         self.buf.call(self.write_stderr_helper);
                     }
                 }
-                RuntimeOp::Defect | RuntimeOp::DefectAt => {
-                    if let Some(arg) = args.first() {
-                        self.load_operand(ctx, arg, Reg::Rdi);
-                        self.buf.jmp(self.defect_str_helper);
-                    }
-                }
                 RuntimeOp::ShowString => {
                     if let (Some(d), Some(arg)) = (dst, args.first()) {
-                        let q = self.intern_string("\"");
-                        self.buf.lea_rip_label(Reg::Rdi, q);
-                        self.load_operand(ctx, arg, Reg::Rsi);
-                        self.buf.call(self.concat2_helper);
-                        self.buf.mov_rr(Reg::Rdi, Reg::Rax);
-                        self.buf.lea_rip_label(Reg::Rsi, q);
-                        self.buf.call(self.concat2_helper);
+                        self.load_operand(ctx, arg, Reg::Rdi);
+                        self.buf.call(self.show_string_helper);
                         self.store_var(ctx, d, Reg::Rax);
                     }
                 }
@@ -5308,7 +7099,6 @@ impl<'a> X86Emitter<'a> {
                             self.buf.call(self.concat2_helper);
                             self.store_var(ctx, d, Reg::Rax);
                         } else if args.len() > 2 {
-                            // One-shot N-part concatenation: single allocation + single copy pass!
                             let stack_bytes = (((args.len() * 8) + 15) & !15) as u32;
                             self.buf.sub_rsp_imm32(stack_bytes);
                             for (k, arg) in args.iter().enumerate() {
@@ -5322,99 +7112,95 @@ impl<'a> X86Emitter<'a> {
                             self.store_var(ctx, d, Reg::Rax);
                         } else if let Some(first) = args.first() {
                             self.load_operand(ctx, first, Reg::Rax);
+                            self.emit_inline_dup(Reg::Rax);
                             self.store_var(ctx, d, Reg::Rax);
                         }
                     }
                 }
-                RuntimeOp::Retire
+                RuntimeOp::Defect
+                | RuntimeOp::DefectAt
+                | RuntimeOp::Retire
                 | RuntimeOp::DefectTake
                 | RuntimeOp::DefectResume
                 | RuntimeOp::Hold
                 | RuntimeOp::Unhold
                 | RuntimeOp::Yield
                 | RuntimeOp::YieldPerform => {
-                    self.errors.push(AsmError::new(
-                        AsmErrorKind::Unsupported,
-                        format!(
-                            "runtime operation `{}` in `{}` is not supported on target `asm` yet",
-                            op.name(),
-                            f.name
-                        ),
-                    ));
+                    self.emit_m7_runtime_op(f, ctx, dst, *op, args);
                 }
             },
             Value::Builtin { op, args } => self.emit_builtin(f, ctx, dst, *op, args),
             Value::Make { ctor, args } => {
                 if let Some(d) = dst {
+                    let is_error = self.m.core.enums[ctor.enum_id].error;
                     if f.vars[d].repr != Repr::Ref {
                         // Unit-only enum: immediate integer tag.
                         self.buf.mov_imm64(Reg::Rax, ctor.variant as u64);
                         self.store_var(ctx, d, Reg::Rax);
+                    } else if args.is_empty() {
+                        // Nullary boxed constructor: static immortal rodata object (`rc = 0`).
+                        let lbl = if is_error {
+                            self.emit_m7_static_error_ctor(*ctor)
+                        } else {
+                            self.intern_static_ctor(ctor.variant as u32)
+                        };
+                        self.buf.lea_rip_label(Reg::Rax, lbl);
+                        self.store_var(ctx, d, Reg::Rax);
                     } else {
                         // Heap enum/record object: [u64 tag, field_0, field_1, ...]
-                        let shallow = super::shallow_rc_fields(
-                            &self.m.core,
-                            &self.deep_drop_plans,
-                            f.vars[d].ty,
-                        );
-                        let has_deep = self.deep_drop_plans.contains_key(&f.vars[d].ty);
                         if let Some(old_v) = reuse_var {
-                            // Perceus static constructor reuse (`LirRules::reuse`)!
-                            debug_assert_eq!(f.vars[old_v].ty, f.vars[d].ty);
+                            // Perceus static constructor reuse: drop every old `Repr::Ref` field
+                            // in slot order BEFORE overwriting the slots, keeping `old_v` in a
+                            // 16-byte aligned stack temp so `d` never clobbers coalesced operands.
+                            self.buf.sub_rsp_imm32(16);
                             self.load_var(ctx, old_v, Reg::Rax);
-                            if let Some(old_fields) = super::shallow_rc_fields(
-                                &self.m.core,
-                                &self.deep_drop_plans,
-                                f.vars[old_v].ty,
-                            ) && !old_fields.is_empty()
-                            {
-                                self.buf.push(Reg::Rax);
-                                self.emit_drop_shallow_fields_on_stack(&old_fields);
-                                self.buf.pop(Reg::Rax);
-                            } else if let Some(plan) = self.deep_drop_plans.get(&f.vars[old_v].ty)
-                                && let Some(v_fields) = plan.variants.get(ctor.variant)
-                                && !v_fields.is_empty()
-                            {
-                                let v_fields = v_fields.clone();
-                                self.buf.push(Reg::Rax);
-                                self.buf.sub_rsp_imm32(8); // keep rsp%16==0 for deep drop calls
-                                for (off, act) in v_fields {
-                                    self.buf.mov_rm_disp32(Reg::Rax, Reg::Rsp, 8);
-                                    self.emit_drop_field_action_from_reg(Reg::Rax, off, act);
+                            self.buf.mov_mr_disp32(Reg::Rsp, 0, Reg::Rax);
+                            for (i, arg) in args.iter().enumerate() {
+                                if super::operand_repr(f, arg) == Repr::Ref {
+                                    self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rsp, 0);
+                                    self.buf.mov_rm_disp32(
+                                        Reg::Rax,
+                                        Reg::Rcx,
+                                        ((i + 1) * 8) as i32,
+                                    );
+                                    self.emit_inline_drop(Reg::Rax);
                                 }
-                                self.buf.add_rsp_imm32(8);
-                                self.buf.pop(Reg::Rax);
                             }
-                        } else if let Some(class) =
-                            super::rc_block_size_class(&self.m.core, f.vars[d].ty)
-                        {
-                            self.emit_inline_alloc_block_rc(class);
+                            self.buf.mov_rm_disp32(Reg::R11, Reg::Rsp, 0);
+                            self.buf.add_rsp_imm32(16);
+                            self.buf.mov_imm64(Reg::Rax, ctor.variant as u64);
+                            self.buf.mov_mr_disp32(Reg::R11, 0, Reg::Rax);
+                            for (i, arg) in args.iter().enumerate() {
+                                self.load_operand(ctx, arg, Reg::Rax);
+                                self.buf
+                                    .mov_mr_disp32(Reg::R11, ((i + 1) * 8) as i32, Reg::Rax);
+                            }
+                            self.store_var(ctx, d, Reg::R11);
                         } else {
                             let bytes = ((1 + args.len()) * 8) as u32;
-                            self.emit_inline_alloc(bytes);
-                        }
-                        self.store_var(ctx, d, Reg::Rax);
-                        let tag_word = if self.m.core.enums[ctor.enum_id].error {
-                            ((u32::from(ctor.enum_id.into_raw()) as u64) << 32)
-                                | (ctor.variant as u64)
-                        } else {
-                            ctor.variant as u64
-                        };
-                        self.buf.mov_imm64(Reg::Rcx, tag_word);
-                        self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::Rcx);
-                        let pin_fields = shallow.is_none() && !has_deep;
-                        for (i, arg) in args.iter().enumerate() {
-                            if pin_fields && self.is_rc_tracked_operand(f, arg) {
-                                self.load_operand(ctx, arg, Reg::Rax);
-                                self.emit_pin_rc_shared_reg(Reg::Rax);
-                                let obj_r = self.gpr_operand(ctx, &Operand::Var(d), Reg::Rcx);
-                                self.buf
-                                    .mov_mr_disp32(obj_r, ((i + 1) * 8) as i32, Reg::Rax);
+                            if let Some(mask) = super::compute_ref_mask_bits(f, 1, args) {
+                                self.emit_inline_alloc_rc(bytes, mask);
                             } else {
-                                let ar = self.gpr_operand(ctx, arg, Reg::Rax);
-                                let obj_r = self.gpr_operand(ctx, &Operand::Var(d), Reg::Rcx);
-                                self.buf.mov_mr_disp32(obj_r, ((i + 1) * 8) as i32, ar);
+                                let ext_lbl = self
+                                    .intern_ext_desc_blob(super::build_ext_mask_blob(f, 1, args));
+                                self.buf.mov_imm32(Reg::Rdi, bytes);
+                                self.buf.lea_rip_label(Reg::Rsi, ext_lbl);
+                                self.buf.mov_imm64(Reg::Rcx, super::DESC_EXT);
+                                self.buf.or_rr(true, Reg::Rsi, Reg::Rcx);
+                                self.buf.call(self.alloc_rc_helper);
                             }
+                            if is_error {
+                                self.emit_m7_tag_error_obj(ctor.enum_id, Reg::Rax);
+                            }
+                            self.buf.mov_rr(Reg::R11, Reg::Rax);
+                            self.buf.mov_imm64(Reg::Rcx, ctor.variant as u64);
+                            self.buf.mov_mr_disp32(Reg::R11, 0, Reg::Rcx);
+                            for (i, arg) in args.iter().enumerate() {
+                                self.load_operand(ctx, arg, Reg::Rax);
+                                self.buf
+                                    .mov_mr_disp32(Reg::R11, ((i + 1) * 8) as i32, Reg::Rax);
+                            }
+                            self.store_var(ctx, d, Reg::R11);
                         }
                     }
                 }
@@ -5438,7 +7224,6 @@ impl<'a> X86Emitter<'a> {
                     self.load_var(ctx, *v, Reg::Rax);
                     if f.vars[*v].repr == Repr::Ref {
                         self.buf.mov_rm_disp32(Reg::Rax, Reg::Rax, 0);
-                        self.buf.mov_rr32(Reg::Rax, Reg::Rax);
                     }
                     self.store_var(ctx, d, Reg::Rax);
                 }
@@ -5455,29 +7240,24 @@ impl<'a> X86Emitter<'a> {
                         self.buf.mov_imm32(Reg::Rax, 0);
                         self.store_var(ctx, d, Reg::Rax);
                     } else {
-                        if let Some(class) = super::rc_block_size_class(&self.m.core, f.vars[d].ty)
-                        {
-                            self.emit_inline_alloc_block_rc(class);
+                        let bytes = (elems.len() * 8) as u32;
+                        if let Some(mask) = super::compute_ref_mask_bits(f, 0, elems) {
+                            self.emit_inline_alloc_rc(bytes, mask);
                         } else {
-                            let bytes = (elems.len() * 8) as u32;
-                            self.emit_inline_alloc(bytes);
+                            let ext_lbl =
+                                self.intern_ext_desc_blob(super::build_ext_mask_blob(f, 0, elems));
+                            self.buf.mov_imm32(Reg::Rdi, bytes);
+                            self.buf.lea_rip_label(Reg::Rsi, ext_lbl);
+                            self.buf.mov_imm64(Reg::Rcx, super::DESC_EXT);
+                            self.buf.or_rr(true, Reg::Rsi, Reg::Rcx);
+                            self.buf.call(self.alloc_rc_helper);
                         }
-                        self.store_var(ctx, d, Reg::Rax);
-                        let pin_fields = super::shallow_rc_fields(
-                            &self.m.core,
-                            &self.deep_drop_plans,
-                            f.vars[d].ty,
-                        )
-                        .is_none()
-                            && !self.deep_drop_plans.contains_key(&f.vars[d].ty);
+                        self.buf.mov_rr(Reg::R11, Reg::Rax);
                         for (i, elem) in elems.iter().enumerate() {
                             self.load_operand(ctx, elem, Reg::Rax);
-                            if pin_fields && self.is_rc_tracked_operand(f, elem) {
-                                self.emit_pin_rc_shared_reg(Reg::Rax);
-                            }
-                            let obj_r = self.gpr_operand(ctx, &Operand::Var(d), Reg::Rcx);
-                            self.buf.mov_mr_disp32(obj_r, (i * 8) as i32, Reg::Rax);
+                            self.buf.mov_mr_disp32(Reg::R11, (i * 8) as i32, Reg::Rax);
                         }
+                        self.store_var(ctx, d, Reg::R11);
                     }
                 }
             }
@@ -5504,17 +7284,6 @@ impl<'a> X86Emitter<'a> {
                         self.buf.sub_rr_sized(false, Reg::Rcx, iv_r);
                         let arr_r = self.gpr_operand(ctx, &Operand::Var(fb.acc), Reg::R11);
                         self.load_operand(ctx, &elems[0], Reg::Rax);
-                        if !matches!(
-                            super::list_drop_mode(
-                                &self.m.core,
-                                &self.deep_drop_plans,
-                                f.vars[d].ty
-                            ),
-                            super::ListDropMode::DeepElem(_)
-                        ) && self.is_rc_tracked_operand(f, &elems[0])
-                        {
-                            self.emit_pin_rc_shared_reg(Reg::Rax);
-                        }
                         self.buf.mov_mr_indexed8(arr_r, Reg::Rcx, Reg::Rax);
                         self.store_var(ctx, d, arr_r);
                         return;
@@ -5525,22 +7294,25 @@ impl<'a> X86Emitter<'a> {
                     } else {
                         self.buf.mov_imm32(Reg::Rax, 0);
                     }
-                    self.store_var(ctx, d, Reg::Rax);
-                    let pin_elems = matches!(
-                        super::list_drop_mode(&self.m.core, &self.deep_drop_plans, f.vars[d].ty),
-                        super::ListDropMode::Plain
-                    );
-                    for elem in elems.iter().rev() {
-                        self.emit_inline_alloc_block_rc(1);
-                        self.buf.mov_rr(Reg::R11, Reg::Rax);
-                        self.load_operand(ctx, elem, Reg::Rax);
-                        if pin_elems && self.is_rc_tracked_operand(f, elem) {
-                            self.emit_pin_rc_shared_reg(Reg::Rax);
+                    if elems.is_empty() {
+                        self.store_var(ctx, d, Reg::Rax);
+                    } else {
+                        self.buf.sub_rsp_imm32(16);
+                        self.buf.mov_mr_disp32(Reg::Rsp, 0, Reg::Rax);
+                        for elem in elems.iter().rev() {
+                            let mask =
+                                0b10u64 | u64::from(super::operand_repr(f, elem) == Repr::Ref);
+                            self.emit_inline_alloc_rc(16, mask);
+                            self.buf.mov_rr(Reg::R11, Reg::Rax);
+                            self.load_operand(ctx, elem, Reg::Rax);
+                            self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rsp, 0);
+                            self.buf.mov_mr_disp32(Reg::R11, 0, Reg::Rax);
+                            self.buf.mov_mr_disp32(Reg::R11, 8, Reg::Rcx);
+                            self.buf.mov_mr_disp32(Reg::Rsp, 0, Reg::R11);
                         }
-                        self.load_var(ctx, d, Reg::Rcx);
-                        self.buf.mov_mr_disp32(Reg::R11, 0, Reg::Rax);
-                        self.buf.mov_mr_disp32(Reg::R11, 8, Reg::Rcx);
-                        self.store_var(ctx, d, Reg::R11);
+                        self.buf.mov_rm_disp32(Reg::Rax, Reg::Rsp, 0);
+                        self.buf.add_rsp_imm32(16);
+                        self.store_var(ctx, d, Reg::Rax);
                     }
                 }
             }
@@ -5571,20 +7343,27 @@ impl<'a> X86Emitter<'a> {
                     // Closure layout: [fn_ptr: u64, capture_0, capture_1, ...]
                     let bytes = ((1 + captures.len()) * 8) as u32;
                     self.buf.mov_imm32(Reg::Rdi, bytes);
-                    self.buf.call(self.alloc_helper);
-                    self.store_var(ctx, d, Reg::Rax);
+                    if let Some(mask) = super::compute_capture_mask_bits(f, 1, captures) {
+                        self.buf.mov_imm64(Reg::Rsi, mask);
+                    } else {
+                        let ext_lbl = self.intern_ext_desc_blob(
+                            super::build_ext_capture_mask_blob(f, 1, captures),
+                        );
+                        self.buf.lea_rip_label(Reg::Rsi, ext_lbl);
+                        self.buf.mov_imm64(Reg::Rcx, super::DESC_EXT);
+                        self.buf.or_rr(true, Reg::Rsi, Reg::Rcx);
+                    }
+                    self.buf.call(self.alloc_rc_helper);
+                    self.buf.mov_rr(Reg::R11, Reg::Rax);
                     let fn_lbl = self.fn_labels[function];
                     self.buf.lea_rip_label(Reg::Rcx, fn_lbl);
-                    self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::Rcx);
+                    self.buf.mov_mr_disp32(Reg::R11, 0, Reg::Rcx);
                     for (i, &cap) in captures.iter().enumerate() {
                         self.load_var(ctx, cap, Reg::Rax);
-                        if self.is_rc_tracked_var(f, cap) {
-                            self.emit_pin_rc_shared_reg(Reg::Rax);
-                        }
-                        self.load_var(ctx, d, Reg::Rcx);
                         self.buf
-                            .mov_mr_disp32(Reg::Rcx, ((i + 1) * 8) as i32, Reg::Rax);
+                            .mov_mr_disp32(Reg::R11, ((i + 1) * 8) as i32, Reg::Rax);
                     }
+                    self.store_var(ctx, d, Reg::R11);
                 }
             }
             Value::EnvGet { env, index } => {
@@ -5602,34 +7381,19 @@ impl<'a> X86Emitter<'a> {
                     self.store_var(ctx, d, Reg::Rax);
                 }
             }
-            Value::IsError { error, enum_id } => {
-                if let Some(d) = dst {
-                    self.load_var(ctx, *error, Reg::Rax);
-                    self.buf.mov_rm_disp32(Reg::Rax, Reg::Rax, 0);
-                    self.buf.shr_imm(true, Reg::Rax, 32);
-                    self.buf
-                        .cmp_r_imm32(false, Reg::Rax, u32::from(enum_id.into_raw()) as i32);
-                    let d_reg = Self::gpr_dst(ctx, Some(d), Reg::Rax);
-                    self.buf.setcc_bool(Cond::E, d_reg);
-                    self.finish_gpr_dst(ctx, Some(d), d_reg);
-                }
-            }
-            Value::AsError { error, .. } => {
-                if let Some(d) = dst {
-                    let r = self.gpr_operand(ctx, &Operand::Var(*error), Reg::Rax);
-                    self.finish_gpr_dst(ctx, Some(d), r);
-                }
-            }
-            Value::FnRef(_)
-            | Value::Closure(_)
-            | Value::EvLookup { .. }
+            Value::EvLookup { .. }
             | Value::EvExtend { .. }
             | Value::Handler { .. }
-            | Value::Fiber { .. } => {
+            | Value::Fiber { .. }
+            | Value::IsError { .. }
+            | Value::AsError { .. } => {
+                self.emit_m7_value(f, ctx, dst, value);
+            }
+            Value::FnRef(_) | Value::Closure(_) => {
                 self.errors.push(AsmError::new(
                     AsmErrorKind::Unsupported,
                     format!(
-                        "effect construct in `{}` is not supported on target `asm` yet",
+                        "unconverted closure construct in `{}` is not supported on target `asm`",
                         f.name
                     ),
                 ));
@@ -5650,10 +7414,63 @@ impl<'a> X86Emitter<'a> {
             return;
         }
         if ty == PrimTy::String {
-            self.errors.push(AsmError::new(
-                AsmErrorKind::Unsupported,
-                "string primitive comparison is not supported on target `asm` yet",
-            ));
+            match op {
+                PrimOp::Eq => {
+                    self.load_operand(ctx, &args[0], Reg::Rdi);
+                    self.load_operand(ctx, &args[1], Reg::Rsi);
+                    self.buf.call(self.str_eq_helper);
+                    if let Some(d) = dst {
+                        self.store_var(ctx, d, Reg::Rax);
+                    }
+                }
+                PrimOp::Ne => {
+                    self.load_operand(ctx, &args[0], Reg::Rdi);
+                    self.load_operand(ctx, &args[1], Reg::Rsi);
+                    self.buf.call(self.str_eq_helper);
+                    self.buf.test_rr(false, Reg::Rax, Reg::Rax);
+                    self.buf.setcc_bool(Cond::E, Reg::Rax);
+                    if let Some(d) = dst {
+                        self.store_var(ctx, d, Reg::Rax);
+                    }
+                }
+                PrimOp::Lt | PrimOp::Le | PrimOp::Gt | PrimOp::Ge => {
+                    self.load_operand(ctx, &args[0], Reg::Rdi);
+                    self.load_operand(ctx, &args[1], Reg::Rsi);
+                    self.buf.call(self.str_cmp_helper);
+                    self.buf.cmp_r_imm32(true, Reg::Rax, 0);
+                    let cond = match op {
+                        PrimOp::Lt => Cond::L,
+                        PrimOp::Le => Cond::Le,
+                        PrimOp::Gt => Cond::G,
+                        PrimOp::Ge => Cond::Ge,
+                        PrimOp::Add
+                        | PrimOp::Sub
+                        | PrimOp::Mul
+                        | PrimOp::Div
+                        | PrimOp::Rem
+                        | PrimOp::Neg
+                        | PrimOp::Not
+                        | PrimOp::Eq
+                        | PrimOp::Ne => unreachable!(),
+                    };
+                    self.buf.setcc_bool(cond, Reg::Rax);
+                    if let Some(d) = dst {
+                        self.store_var(ctx, d, Reg::Rax);
+                    }
+                }
+                PrimOp::Add
+                | PrimOp::Sub
+                | PrimOp::Mul
+                | PrimOp::Div
+                | PrimOp::Rem
+                | PrimOp::Neg
+                | PrimOp::Not => {
+                    self.errors.push(AsmError::new(
+                        AsmErrorKind::Unsupported,
+                        format!("string primitive `{op:?}` is not supported on target `asm`"),
+                    ));
+                }
+            }
             return;
         }
         let is64 = matches!(ty, PrimTy::I64 | PrimTy::U64);
@@ -6006,7 +7823,20 @@ impl<'a> X86Emitter<'a> {
                     | PrimOp::Not => unreachable!(),
                 }
             }
-            PrimOp::Rem | PrimOp::Not => {
+            PrimOp::Rem => {
+                let x0 = self.f64_operand(ctx, &args[0], 0);
+                if x0 != 0 {
+                    self.buf.movapd_rr(0, x0);
+                }
+                let x1 = self.f64_operand(ctx, &args[1], 1);
+                if x1 != 1 {
+                    self.buf.movapd_rr(1, x1);
+                }
+                self.buf.call(self.fmod_helper);
+                self.finish_f64_dst(ctx, dst, 0);
+                return;
+            }
+            PrimOp::Not => {
                 self.errors.push(AsmError::new(
                     AsmErrorKind::Unsupported,
                     format!(
@@ -6195,10 +8025,11 @@ impl<'a> X86Emitter<'a> {
                     self.buf.and_u8_mask(Reg::Rax);
                 }
                 self.load_operand(ctx, &args[1], Reg::Rcx);
-                self.buf.cmp_r_imm32(false, Reg::Rcx, 0);
-                self.buf.jcc(Cond::L, self.defect_shift);
+                let raise_shift = self.buf.new_label();
                 let clamped = self.buf.new_label();
                 let done = self.buf.new_label();
+                self.buf.cmp_r_imm32(false, Reg::Rcx, 0);
+                self.buf.jcc(Cond::L, raise_shift);
                 self.buf.cmp_r_imm32(false, Reg::Rcx, width);
                 self.buf.jcc(Cond::Ge, clamped);
                 if is_left {
@@ -6216,6 +8047,12 @@ impl<'a> X86Emitter<'a> {
                 if is_signed_right {
                     self.buf.sar_imm(is64, Reg::Rax, (width - 1) as u8);
                 } else {
+                    self.buf.mov_imm32(Reg::Rax, 0);
+                }
+                self.buf.jmp(done);
+                self.buf.bind(raise_shift);
+                self.emit_neg_shift_defect(ctx, &args[1]);
+                if self.effect_needs.needs_rt_state {
                     self.buf.mov_imm32(Reg::Rax, 0);
                 }
                 self.buf.bind(done);
@@ -6276,7 +8113,16 @@ impl<'a> X86Emitter<'a> {
                 // `movsxd rcx, eax; cmp rax, rcx; jne defect` holds iff `rax in [i32::MIN, i32::MAX]`!
                 self.buf.movsxd(Reg::Rcx, Reg::Rax);
                 self.buf.cmp_rr(Reg::Rax, Reg::Rcx);
-                self.buf.jcc(Cond::Ne, self.defect_float_range);
+                let raise_float = self.buf.new_label();
+                let done_float = self.buf.new_label();
+                self.buf.jcc(Cond::Ne, raise_float);
+                self.buf.jmp(done_float);
+                self.buf.bind(raise_float);
+                self.emit_float_range_defect(ctx, &args[0]);
+                if self.effect_needs.needs_rt_state {
+                    self.buf.mov_imm32(Reg::Rax, 0);
+                }
+                self.buf.bind(done_float);
 
                 if let Some(d) = dst {
                     self.store_var(ctx, d, Reg::Rax);
@@ -6285,6 +8131,91 @@ impl<'a> X86Emitter<'a> {
             Builtin::StringByteSize => {
                 self.load_operand(ctx, &args[0], Reg::Rax);
                 self.buf.mov_rm_disp32(Reg::Rax, Reg::Rax, 0);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, Reg::Rax);
+                }
+            }
+            Builtin::StringLength => {
+                self.load_operand(ctx, &args[0], Reg::Rdi);
+                self.buf.call(self.string_length_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, Reg::Rax);
+                }
+            }
+            Builtin::StringChars => {
+                self.load_operand(ctx, &args[0], Reg::Rdi);
+                self.buf.call(self.string_chars_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, Reg::Rax);
+                }
+            }
+            Builtin::StringSplit => {
+                self.load_operand(ctx, &args[0], Reg::Rdi);
+                self.load_operand(ctx, &args[1], Reg::Rsi);
+                self.buf.call(self.string_split_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, Reg::Rax);
+                }
+            }
+            Builtin::StringContains => {
+                self.load_operand(ctx, &args[0], Reg::Rdi);
+                self.load_operand(ctx, &args[1], Reg::Rsi);
+                self.buf.call(self.string_contains_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, Reg::Rax);
+                }
+            }
+            Builtin::StringStartsWith => {
+                self.load_operand(ctx, &args[0], Reg::Rdi);
+                self.load_operand(ctx, &args[1], Reg::Rsi);
+                self.buf.call(self.string_starts_with_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, Reg::Rax);
+                }
+            }
+            Builtin::StringEndsWith => {
+                self.load_operand(ctx, &args[0], Reg::Rdi);
+                self.load_operand(ctx, &args[1], Reg::Rsi);
+                self.buf.call(self.string_ends_with_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, Reg::Rax);
+                }
+            }
+            Builtin::StringTrim => {
+                self.load_operand(ctx, &args[0], Reg::Rdi);
+                self.buf.call(self.string_trim_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, Reg::Rax);
+                }
+            }
+            Builtin::StringCodePoints => {
+                self.load_operand(ctx, &args[0], Reg::Rdi);
+                self.buf.call(self.string_code_points_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, Reg::Rax);
+                }
+            }
+            Builtin::StringFromCodePoint => {
+                self.load_operand(ctx, &args[0], Reg::Rdi);
+                self.buf.call(self.string_from_code_point_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, Reg::Rax);
+                }
+            }
+            Builtin::StringAsciiLower => {
+                self.load_operand(ctx, &args[0], Reg::Rdi);
+                self.buf.mov_imm32(Reg::Rsi, u32::from(b'A'));
+                self.buf.mov_imm32(Reg::Rdx, u32::from(b'Z'));
+                self.buf.call(self.ascii_case_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, Reg::Rax);
+                }
+            }
+            Builtin::StringAsciiUpper => {
+                self.load_operand(ctx, &args[0], Reg::Rdi);
+                self.buf.mov_imm32(Reg::Rsi, u32::from(b'a'));
+                self.buf.mov_imm32(Reg::Rdx, u32::from(b'z'));
+                self.buf.call(self.ascii_case_helper);
                 if let Some(d) = dst {
                     self.store_var(ctx, d, Reg::Rax);
                 }
@@ -6306,41 +8237,12 @@ impl<'a> X86Emitter<'a> {
                 }
             }
             Builtin::ArrayFromList => {
+                let is_ref =
+                    dst.is_some_and(|d| super::array_elem_is_ref(&self.m.core, f.vars[d].ty));
                 self.load_operand(ctx, &args[0], Reg::Rdi);
+                self.buf.mov_imm32(Reg::Rsi, u32::from(is_ref));
                 self.buf.call(self.array_from_list_helper);
                 if let Some(d) = dst {
-                    if super::array_deep_elem(&self.m.core, &self.deep_drop_plans, f.vars[d].ty)
-                        .is_some()
-                    {
-                        self.buf.mov_rm_disp32(Reg::R11, Reg::Rax, 0); // len
-                        self.buf.mov_imm32(Reg::Rdx, 1);
-                        let dup_lp = self.buf.new_label();
-                        let dup_done = self.buf.new_label();
-                        self.buf.bind(dup_lp);
-                        self.buf.cmp_rr(Reg::Rdx, Reg::R11);
-                        self.buf.jcc(Cond::G, dup_done);
-                        self.buf.mov_rm_indexed8(Reg::Rsi, Reg::Rax, Reg::Rdx);
-                        self.emit_rc_dup_reg(Reg::Rsi);
-                        self.buf.add_r_imm32(Reg::Rdx, 1);
-                        self.buf.jmp(dup_lp);
-                        self.buf.bind(dup_done);
-                    } else if let emela_core::Type::Array(inner) = self.m.core.ty(f.vars[d].ty)
-                        && self.is_rc_tracked_type(*inner)
-                    {
-                        // Uses R11 (len), Rdx (idx), Rsi (elem), Rcx (scratch) — never touches R8..R10!
-                        self.buf.mov_rm_disp32(Reg::R11, Reg::Rax, 0); // len
-                        self.buf.mov_imm32(Reg::Rdx, 1);
-                        let pin_lp = self.buf.new_label();
-                        let pin_done = self.buf.new_label();
-                        self.buf.bind(pin_lp);
-                        self.buf.cmp_rr(Reg::Rdx, Reg::R11);
-                        self.buf.jcc(Cond::G, pin_done);
-                        self.buf.mov_rm_indexed8(Reg::Rsi, Reg::Rax, Reg::Rdx);
-                        self.emit_pin_rc_shared_reg(Reg::Rsi);
-                        self.buf.add_r_imm32(Reg::Rdx, 1);
-                        self.buf.jmp(pin_lp);
-                        self.buf.bind(pin_done);
-                    }
                     self.store_var(ctx, d, Reg::Rax);
                 }
             }
@@ -6348,22 +8250,6 @@ impl<'a> X86Emitter<'a> {
                 self.load_operand(ctx, &args[0], Reg::Rdi);
                 self.buf.call(self.array_to_list_helper);
                 if let Some(d) = dst {
-                    if matches!(
-                        super::list_drop_mode(&self.m.core, &self.deep_drop_plans, f.vars[d].ty),
-                        super::ListDropMode::DeepElem(_)
-                    ) {
-                        self.buf.mov_rr(Reg::R11, Reg::Rax);
-                        let dl_lp = self.buf.new_label();
-                        let dl_done = self.buf.new_label();
-                        self.buf.bind(dl_lp);
-                        self.buf.test_rr(true, Reg::R11, Reg::R11);
-                        self.buf.jcc(Cond::E, dl_done);
-                        self.buf.mov_rm_disp32(Reg::Rsi, Reg::R11, 0);
-                        self.emit_rc_dup_reg(Reg::Rsi);
-                        self.buf.mov_rm_disp32(Reg::R11, Reg::R11, 8);
-                        self.buf.jmp(dl_lp);
-                        self.buf.bind(dl_done);
-                    }
                     self.store_var(ctx, d, Reg::Rax);
                 }
             }
@@ -6379,22 +8265,6 @@ impl<'a> X86Emitter<'a> {
                 self.load_operand(ctx, &args[1], Reg::Rsi);
                 self.buf.call(self.array_get_helper);
                 if let Some(d) = dst {
-                    if let Operand::Var(arr_v) = &args[0]
-                        && super::array_deep_elem(
-                            &self.m.core,
-                            &self.deep_drop_plans,
-                            f.vars[*arr_v].ty,
-                        )
-                        .is_some()
-                    {
-                        let ag_none = self.buf.new_label();
-                        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rax, 0);
-                        self.buf.test_rr(true, Reg::Rcx, Reg::Rcx);
-                        self.buf.jcc(Cond::Ne, ag_none);
-                        self.buf.mov_rm_disp32(Reg::Rsi, Reg::Rax, 8);
-                        self.emit_rc_dup_reg(Reg::Rsi);
-                        self.buf.bind(ag_none);
-                    }
                     self.store_var(ctx, d, Reg::Rax);
                 }
             }
@@ -6420,15 +8290,6 @@ impl<'a> X86Emitter<'a> {
                     } else {
                         let out = Self::gpr_dst(ctx, dst, Reg::Rax);
                         self.buf.mov_rm_indexed8_disp8(out, arr, idx, 8);
-                        if super::array_deep_elem(
-                            &self.m.core,
-                            &self.deep_drop_plans,
-                            f.vars[*arr_v].ty,
-                        )
-                        .is_some()
-                        {
-                            self.emit_rc_dup_reg(out);
-                        }
                         self.finish_gpr_dst(ctx, dst, out);
                     }
                     return;
@@ -6459,15 +8320,8 @@ impl<'a> X86Emitter<'a> {
                     self.buf.bind(oob);
                     self.load_operand(ctx, &args[2], out);
                     self.buf.bind(done);
-                    if let Operand::Var(arr_v) = &args[0]
-                        && super::array_deep_elem(
-                            &self.m.core,
-                            &self.deep_drop_plans,
-                            f.vars[*arr_v].ty,
-                        )
-                        .is_some()
-                    {
-                        self.emit_rc_dup_reg(out);
+                    if dst.is_some_and(|d| f.vars[d].repr == Repr::Ref) {
+                        self.emit_inline_dup(out);
                     }
                     self.finish_gpr_dst(ctx, dst, out);
                 }
@@ -6491,15 +8345,8 @@ impl<'a> X86Emitter<'a> {
                 } else {
                     let out = Self::gpr_dst(ctx, dst, Reg::Rax);
                     self.buf.mov_rm_indexed8_disp8(out, arr, idx, 8);
-                    if let Operand::Var(arr_v) = &args[0]
-                        && super::array_deep_elem(
-                            &self.m.core,
-                            &self.deep_drop_plans,
-                            f.vars[*arr_v].ty,
-                        )
-                        .is_some()
-                    {
-                        self.emit_rc_dup_reg(out);
+                    if dst.is_some_and(|d| f.vars[d].repr == Repr::Ref) {
+                        self.emit_inline_dup(out);
                     }
                     self.finish_gpr_dst(ctx, dst, out);
                 }
@@ -6508,22 +8355,7 @@ impl<'a> X86Emitter<'a> {
                 self.load_operand(ctx, &args[0], Reg::Rdi);
                 self.load_operand(ctx, &args[1], Reg::Rsi);
                 self.load_operand(ctx, &args[2], Reg::Rdx);
-                if let Operand::Var(arr_v) = &args[0]
-                    && let Some(elem_ty) = super::array_deep_elem(
-                        &self.m.core,
-                        &self.deep_drop_plans,
-                        f.vars[*arr_v].ty,
-                    )
-                {
-                    let drop_lbl = self.deep_drop_labels[&elem_ty];
-                    self.buf.lea_rip_label(Reg::Rcx, drop_lbl);
-                    self.buf.call(self.array_set_rc_helper);
-                } else {
-                    if self.is_rc_tracked_operand(f, &args[2]) {
-                        self.emit_pin_rc_shared_reg(Reg::Rdx);
-                    }
-                    self.buf.call(self.array_set_helper);
-                }
+                self.buf.call(self.array_set_helper);
                 if let Some(d) = dst {
                     self.store_var(ctx, d, Reg::Rax);
                 }
@@ -6534,72 +8366,28 @@ impl<'a> X86Emitter<'a> {
                 self.load_operand(ctx, &args[2], Reg::Rdx);
                 self.buf.call(self.array_slice_helper);
                 if let Some(d) = dst {
-                    if super::array_deep_elem(&self.m.core, &self.deep_drop_plans, f.vars[d].ty)
-                        .is_some()
-                    {
-                        self.buf.mov_rm_disp32(Reg::R11, Reg::Rax, 0);
-                        self.buf.mov_imm32(Reg::Rdx, 1);
-                        let dup_lp = self.buf.new_label();
-                        let dup_done = self.buf.new_label();
-                        self.buf.bind(dup_lp);
-                        self.buf.cmp_rr(Reg::Rdx, Reg::R11);
-                        self.buf.jcc(Cond::G, dup_done);
-                        self.buf.mov_rm_indexed8(Reg::Rsi, Reg::Rax, Reg::Rdx);
-                        self.emit_rc_dup_reg(Reg::Rsi);
-                        self.buf.add_r_imm32(Reg::Rdx, 1);
-                        self.buf.jmp(dup_lp);
-                        self.buf.bind(dup_done);
-                    }
                     self.store_var(ctx, d, Reg::Rax);
                 }
             }
             Builtin::ArrayConcat => {
+                let is_ref =
+                    dst.is_some_and(|d| super::array_elem_is_ref(&self.m.core, f.vars[d].ty));
                 self.load_operand(ctx, &args[0], Reg::Rdi);
+                self.buf.mov_imm32(Reg::Rsi, u32::from(is_ref));
                 self.buf.call(self.array_concat_helper);
                 if let Some(d) = dst {
-                    if super::array_deep_elem(&self.m.core, &self.deep_drop_plans, f.vars[d].ty)
-                        .is_some()
-                    {
-                        self.buf.mov_rm_disp32(Reg::R11, Reg::Rax, 0);
-                        self.buf.mov_imm32(Reg::Rdx, 1);
-                        let dup_lp = self.buf.new_label();
-                        let dup_done = self.buf.new_label();
-                        self.buf.bind(dup_lp);
-                        self.buf.cmp_rr(Reg::Rdx, Reg::R11);
-                        self.buf.jcc(Cond::G, dup_done);
-                        self.buf.mov_rm_indexed8(Reg::Rsi, Reg::Rax, Reg::Rdx);
-                        self.emit_rc_dup_reg(Reg::Rsi);
-                        self.buf.add_r_imm32(Reg::Rdx, 1);
-                        self.buf.jmp(dup_lp);
-                        self.buf.bind(dup_done);
-                    }
                     self.store_var(ctx, d, Reg::Rax);
                 }
             }
             Builtin::ArrayMapRange => {
+                let is_ref =
+                    dst.is_some_and(|d| super::array_elem_is_ref(&self.m.core, f.vars[d].ty));
                 self.load_operand(ctx, &args[0], Reg::Rdi);
                 self.load_operand(ctx, &args[1], Reg::Rsi);
                 self.load_operand(ctx, &args[2], Reg::Rdx);
+                self.buf.mov_imm32(Reg::Rcx, u32::from(is_ref));
                 self.buf.call(self.array_map_range_helper);
                 if let Some(d) = dst {
-                    if super::array_deep_elem(&self.m.core, &self.deep_drop_plans, f.vars[d].ty)
-                        .is_none()
-                        && let emela_core::Type::Array(inner) = self.m.core.ty(f.vars[d].ty)
-                        && self.is_rc_tracked_type(*inner)
-                    {
-                        self.buf.mov_rm_disp32(Reg::Rdx, Reg::Rax, 0); // len
-                        self.buf.mov_imm32(Reg::Rsi, 1);
-                        let pin_lp = self.buf.new_label();
-                        let pin_done = self.buf.new_label();
-                        self.buf.bind(pin_lp);
-                        self.buf.cmp_rr(Reg::Rsi, Reg::Rdx);
-                        self.buf.jcc(Cond::G, pin_done);
-                        self.buf.mov_rm_indexed8(Reg::Rdi, Reg::Rax, Reg::Rsi);
-                        self.emit_pin_rc_shared_reg(Reg::Rdi);
-                        self.buf.add_r_imm32(Reg::Rsi, 1);
-                        self.buf.jmp(pin_lp);
-                        self.buf.bind(pin_done);
-                    }
                     self.store_var(ctx, d, Reg::Rax);
                 }
             }
@@ -6634,6 +8422,13 @@ impl<'a> X86Emitter<'a> {
                     self.store_var(ctx, d, Reg::Rax);
                 }
             }
+            Builtin::FloatToString => {
+                self.load_operand(ctx, &args[0], Reg::Rdi);
+                self.buf.call(self.float_to_str_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, Reg::Rax);
+                }
+            }
             Builtin::UInt64ToString => {
                 self.load_operand(ctx, &args[0], Reg::Rdi);
                 self.buf.call(self.uint_to_str_helper);
@@ -6641,20 +8436,23 @@ impl<'a> X86Emitter<'a> {
                     self.store_var(ctx, d, Reg::Rax);
                 }
             }
-            // Explicit burndown list of not-yet-implemented builtins (no `_` wildcard allowed!).
-            Builtin::StringLength
-            | Builtin::StringContains
-            | Builtin::StringStartsWith
-            | Builtin::StringEndsWith
-            | Builtin::StringSplit
-            | Builtin::StringChars
-            | Builtin::StringTrim
-            | Builtin::StringCodePoints
-            | Builtin::StringFromCodePoint
-            | Builtin::StringAsciiLower
-            | Builtin::StringAsciiUpper
-            | Builtin::ShowNested
-            | Builtin::IntParse
+            Builtin::BytesFromList
+            | Builtin::BytesToList
+            | Builtin::BytesSize
+            | Builtin::BytesGet
+            | Builtin::BytesSlice
+            | Builtin::BytesConcat
+            | Builtin::BytesEncodeUtf8
+            | Builtin::BytesDecodeValidUtf8 => {
+                self.emit_bytes_builtin(f, ctx, dst, op, args);
+            }
+            Builtin::CellNew | Builtin::CellGet | Builtin::CellSet => {
+                self.emit_cell_builtin(f, ctx, dst, op, args);
+            }
+            Builtin::Panic | Builtin::Todo | Builtin::AssertFail => {
+                self.emit_m7_builtin_defect(f, ctx, op, args);
+            }
+            Builtin::IntParse
             | Builtin::IntCheckedAdd
             | Builtin::IntCheckedSub
             | Builtin::Int64CheckedAdd
@@ -6673,26 +8471,15 @@ impl<'a> X86Emitter<'a> {
             | Builtin::UInt64Parse
             | Builtin::UInt64CheckedAdd
             | Builtin::UInt64CheckedSub
-            | Builtin::FloatToString
-            | Builtin::FloatParse
-            | Builtin::BytesFromList
-            | Builtin::BytesToList
-            | Builtin::BytesSize
-            | Builtin::BytesGet
-            | Builtin::BytesSlice
-            | Builtin::BytesConcat
-            | Builtin::BytesEncodeUtf8
-            | Builtin::BytesDecodeValidUtf8
-            | Builtin::Panic
-            | Builtin::Todo
+            | Builtin::FloatParse => {
+                self.emit_numeric_builtin(f, ctx, dst, op, args);
+            }
+            // Explicit burndown list of not-yet-implemented builtins (no `_` wildcard allowed!).
+            Builtin::ShowNested
             | Builtin::Dbg
             | Builtin::Inspect
-            | Builtin::CellNew
-            | Builtin::CellGet
-            | Builtin::CellSet
             | Builtin::ShowString
-            | Builtin::DebugPrint
-            | Builtin::AssertFail => {
+            | Builtin::DebugPrint => {
                 self.errors.push(AsmError::new(
                     AsmErrorKind::Unsupported,
                     format!(

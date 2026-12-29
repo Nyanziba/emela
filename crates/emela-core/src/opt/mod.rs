@@ -234,6 +234,7 @@ use crate::ir::{Expr, FnId, Lit, Module};
 pub mod analysis;
 pub mod ceval;
 pub mod fusion;
+pub(crate) mod handlers;
 pub mod r#loop;
 pub mod reduce;
 
@@ -465,6 +466,9 @@ pub struct Stats {
     pub bounds: u32,
     /// Common subexpressions removed by [`reduce::cse`] (A12/PR-041).
     pub cse: u32,
+    /// Calls of an operation of a handler known at compile time turned into direct calls
+    /// ([`handlers`]).
+    pub handlers: u32,
     /// Sites a rule examined and left alone: a failed precondition, or an analysis that answered
     /// `Unknown`. A deopt is not a rewrite and does not keep the fixed-point loop going.
     pub deopt: u32,
@@ -507,6 +511,7 @@ impl Stats {
         self.algebra += other.algebra;
         self.bounds += other.bounds;
         self.cse += other.cse;
+        self.handlers += other.handlers;
         self.deopt += other.deopt;
         self.passes += other.passes;
     }
@@ -543,6 +548,7 @@ impl Stats {
             && self.algebra == 0
             && self.bounds == 0
             && self.cse == 0
+            && self.handlers == 0
     }
 }
 
@@ -718,7 +724,7 @@ pub(super) fn each_body(m: &mut Module, f: &mut impl FnMut(&mut Module, &mut Exp
 ///
 /// The fusion registry calls this after each law it runs, at the points the five direct fusion
 /// calls had before the registry.
-pub(in crate::opt) fn check(m: &Module) {
+pub(crate) fn check(m: &Module) {
     #[cfg(debug_assertions)]
     if let Err(errors) = crate::ir::verify(m) {
         let lines: Vec<String> = errors.iter().map(ToString::to_string).collect();

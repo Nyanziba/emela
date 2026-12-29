@@ -6,8 +6,6 @@
 //! `Other` of `Grapheme_Cluster_Break` and the Hangul syllables `LV`/`LVT` (computed from
 //! the code point) are not in the tables.
 
-#![allow(dead_code)]
-
 // The classes of `Grapheme_Cluster_Break` (UAX #29), numbered as the runtime expects.
 pub(crate) const GCB_CR: u8 = 1;
 pub(crate) const GCB_LF: u8 = 2;
@@ -1256,17 +1254,3 @@ pub(crate) const INCB: &[(u32, u32, u8)] = &[
     (0xE0020, 0xE007F, INCB_EXTEND),
     (0xE0100, 0xE01EF, INCB_EXTEND),
 ];
-
-/// Packs a sorted `(first, last, class)` table into `[count: u64, entry_0: u64, ...]`
-/// where each entry encodes `(first as u64) | (((last | ((cls as u32) << 24)) as u64) << 32)`.
-pub(crate) fn pack_ucd_table(entries: &[(u32, u32, u8)]) -> Vec<u8> {
-    let mut out = Vec::with_capacity((entries.len() + 1) * 8);
-    out.extend_from_slice(&(entries.len() as u64).to_le_bytes());
-    for &(first, last, cls) in entries {
-        debug_assert!(last <= 0x00FF_FFFF);
-        let hi: u32 = last | ((cls as u32) << 24);
-        let word: u64 = (first as u64) | ((hi as u64) << 32);
-        out.extend_from_slice(&word.to_le_bytes());
-    }
-    out
-}

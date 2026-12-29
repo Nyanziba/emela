@@ -103,7 +103,8 @@ pub struct X86_64Buf {
     next_label: u32,
     labels: FxHashMap<Label, usize>,
     fixups: Vec<Rel32Fixup>,
-    rodata: Vec<(Label, Vec<u8>)>,
+    /// Read-only data blobs appended after `.text`, each with `(label, bytes, label_offset)`.
+    rodata: Vec<(Label, Vec<u8>, usize)>,
 }
 
 impl X86_64Buf {
@@ -123,11 +124,32 @@ impl X86_64Buf {
         debug_assert!(prev.is_none(), "label {label:?} bound twice");
     }
 
-    /// Registers a read-only data blob placed directly after `.text` (8-byte aligned) and
+    /// Registers a read-only data blob placed directly after `.text` (16-byte aligned) and
     /// addressable via [`Self::lea_rip_label`].
     pub fn add_rodata(&mut self, data: Vec<u8>) -> Label {
         let label = self.new_label();
-        self.rodata.push((label, data));
+        self.rodata.push((label, data, 0));
+        label
+    }
+
+    /// Registers a static immortal heap object with a 16-byte Perceus RC header
+    /// (`[rc = 0u32, aux = 0u32, desc = 0u64]`) immediately preceding `payload`.
+    /// The returned `Label` points directly at `payload` (offset `+16`).
+    pub fn add_static_obj(&mut self, payload: Vec<u8>) -> Label {
+        self.add_static_obj_with_aux(0, payload)
+    }
+
+    /// Registers a static immortal heap object with a 16-byte Perceus RC header
+    /// (`[rc = 0u32, aux: u32, desc = 0u64]`) immediately preceding `payload`.
+    /// The returned `Label` points directly at `payload` (offset `+16`).
+    pub fn add_static_obj_with_aux(&mut self, aux: u32, payload: Vec<u8>) -> Label {
+        let label = self.new_label();
+        let mut data = Vec::with_capacity(16 + payload.len());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&aux.to_le_bytes());
+        data.extend_from_slice(&0u64.to_le_bytes());
+        data.extend_from_slice(&payload);
+        self.rodata.push((label, data, 16));
         label
     }
 
@@ -230,6 +252,20 @@ impl X86_64Buf {
     /// `mov dst, qword ptr [base + disp32]`.
     pub fn mov_rm_disp32(&mut self, dst: Reg, base: Reg, disp32: i32) {
         self.bytes.push(Self::rex(true, dst as u8, 0, base as u8));
+        self.bytes.push(0x8B);
+        self.emit_modrm_disp32(dst as u8, base, disp32);
+    }
+
+    /// `mov dword ptr [base + disp32], src32`.
+    pub fn mov_mr32_disp32(&mut self, base: Reg, disp32: i32, src: Reg) {
+        self.emit_rex_if_needed(false, src as u8, 0, base as u8);
+        self.bytes.push(0x89);
+        self.emit_modrm_disp32(src as u8, base, disp32);
+    }
+
+    /// `mov dst32, dword ptr [base + disp32]` (zero-extends to 64-bit `dst`).
+    pub fn mov_rm32_disp32(&mut self, dst: Reg, base: Reg, disp32: i32) {
+        self.emit_rex_if_needed(false, dst as u8, 0, base as u8);
         self.bytes.push(0x8B);
         self.emit_modrm_disp32(dst as u8, base, disp32);
     }
@@ -474,6 +510,45 @@ impl X86_64Buf {
         self.bytes.push(0xF0 | ((divisor as u8) & 7));
     }
 
+    /// `mul r64` (`RDX:RAX = RAX * src`, unsigned 64x64->128 multiply).
+    pub fn mul_r64(&mut self, src: Reg) {
+        self.bytes.push(Self::rex(true, 0, 0, src as u8));
+        self.bytes.push(0xF7);
+        self.bytes.push(0xE0 | ((src as u8) & 7));
+    }
+
+    /// `adc dst, src` (64-bit add with carry flag `CF`).
+    pub fn adc_rr(&mut self, dst: Reg, src: Reg) {
+        self.bytes.push(Self::rex(true, src as u8, 0, dst as u8));
+        self.bytes.push(0x11);
+        self.bytes
+            .push(0xC0 | (((src as u8) & 7) << 3) | ((dst as u8) & 7));
+    }
+
+    /// `bsf dst, src` (64-bit bit scan forward: index of lowest set bit).
+    pub fn bsf_rr(&mut self, dst: Reg, src: Reg) {
+        self.bytes.push(Self::rex(true, dst as u8, 0, src as u8));
+        self.bytes.extend_from_slice(&[0x0F, 0xBC]);
+        self.bytes
+            .push(0xC0 | (((dst as u8) & 7) << 3) | ((src as u8) & 7));
+    }
+
+    /// `bsr dst, src` (64-bit bit scan reverse: index of highest set bit).
+    pub fn bsr_rr(&mut self, dst: Reg, src: Reg) {
+        self.bytes.push(Self::rex(true, dst as u8, 0, src as u8));
+        self.bytes.extend_from_slice(&[0x0F, 0xBD]);
+        self.bytes
+            .push(0xC0 | (((dst as u8) & 7) << 3) | ((src as u8) & 7));
+    }
+
+    /// `shrd dst, src, cl` (64-bit double-precision right shift).
+    pub fn shrd_cl(&mut self, dst: Reg, src: Reg) {
+        self.bytes.push(Self::rex(true, src as u8, 0, dst as u8));
+        self.bytes.extend_from_slice(&[0x0F, 0xAD]);
+        self.bytes
+            .push(0xC0 | (((src as u8) & 7) << 3) | ((dst as u8) & 7));
+    }
+
     pub fn shl_cl(&mut self, is64: bool, dst: Reg) {
         self.emit_rex_if_needed(is64, 0, 0, dst as u8);
         self.bytes.push(0xD3);
@@ -577,6 +652,67 @@ impl X86_64Buf {
         self.bytes.push(Self::rex(true, xmm, 0, dst as u8));
         self.bytes.extend_from_slice(&[0x0F, 0x7E]);
         self.bytes.push(0xC0 | ((xmm & 7) << 3) | ((dst as u8) & 7));
+    }
+
+    /// `movd xmm, r32` (`66 [REX] 0F 6E /r`).
+    pub fn movd_xmm_r32(&mut self, xmm: u8, src: Reg) {
+        self.bytes.push(0x66);
+        self.emit_rex_if_needed(false, xmm, 0, src as u8);
+        self.bytes.extend_from_slice(&[0x0F, 0x6E]);
+        self.bytes.push(0xC0 | ((xmm & 7) << 3) | ((src as u8) & 7));
+    }
+
+    /// `movd r32, xmm` (`66 [REX] 0F 7E /r`).
+    pub fn movd_r32_xmm(&mut self, dst: Reg, xmm: u8) {
+        self.bytes.push(0x66);
+        self.emit_rex_if_needed(false, xmm, 0, dst as u8);
+        self.bytes.extend_from_slice(&[0x0F, 0x7E]);
+        self.bytes.push(0xC0 | ((xmm & 7) << 3) | ((dst as u8) & 7));
+    }
+
+    /// `movss dst_xmm, dword ptr [base + disp32]` (`F3 [REX] 0F 10 /r`).
+    pub fn movss_rm_disp32(&mut self, dst: u8, base: Reg, disp32: i32) {
+        self.bytes.push(0xF3);
+        self.emit_rex_if_needed(false, dst, 0, base as u8);
+        self.bytes.extend_from_slice(&[0x0F, 0x10]);
+        self.emit_modrm_disp32(dst, base, disp32);
+    }
+
+    /// `movss dword ptr [base + disp32], src_xmm` (`F3 [REX] 0F 11 /r`).
+    pub fn movss_mr_disp32(&mut self, base: Reg, disp32: i32, src: u8) {
+        self.bytes.push(0xF3);
+        self.emit_rex_if_needed(false, src, 0, base as u8);
+        self.bytes.extend_from_slice(&[0x0F, 0x11]);
+        self.emit_modrm_disp32(src, base, disp32);
+    }
+
+    /// `cvtss2sd dst_xmm, src_xmm` (`F3 [REX] 0F 5A /r`).
+    pub fn cvtss2sd(&mut self, dst: u8, src: u8) {
+        self.bytes.push(0xF3);
+        self.emit_rex_if_needed(false, dst, 0, src);
+        self.bytes
+            .extend_from_slice(&[0x0F, 0x5A, 0xC0 | ((dst & 7) << 3) | (src & 7)]);
+    }
+
+    /// `mov r8b, imm8` (`[REX] B0+r imm8`, e.g., `mov al, imm8` for SysV variadic XMM count).
+    pub fn mov_r8_imm8(&mut self, dst: Reg, imm: u8) {
+        let d = dst as u8;
+        if d >= 4 {
+            self.bytes.push(0x40 | (d >> 3));
+        }
+        self.bytes.push(0xB0 | (d & 7));
+        self.bytes.push(imm);
+    }
+
+    /// `nop` (`90`).
+    pub fn nop(&mut self) {
+        self.bytes.push(0x90);
+    }
+
+    /// `jmp qword ptr [rip + disp32]` (`FF 25 disp32`).
+    pub fn jmp_rip_rel32(&mut self, disp32: i32) {
+        self.bytes.extend_from_slice(&[0xFF, 0x25]);
+        self.bytes.extend_from_slice(&disp32.to_le_bytes());
     }
 
     /// `movapd dst_xmm, src_xmm` (`66 [REX] 0F 28 /r`, `xmm0..xmm15`): 128-bit move avoids SSE2
@@ -788,14 +924,14 @@ impl X86_64Buf {
     }
 
     pub fn finish(mut self) -> Result<Vec<u8>, String> {
-        // Append rodata after `.text` (8-byte aligned) when present.
+        // Append rodata after `.text` (16-byte aligned) when present.
         if !self.rodata.is_empty() {
-            while !self.bytes.len().is_multiple_of(8) {
-                self.bytes.push(0);
-            }
-            for (label, data) in self.rodata {
+            for (label, data, label_off) in self.rodata {
+                while !self.bytes.len().is_multiple_of(16) {
+                    self.bytes.push(0);
+                }
                 let off = self.bytes.len();
-                self.labels.insert(label, off);
+                self.labels.insert(label, off + label_off);
                 self.bytes.extend_from_slice(&data);
                 while !self.bytes.len().is_multiple_of(8) {
                     self.bytes.push(0);

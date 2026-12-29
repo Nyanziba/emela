@@ -170,7 +170,7 @@ fn route_request(path: String) -> String {
   } else if path == "/fib20" {
     http_response("200 OK", "fib(20)=#{fib(20)}")
   } else if path == "/runtime" {
-    # Exercises both pure-Emela Dragon4 Float.to_string & Unicode 17.0.0 String.length!
+    # Exercises both Ryu Float.to_string & Unicode 17.0.0 String.length!
     g = String.length("👍日本語")
     http_response("200 OK", "pi=#{3.14} len=#{g}")
   } else {

@@ -45,7 +45,28 @@ harness = false
 name = "asm_parity"
 
 [[test]]
+name = "asm_bytes_parity"
+
+[[test]]
+name = "asm_effects_parity"
+
+[[test]]
+name = "asm_fiber_parity"
+
+[[test]]
+name = "asm_numeric_parity"
+
+[[test]]
+name = "asm_host_const_parity"
+
+[[test]]
 name = "asm_http_server"
+
+[[test]]
+name = "runtime_layers"
+
+[[test]]
+name = "thumb2_stm32"
 
 [[test]]
 name = "wasm_corpus"

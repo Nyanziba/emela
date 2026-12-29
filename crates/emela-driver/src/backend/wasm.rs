@@ -64,6 +64,12 @@ impl CoreWasm {
         self.wasm_options = options;
         self
     }
+
+    /// Selects the 4-layer runtime configuration (`embedded`, `standard`, `server`, or custom overrides).
+    pub fn with_runtime(mut self, runtime: emela_codegen_wasm::RuntimeConfig) -> Self {
+        self.wasm_options.runtime = runtime;
+        self
+    }
 }
 
 impl Backend<emela_core::Module> for CoreWasm {

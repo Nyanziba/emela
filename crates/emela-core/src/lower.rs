@@ -82,6 +82,10 @@ pub enum LowerError {
     /// `@entry(Http.serve)` on the native target (E5203, `[target.native.unsupported]`). `span` is the
     /// `@entry`.
     HttpServiceOnC { span: Option<Span> },
+    /// An `@export(asm, ...)` written by a user, on the `asm` target (`[target.asm.external]`).
+    AsmExport { name: String, span: Option<Span> },
+    /// `@entry(Http.serve)` on the `asm` target (E5203, `[target.asm.external]`).
+    HttpServiceOnAsm { span: Option<Span> },
 }
 
 /// Which fns lowering starts from.
@@ -323,6 +327,9 @@ pub fn lower_with(
     // f(x) }`) becomes a candidate; δ left it alone before monomorphisation because of its set
     // type parameters. The rule keeps its budget and counter; see `opt::reduce::delta`.
     if optimize {
+        if target == "asm" {
+            stats.handlers += resolve_handlers(&mut mono);
+        }
         let core_fns = post_mono_core_fns(&mono.origins, &cx.core_fns);
         stats.merge(crate::opt::delta_after_monomorphization(
             &mut mono.module,
@@ -338,6 +345,24 @@ pub fn lower_with(
         tests,
         stats,
     })
+}
+
+/// Resolves the handlers known at compile time ([`crate::opt::handlers`]) in the monomorphic
+/// module, and drops the functions that nothing calls after it by monomorphizing again from the
+/// same roots.
+fn resolve_handlers(mono: &mut crate::mono::Monomorphized) -> u32 {
+    let resolved = crate::opt::handlers::static_handlers(&mut mono.module, &mono.roots);
+    crate::opt::check(&mono.module);
+    if resolved == 0 {
+        return 0;
+    }
+    let mut new = crate::mono::monomorphize_traced(&mono.module, &mono.roots);
+    // From the new functions to those lowering made. A copy for a handler has none.
+    new.origins = (new.origins.iter())
+        .filter_map(|(f, &old)| Some((f, *mono.origins.get(old)?)))
+        .collect();
+    *mono = new;
+    resolved
 }
 
 /// The [`CoreFns`] map of the monomorphic module: every output function whose input lowering

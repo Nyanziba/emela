@@ -23,6 +23,7 @@ mod ir;
 pub mod opt;
 mod pipeline;
 mod repr;
+pub mod runtime;
 mod verify;
 
 pub use build::FnBuilder;

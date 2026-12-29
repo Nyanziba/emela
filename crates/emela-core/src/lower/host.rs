@@ -266,6 +266,13 @@ impl<'a> Lowerer<'a> {
                     .push(LowerError::HttpServiceOnC { span: Some(e.span) });
                 continue;
             }
+            if language == Some("asm")
+                && let Some(e) = entry.filter(|e| emela_types::is_http_serve(self.hir, e.adapter))
+            {
+                self.errors
+                    .push(LowerError::HttpServiceOnAsm { span: Some(e.span) });
+                continue;
+            }
             let exports: Vec<HostExport> = exposed
                 .exports
                 .iter()
@@ -303,6 +310,10 @@ impl<'a> Lowerer<'a> {
                     if !entry.is_some_and(|e| emela_types::is_http_serve(self.hir, e.adapter)) =>
                 {
                     self.errors.push(LowerError::WasmExport { name, span });
+                    continue;
+                }
+                Some("asm") => {
+                    self.errors.push(LowerError::AsmExport { name, span });
                     continue;
                 }
                 _ => {}
@@ -427,8 +438,20 @@ pub(super) fn unannotated_reachable(m: &Module, entries: &[FnId], target: &str) 
         }
         let func = &m.functions[f];
         if let Some(ext) = &func.external {
-            // Bundled `Std.Process.set_exit_code` is emitted directly by the `asm` runtime.
-            let handled_by_asm = target == "asm" && func.name == "Std.Process.set_exit_code";
+            // Bundled process and console externals are emitted directly by the `asm` runtime.
+            let handled_by_asm = target == "asm"
+                && matches!(
+                    func.name.as_str(),
+                    "Std.Process.set_exit_code"
+                        | "Std.Process.arg_count"
+                        | "Std.Process.arg_at"
+                        | "Std.Process.write_stdout"
+                        | "Std.Process.write_stderr"
+                        | "Std.Console.console_log"
+                        | "Std.Console.console_error"
+                        | "Std.Tcp.host_open_registry"
+                        | "Std.Tcp.host_release_registry"
+                );
             if ext.binding(target).is_none() && !handled_by_asm {
                 missing.push(f);
             }

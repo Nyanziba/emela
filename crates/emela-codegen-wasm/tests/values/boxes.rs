@@ -136,6 +136,7 @@ fn build(name: &str, optimize: bool, values: bool, aggregate_arrays: bool) -> Ve
         WasmOptions {
             values,
             aggregate_arrays,
+            ..WasmOptions::default()
         },
     )
     .unwrap_or_else(|e| panic!("{name}: WASM compilation failed: {e:#?}"));
@@ -220,6 +221,7 @@ fn reading_and_setting_a_value_element_does_not_leak() {
             WasmOptions {
                 values: true,
                 aggregate_arrays,
+                ..WasmOptions::default()
             },
         );
         let run = run_bytes_with_command(&out_dir(name), &bytes, |command| {

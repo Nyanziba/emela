@@ -1123,11 +1123,13 @@ fn fn_is_inlineable_callee(f: &Function) -> bool {
         return false;
     };
     f.external.is_none()
+        && !f.constant
         && !f.suspends
         && !f.fails
         && f.env.is_none()
         && f.stmts.len() <= MAX_INLINE_CALLEE_STMTS
         && seq_is_inlineable(f, body)
+        && !seq_has_defect_landing(f, body)
 }
 
 fn remap_operand(op: &Operand, var_map: &FxHashMap<VarId, VarId>) -> Operand {
@@ -1210,6 +1212,20 @@ fn clone_callee_seq(
                 let new_dst = dst.map(|d| {
                     let nv = caller.vars.alloc(callee.vars[d].clone());
                     var_map.insert(d, nv);
+                    if callee.rc_local_bases.contains(&d)
+                        || (callee.vars[d].repr == Repr::Ref
+                            && matches!(
+                                value,
+                                Value::Field { .. }
+                                    | Value::TupleGet { .. }
+                                    | Value::ListHead(_)
+                                    | Value::ListTail(_)
+                                    | Value::EnvGet { .. }
+                                    | Value::Coerce(_)
+                            ))
+                    {
+                        caller.rc_local_bases.insert(nv);
+                    }
                     nv
                 });
                 Stmt::Let {
@@ -1345,6 +1361,9 @@ fn inline_in_seq(
                 && *cid != caller_id
                 && callees.get(cid).is_some_and(|c| {
                     c.params.len() == args.len()
+                        && !c.params.iter().zip(args.iter()).any(|(&p, a)| {
+                            c.vars[p].repr == Repr::Ref && matches!(a, Operand::Const(_))
+                        })
                         && (on_defect.is_none()
                             || !c.body.is_some_and(|b| seq_has_defect_landing(c, b)))
                 }) =>
@@ -1551,8 +1570,25 @@ fn count_safe_field_reads(f: &Function, seq_id: SeqId, target: VarId) -> Option<
                 count += 1;
             }
             Stmt::Let {
-                value, on_defect, ..
+                value,
+                on_defect,
+                on_suspend,
+                ..
             } => {
+                if on_suspend.is_some()
+                    || matches!(
+                        value,
+                        Value::Call {
+                            on_fail: Some(crate::OnFail::Handle { .. }),
+                            ..
+                        } | Value::Fiber {
+                            on_fail: Some(crate::OnFail::Handle { .. }),
+                            ..
+                        }
+                    )
+                {
+                    return None;
+                }
                 let mut bad = false;
                 value.for_each_var(|v| {
                     if v == target {
@@ -1654,10 +1690,18 @@ fn seq_stmt_count(f: &Function, seq_id: SeqId) -> usize {
     n
 }
 
+#[derive(Clone, Copy)]
+enum CaseYieldAction {
+    Keep,
+    BreakOut,
+    ToUnreachable,
+}
+
 struct SwitchConsumer {
     cons_dst: Option<VarId>,
     /// `Some(lbl)` when the switch was wrapped in `Stmt::Block { label: lbl, .. }`.
     outer_block_lbl: Option<LabelId>,
+    yield_action: CaseYieldAction,
     cases: Vec<Case>,
     default: Option<SeqId>,
 }
@@ -1696,34 +1740,50 @@ fn match_switch_consumer(f: &Function, sid: StmtId, target: VarId) -> Option<Swi
         } if *v == target => Some(SwitchConsumer {
             cons_dst: *dst,
             outer_block_lbl: None,
+            yield_action: CaseYieldAction::BreakOut,
             cases: cases.clone(),
             default: *default,
         }),
         Stmt::Block { dst, label, body } => {
             let bseq = &f.seqs[*body];
-            if !matches!(bseq.term, Term::Unreachable | Term::Unwind | Term::Yield(_)) {
-                return None;
-            }
             let eff: Vec<StmtId> = bseq
                 .stmts
                 .iter()
                 .copied()
-                .filter(|&s| !matches!(f.stmts[s], Stmt::Dup(_) | Stmt::Drop(_)))
+                .filter(|&s| !matches!(f.stmts[s], Stmt::Dup(w) | Stmt::Drop(w) if w == target))
                 .collect();
             if eff.len() != 1 {
                 return None;
             }
             if let Stmt::Switch {
+                dst: sw_dst,
                 on: SwitchOn::Tag(v),
                 cases,
                 default,
-                ..
             } = &f.stmts[eff[0]]
                 && *v == target
             {
+                let yield_action = match &bseq.term {
+                    Term::Unreachable if sw_dst.is_none() => CaseYieldAction::ToUnreachable,
+                    Term::Yield(None) if sw_dst.is_none() && dst.is_none() => {
+                        CaseYieldAction::BreakOut
+                    }
+                    Term::Yield(Some(Operand::Var(yv))) if *sw_dst == Some(*yv) => {
+                        CaseYieldAction::BreakOut
+                    }
+                    Term::Yield(_)
+                    | Term::Return(_)
+                    | Term::Break { .. }
+                    | Term::Recur(_)
+                    | Term::Fail(_)
+                    | Term::Defect(_, _)
+                    | Term::Unwind
+                    | Term::Unreachable => return None,
+                };
                 Some(SwitchConsumer {
                     cons_dst: *dst,
                     outer_block_lbl: Some(*label),
+                    yield_action,
                     cases: cases.clone(),
                     default: *default,
                 })
@@ -1835,6 +1895,18 @@ fn verify_producer_seq(
         if !verify_producer_stmt(f, producer_sid, uses, cons, leaves) {
             return false;
         }
+        if !matches!(
+            f.stmts[producer_sid],
+            Stmt::Let {
+                value: Value::Make { .. },
+                ..
+            }
+        ) && seq.stmts[pos + 1..]
+            .iter()
+            .any(|&s| !matches!(f.stmts[s], Stmt::Dup(w) | Stmt::Drop(w) if w == v))
+        {
+            return false;
+        }
         pos
     } else {
         seq.stmts.len()
@@ -1894,12 +1966,12 @@ struct CaseCloneCtx<'a> {
 }
 
 /// Clones a `Switch` case body into `f`, replacing `Field { base == scrut, index: k }` with
-/// `make_args[k]`, dropping `Dup(scrut)`/`Drop(scrut)`, and optionally turning top-level
-/// `Term::Yield(v)` into `Term::Break { label: out_lbl, value: v }`.
+/// `make_args[k]`, dropping `Dup(scrut)`/`Drop(scrut)`, and applying `yield_action` to top-level
+/// `Term::Yield`.
 fn clone_case_seq_into(
     f: &mut Function,
     src_seq: SeqId,
-    wrap_yield_as_break: bool,
+    yield_action: CaseYieldAction,
     cctx: &mut CaseCloneCtx<'_>,
 ) -> (Vec<StmtId>, Term) {
     let orig_stmts = f.seqs[src_seq].stmts.clone();
@@ -1946,7 +2018,7 @@ fn clone_case_seq_into(
             } => {
                 let new_val = remap_value(&value, &cctx.var_map);
                 let new_def = on_defect.map(|dseq| {
-                    let (ds, dt) = clone_case_seq_into(f, dseq, false, cctx);
+                    let (ds, dt) = clone_case_seq_into(f, dseq, CaseYieldAction::Keep, cctx);
                     f.seqs.alloc(Seq {
                         stmts: ds,
                         term: dt,
@@ -1955,6 +2027,9 @@ fn clone_case_seq_into(
                 let new_dst = dst.map(|d| {
                     let nv = f.vars.alloc(f.vars[d].clone());
                     cctx.var_map.insert(d, nv);
+                    if f.rc_local_bases.contains(&d) {
+                        f.rc_local_bases.insert(nv);
+                    }
                     nv
                 });
                 let new_sid = f.stmts.alloc(Stmt::Let {
@@ -1972,12 +2047,12 @@ fn clone_case_seq_into(
                 else_,
             } => {
                 let new_cond = remap_operand(&cond, &cctx.var_map);
-                let (ts, tt) = clone_case_seq_into(f, then, false, cctx);
+                let (ts, tt) = clone_case_seq_into(f, then, CaseYieldAction::Keep, cctx);
                 let new_then = f.seqs.alloc(Seq {
                     stmts: ts,
                     term: tt,
                 });
-                let (es, et) = clone_case_seq_into(f, else_, false, cctx);
+                let (es, et) = clone_case_seq_into(f, else_, CaseYieldAction::Keep, cctx);
                 let new_else = f.seqs.alloc(Seq {
                     stmts: es,
                     term: et,
@@ -2008,7 +2083,7 @@ fn clone_case_seq_into(
                 let new_cases = cases
                     .into_iter()
                     .map(|c| {
-                        let (cs, ct) = clone_case_seq_into(f, c.body, false, cctx);
+                        let (cs, ct) = clone_case_seq_into(f, c.body, CaseYieldAction::Keep, cctx);
                         Case {
                             keys: c.keys,
                             body: f.seqs.alloc(Seq {
@@ -2019,7 +2094,7 @@ fn clone_case_seq_into(
                     })
                     .collect();
                 let new_def = default.map(|d| {
-                    let (ds, dt) = clone_case_seq_into(f, d, false, cctx);
+                    let (ds, dt) = clone_case_seq_into(f, d, CaseYieldAction::Keep, cctx);
                     f.seqs.alloc(Seq {
                         stmts: ds,
                         term: dt,
@@ -2056,7 +2131,7 @@ fn clone_case_seq_into(
                         nv
                     })
                     .collect();
-                let (bs, bt) = clone_case_seq_into(f, body, false, cctx);
+                let (bs, bt) = clone_case_seq_into(f, body, CaseYieldAction::Keep, cctx);
                 let new_body = f.seqs.alloc(Seq {
                     stmts: bs,
                     term: bt,
@@ -2077,7 +2152,7 @@ fn clone_case_seq_into(
             Stmt::Block { dst, label, body } => {
                 let new_lbl = f.labels.alloc(f.labels[label].clone());
                 cctx.label_map.insert(label, new_lbl);
-                let (bs, bt) = clone_case_seq_into(f, body, false, cctx);
+                let (bs, bt) = clone_case_seq_into(f, body, CaseYieldAction::Keep, cctx);
                 let new_body = f.seqs.alloc(Seq {
                     stmts: bs,
                     term: bt,
@@ -2095,12 +2170,12 @@ fn clone_case_seq_into(
                 new_stmts.push(new_sid);
             }
             Stmt::Protect { dst, body, cleanup } => {
-                let (bs, bt) = clone_case_seq_into(f, body, false, cctx);
+                let (bs, bt) = clone_case_seq_into(f, body, CaseYieldAction::Keep, cctx);
                 let new_body = f.seqs.alloc(Seq {
                     stmts: bs,
                     term: bt,
                 });
-                let (cs, ct) = clone_case_seq_into(f, cleanup, false, cctx);
+                let (cs, ct) = clone_case_seq_into(f, cleanup, CaseYieldAction::Keep, cctx);
                 let new_cleanup = f.seqs.alloc(Seq {
                     stmts: cs,
                     term: ct,
@@ -2133,11 +2208,16 @@ fn clone_case_seq_into(
     }
 
     let new_term = match orig_term {
-        Term::Yield(op) if wrap_yield_as_break => Term::Break {
-            label: cctx.out_lbl,
-            value: op.as_ref().map(|o| remap_operand(o, &cctx.var_map)),
+        Term::Yield(op) => match yield_action {
+            CaseYieldAction::BreakOut => Term::Break {
+                label: cctx.out_lbl,
+                value: op.as_ref().map(|o| remap_operand(o, &cctx.var_map)),
+            },
+            CaseYieldAction::ToUnreachable => Term::Unreachable,
+            CaseYieldAction::Keep => {
+                Term::Yield(op.as_ref().map(|o| remap_operand(o, &cctx.var_map)))
+            }
         },
-        Term::Yield(op) => Term::Yield(op.as_ref().map(|o| remap_operand(o, &cctx.var_map))),
         Term::Return(op) => Term::Return(op.as_ref().map(|o| remap_operand(o, &cctx.var_map))),
         Term::Break { label, value } => Term::Break {
             label: *cctx.label_map.get(&label).unwrap_or(&label),
@@ -2160,7 +2240,7 @@ struct RewriteCtx<'a> {
     scrut: VarId,
     cons: &'a SwitchConsumer,
     out_lbl: LabelId,
-    wrap_yield_as_break: bool,
+    yield_action: CaseYieldAction,
     dead_vars: FxHashSet<VarId>,
 }
 
@@ -2273,9 +2353,15 @@ fn rewrite_producer_seq(
                 label_map: FxHashMap::default(),
             };
             let (spliced_stmts, spliced_term) =
-                clone_case_seq_into(f, case_body, rctx.wrap_yield_as_break, &mut cctx);
-            let mut updated = Vec::with_capacity(pos + spliced_stmts.len());
+                clone_case_seq_into(f, case_body, rctx.yield_action, &mut cctx);
+            let trailing: Vec<StmtId> = stmts[pos + 1..]
+                .iter()
+                .copied()
+                .filter(|&s| !matches!(f.stmts[s], Stmt::Dup(w) | Stmt::Drop(w) if Some(w) == produced_var))
+                .collect();
+            let mut updated = Vec::with_capacity(pos + trailing.len() + spliced_stmts.len());
             updated.extend_from_slice(&stmts[..pos]);
+            updated.extend(trailing);
             updated.extend(spliced_stmts);
             f.seqs[seq_id].stmts = updated;
             f.seqs[seq_id].term = spliced_term;
@@ -2283,7 +2369,7 @@ fn rewrite_producer_seq(
             rewrite_producer_stmt(f, producer_sid, rctx);
             // Compound producer stmt now routes all leaves to `out_lbl` / `Recur`; clear term!
             f.seqs[seq_id].stmts.truncate(pos + 1);
-            f.seqs[seq_id].term = Term::Yield(None);
+            f.seqs[seq_id].term = Term::Unreachable;
         }
     }
 }
@@ -2393,15 +2479,12 @@ fn deforest_in_seq(
                     && leaves > 0
                     && leaves.saturating_mul(cons.max_arm_stmts(f)) <= MAX_DEFOREST_EXPANSION
                 {
-                    let (out_lbl, wrap_yield_as_break) = match cons.outer_block_lbl {
-                        Some(lbl) => (lbl, false),
-                        None => (
-                            f.labels.alloc(LabelData {
-                                hint: "deforest_switch".to_owned(),
-                            }),
-                            true,
-                        ),
-                    };
+                    let out_lbl = cons.outer_block_lbl.unwrap_or_else(|| {
+                        f.labels.alloc(LabelData {
+                            hint: "deforest_switch".to_owned(),
+                        })
+                    });
+                    let yield_action = cons.yield_action;
 
                     if let Stmt::Let {
                         value: Value::Make { ctor, args },
@@ -2419,7 +2502,7 @@ fn deforest_in_seq(
                             label_map: FxHashMap::default(),
                         };
                         let (spliced_stmts, spliced_term) =
-                            clone_case_seq_into(f, case_body, wrap_yield_as_break, &mut cctx);
+                            clone_case_seq_into(f, case_body, yield_action, &mut cctx);
                         let blk_body = f.seqs.alloc(Seq {
                             stmts: spliced_stmts,
                             term: spliced_term,
@@ -2435,7 +2518,7 @@ fn deforest_in_seq(
                             scrut: res,
                             cons: &cons,
                             out_lbl,
-                            wrap_yield_as_break,
+                            yield_action,
                             dead_vars: FxHashSet::default(),
                         };
                         rctx.dead_vars.insert(res);
@@ -2443,7 +2526,7 @@ fn deforest_in_seq(
                         dead_vars.extend(rctx.dead_vars);
                         let blk_body = f.seqs.alloc(Seq {
                             stmts: vec![s_prod],
-                            term: Term::Yield(None),
+                            term: Term::Unreachable,
                         });
                         let blk_sid = f.stmts.alloc(Stmt::Block {
                             dst: cons.cons_dst,

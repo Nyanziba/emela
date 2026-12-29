@@ -1,6 +1,6 @@
 //! End-to-end verification of the 100% pure-Emela self-hosted HTTP/1.1 server compiled directly
 //! to standalone machine code (`--target asm`) over OS I/O & TCP socket intrinsics — zero C,
-//! zero libc, zero external assembler/linker.
+//! zero libc, zero external assembler/linker — with Perceus RC leak checking enabled.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -47,24 +47,16 @@ fn pure_emela_http_server_cross_compiles_and_serves_real_tcp_requests() {
     );
     let core_mod = core_mod.expect("lowered core module");
 
-    // 1. Cross-compile the pure-Emela HTTP/1.1 server to ALL 4 platforms directly to machine code!
-    let runtimes = emela_driver::asm_runtimes();
+    // 1. Cross-compile the pure-Emela HTTP/1.1 server to ALL 4 platforms directly to machine code
+    //    with runtime Perceus RC leak checking enabled (`em_live == 0`, exit 99 on leak).
     for (plat, expected_magic) in [
         (Platform::MacOsArm64, &[0xCFu8, 0xFA, 0xED, 0xFE][..]),
         (Platform::LinuxAarch64, b"\x7FELF"),
         (Platform::LinuxX86_64, b"\x7FELF"),
         (Platform::WindowsX86_64, b"MZ"),
     ] {
-        let out = compile_trusted_runtime_program(
-            &core_mod,
-            plat,
-            true,
-            emela_codegen_asm::AsmRuntimes {
-                float_to_string: runtimes.float_to_string,
-                string: runtimes.string,
-            },
-        )
-        .unwrap_or_else(|e| panic!("compile HTTP server for {}: {e:?}", plat.name()));
+        let out = compile_trusted_runtime_program(&core_mod, plat, true, true)
+            .unwrap_or_else(|e| panic!("compile HTTP server for {}: {e:?}", plat.name()));
         assert!(
             out.executable.starts_with(expected_magic),
             "unexpected magic for {}",
@@ -82,8 +74,8 @@ fn pure_emela_http_server_cross_compiles_and_serves_real_tcp_requests() {
             );
             let iat_rva = u32::from_le_bytes(exe[0x128..0x12C].try_into().unwrap());
             let iat_size = u32::from_le_bytes(exe[0x12C..0x130].try_into().unwrap());
-            // 5 KERNEL32 + 1 null + 10 WS2_32 + 1 null = 17 * 8 = 136 bytes
-            assert_eq!(iat_size, 136, "unexpected multi-DLL IAT size");
+            // 8 KERNEL32 + 1 null + 10 WS2_32 + 1 null = 20 * 8 = 160 bytes
+            assert_eq!(iat_size, 160, "unexpected multi-DLL IAT size");
             let text_vsize =
                 u32::from_le_bytes(exe[0x148 + 8..0x148 + 12].try_into().unwrap()) as usize;
             let text_vaddr = u32::from_le_bytes(exe[0x148 + 12..0x148 + 16].try_into().unwrap());
@@ -101,9 +93,9 @@ fn pure_emela_http_server_cross_compiles_and_serves_real_tcp_requests() {
                         && (target - iat_rva).is_multiple_of(8)
                     {
                         let idx = (target - iat_rva) / 8;
-                        assert_ne!(idx, 5, "IAT call must not target KERNEL32 null terminator");
-                        assert_ne!(idx, 16, "IAT call must not target WS2_32 null terminator");
-                        if idx >= 6 {
+                        assert_ne!(idx, 8, "IAT call must not target KERNEL32 null terminator");
+                        assert_ne!(idx, 19, "IAT call must not target WS2_32 null terminator");
+                        if idx >= 9 {
                             ws2_calls += 1;
                         }
                     }
@@ -115,8 +107,8 @@ fn pure_emela_http_server_cross_compiles_and_serves_real_tcp_requests() {
             );
         }
 
-        // 2. On ALL 4 host platforms (macOS arm64, Linux aarch64, Linux x86_64, AND Windows x86_64),
-        //    actually RUN the standalone binary and send 4 real HTTP/1.1 requests over loopback TCP!
+        // 2. On the host platform, actually RUN the standalone binary and send 4 real HTTP/1.1
+        //    requests over loopback TCP, asserting exit 0 (no leaks!).
         if Some(plat) == Platform::host() {
             let tmp = tempfile::tempdir().expect("tempdir");
             let bin_name = if plat == Platform::WindowsX86_64 {
@@ -171,7 +163,14 @@ fn pure_emela_http_server_cross_compiles_and_serves_real_tcp_requests() {
             );
 
             let status = child.wait().expect("wait server exit");
-            assert!(status.success(), "server exited abnormally: {status:?}");
+            let mut stderr = String::new();
+            if let Some(mut err_pipe) = child.stderr.take() {
+                let _ = err_pipe.read_to_string(&mut stderr);
+            }
+            assert!(
+                status.success(),
+                "server exited abnormally: {status:?}\nstderr={stderr}"
+            );
         }
 
         // 3. Optional Docker verification on macOS/Linux hosts for Linux x86_64 and Linux aarch64.

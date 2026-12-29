@@ -296,37 +296,8 @@ fn x86_64_bit_exact_alu_div_shift_sse2_and_iat_encodings() {
     );
 }
 
-#[test]
-fn emitted_macho_splits_pure_instructions_and_verifies_sha256_signature_and_no_x18() {
-    use emela_codegen_asm::{Entry, compile_for_platform};
+fn verify_macho_no_x18_and_sig(tag: &str, exe: &[u8]) {
     use sha2::{Digest, Sha256};
-
-    let mut core = emela_core::Module::default();
-    core.functions.alloc(emela_core::Function {
-        name: "main".to_owned(),
-        exported: true,
-        host_exports: Vec::new(),
-        type_params: 0,
-        set_params: Vec::new(),
-        params: Vec::new(),
-        ret: emela_core::TypeId::UNIT,
-        fails: false,
-        suspends: false,
-        constant: false,
-        external: None,
-        sets: None,
-        body: emela_core::Expr::Lit(emela_core::Lit::Unit),
-    });
-
-    let mac = compile_for_platform(
-        &core,
-        &Entry::Main,
-        Platform::MacOsArm64,
-        true,
-        emela_lir::opt::Options::default(),
-    )
-    .expect("compile macos-arm64");
-    let exe = &mac.executable;
 
     // 1. Verify __TEXT,__text size and check every 32-bit instruction word in __text:
     //    - Mach-O header (32B) + LC_PAGEZERO (72B) + LC_TEXT header (72B) -> __text section at 176
@@ -383,7 +354,7 @@ fn emitted_macho_splits_pure_instructions_and_verifies_sha256_signature_and_no_x
     {
         use std::os::unix::fs::PermissionsExt;
         let path = std::env::temp_dir().join(format!(
-            "emela_codegen_asm_disasm_test_{}",
+            "emela_codegen_asm_disasm_{tag}_{}",
             std::process::id()
         ));
         std::fs::write(&path, exe).expect("write macho");
@@ -417,6 +388,312 @@ fn emitted_macho_splits_pure_instructions_and_verifies_sha256_signature_and_no_x
             "expected Darwin svc #0x80 in disassembly:\n{dis_text}"
         );
     }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    let _ = tag;
+}
+
+#[test]
+fn emitted_macho_splits_pure_instructions_and_verifies_sha256_signature_and_no_x18() {
+    use emela_codegen_asm::{Entry, compile_for_platform};
+
+    let mut core = emela_core::Module::default();
+    core.functions.alloc(emela_core::Function {
+        name: "main".to_owned(),
+        exported: true,
+        host_exports: Vec::new(),
+        type_params: 0,
+        set_params: Vec::new(),
+        params: Vec::new(),
+        ret: emela_core::TypeId::UNIT,
+        fails: false,
+        suspends: false,
+        constant: false,
+        external: None,
+        sets: None,
+        body: emela_core::Expr::Lit(emela_core::Lit::Unit),
+    });
+
+    let mac = compile_for_platform(
+        &core,
+        &Entry::Main,
+        Platform::MacOsArm64,
+        true,
+        emela_lir::opt::Options::default(),
+    )
+    .expect("compile macos-arm64");
+    verify_macho_no_x18_and_sig("unit", &mac.executable);
+}
+
+#[test]
+fn string_length_macho_verifies_no_x18_signature_and_disasm() {
+    use emela_codegen_asm::{Entry, compile_for_platform};
+
+    let mut core = emela_core::Module::default();
+    let s_param = core.local("s", emela_core::TypeId::STRING);
+    let helper_id = core.functions.alloc(emela_core::Function {
+        name: "str_len".to_owned(),
+        exported: false,
+        host_exports: Vec::new(),
+        type_params: 0,
+        set_params: Vec::new(),
+        params: vec![s_param],
+        ret: emela_core::TypeId::INT,
+        fails: false,
+        suspends: false,
+        constant: false,
+        external: None,
+        sets: None,
+        body: emela_core::Expr::Builtin {
+            op: emela_core::Builtin::StringLength,
+            ty_args: Vec::new(),
+            args: vec![emela_core::Expr::Var(s_param)],
+        },
+    });
+    let ignored = core.local("_", emela_core::TypeId::INT);
+    core.functions.alloc(emela_core::Function {
+        name: "main".to_owned(),
+        exported: true,
+        host_exports: Vec::new(),
+        type_params: 0,
+        set_params: Vec::new(),
+        params: Vec::new(),
+        ret: emela_core::TypeId::UNIT,
+        fails: false,
+        suspends: false,
+        constant: false,
+        external: None,
+        sets: None,
+        body: emela_core::Expr::Let {
+            var: ignored,
+            value: Box::new(emela_core::Expr::Call {
+                callee: emela_core::Callee::Direct {
+                    f: helper_id,
+                    ty_args: Vec::new(),
+                },
+                args: vec![emela_core::Expr::Lit(emela_core::Lit::String(
+                    "e\u{301}\u{1f469}\u{200d}\u{1f527}".to_owned(),
+                ))],
+                fails: false,
+                suspends: false,
+            }),
+            body: Box::new(emela_core::Expr::Lit(emela_core::Lit::Unit)),
+        },
+    });
+
+    let mac = compile_for_platform(
+        &core,
+        &Entry::Main,
+        Platform::MacOsArm64,
+        false,
+        emela_lir::opt::Options::default(),
+    )
+    .expect("compile macos-arm64 string_length");
+    verify_macho_no_x18_and_sig("string_length", &mac.executable);
+}
+
+#[test]
+fn string_m3_m4_macho_verifies_no_x18_signature_and_disasm() {
+    use emela_codegen_asm::{Entry, compile_for_platform};
+    use emela_core::{BinOp, Builtin, Callee, Expr, Function, Lit, Module, OpTy, Type, TypeId};
+
+    let mut core = Module::default();
+    let str_list = core.types.intern(Type::List(TypeId::STRING));
+    let int_list = core.types.intern(Type::List(TypeId::INT));
+    let opt_enum = core.option_enum();
+    let opt_str = core
+        .types
+        .intern(Type::Enum(opt_enum, vec![TypeId::STRING]));
+
+    let a = core.local("a", TypeId::STRING);
+    let b = core.local("b", TypeId::STRING);
+    let cp = core.local("cp", TypeId::INT);
+    let mut seq = Expr::Lit(Lit::Unit);
+
+    let mut wrap = |core: &mut Module, val: Expr, ty: TypeId| {
+        let tmp = core.local("_", ty);
+        seq = Expr::Let {
+            var: tmp,
+            value: Box::new(val),
+            body: Box::new(std::mem::replace(&mut seq, Expr::Lit(Lit::Unit))),
+        };
+    };
+
+    wrap(
+        &mut core,
+        Expr::Builtin {
+            op: Builtin::StringLength,
+            ty_args: Vec::new(),
+            args: vec![Expr::Var(a)],
+        },
+        TypeId::INT,
+    );
+    wrap(
+        &mut core,
+        Expr::Builtin {
+            op: Builtin::StringChars,
+            ty_args: Vec::new(),
+            args: vec![Expr::Var(a)],
+        },
+        str_list,
+    );
+    wrap(
+        &mut core,
+        Expr::Builtin {
+            op: Builtin::StringSplit,
+            ty_args: Vec::new(),
+            args: vec![Expr::Var(a), Expr::Var(b)],
+        },
+        str_list,
+    );
+    wrap(
+        &mut core,
+        Expr::Builtin {
+            op: Builtin::StringContains,
+            ty_args: Vec::new(),
+            args: vec![Expr::Var(a), Expr::Var(b)],
+        },
+        TypeId::BOOL,
+    );
+    wrap(
+        &mut core,
+        Expr::Builtin {
+            op: Builtin::StringStartsWith,
+            ty_args: Vec::new(),
+            args: vec![Expr::Var(a), Expr::Var(b)],
+        },
+        TypeId::BOOL,
+    );
+    wrap(
+        &mut core,
+        Expr::Builtin {
+            op: Builtin::StringEndsWith,
+            ty_args: Vec::new(),
+            args: vec![Expr::Var(a), Expr::Var(b)],
+        },
+        TypeId::BOOL,
+    );
+    wrap(
+        &mut core,
+        Expr::Builtin {
+            op: Builtin::StringTrim,
+            ty_args: Vec::new(),
+            args: vec![Expr::Var(a)],
+        },
+        TypeId::STRING,
+    );
+    wrap(
+        &mut core,
+        Expr::Builtin {
+            op: Builtin::StringAsciiLower,
+            ty_args: Vec::new(),
+            args: vec![Expr::Var(a)],
+        },
+        TypeId::STRING,
+    );
+    wrap(
+        &mut core,
+        Expr::Builtin {
+            op: Builtin::StringAsciiUpper,
+            ty_args: Vec::new(),
+            args: vec![Expr::Var(a)],
+        },
+        TypeId::STRING,
+    );
+    wrap(
+        &mut core,
+        Expr::Builtin {
+            op: Builtin::StringCodePoints,
+            ty_args: Vec::new(),
+            args: vec![Expr::Var(a)],
+        },
+        int_list,
+    );
+    wrap(
+        &mut core,
+        Expr::Builtin {
+            op: Builtin::StringFromCodePoint,
+            ty_args: Vec::new(),
+            args: vec![Expr::Var(cp)],
+        },
+        opt_str,
+    );
+    wrap(
+        &mut core,
+        Expr::Builtin {
+            op: Builtin::ShowString,
+            ty_args: Vec::new(),
+            args: vec![Expr::Var(a)],
+        },
+        TypeId::STRING,
+    );
+    wrap(
+        &mut core,
+        Expr::Binary {
+            op: BinOp::Lt,
+            ty: OpTy::String,
+            lhs: Box::new(Expr::Var(a)),
+            rhs: Box::new(Expr::Var(b)),
+        },
+        TypeId::BOOL,
+    );
+
+    let helper_id = core.functions.alloc(Function {
+        name: "exercise_str".to_owned(),
+        exported: false,
+        host_exports: Vec::new(),
+        type_params: 0,
+        set_params: Vec::new(),
+        params: vec![a, b, cp],
+        ret: TypeId::UNIT,
+        fails: false,
+        suspends: false,
+        constant: false,
+        external: None,
+        sets: None,
+        body: seq,
+    });
+    let ign = core.local("_", TypeId::UNIT);
+    core.functions.alloc(Function {
+        name: "main".to_owned(),
+        exported: true,
+        host_exports: Vec::new(),
+        type_params: 0,
+        set_params: Vec::new(),
+        params: Vec::new(),
+        ret: TypeId::UNIT,
+        fails: false,
+        suspends: false,
+        constant: false,
+        external: None,
+        sets: None,
+        body: Expr::Let {
+            var: ign,
+            value: Box::new(Expr::Call {
+                callee: Callee::Direct {
+                    f: helper_id,
+                    ty_args: Vec::new(),
+                },
+                args: vec![
+                    Expr::Lit(Lit::String(" a\u{301}\n".to_owned())),
+                    Expr::Lit(Lit::String("\u{301}".to_owned())),
+                    Expr::Lit(Lit::Int(0x1F600)),
+                ],
+                fails: false,
+                suspends: false,
+            }),
+            body: Box::new(Expr::Lit(Lit::Unit)),
+        },
+    });
+
+    let mac = compile_for_platform(
+        &core,
+        &Entry::Main,
+        Platform::MacOsArm64,
+        false,
+        emela_lir::opt::Options::default(),
+    )
+    .expect("compile macos-arm64 string_m3_m4");
+    verify_macho_no_x18_and_sig("string_m3_m4", &mac.executable);
 }
 
 #[test]
@@ -453,8 +730,8 @@ fn emitted_pe32_iat_calls_all_resolve_to_valid_kernel32_slots() {
     // Read DataDirectory[12] (IAT RVA & Size) at PE optional header (0x58 + 112 + 96 = 0x128)
     let iat_rva = u32::from_le_bytes(exe[0x128..0x12C].try_into().unwrap());
     let iat_size = u32::from_le_bytes(exe[0x12C..0x130].try_into().unwrap());
-    // 5 imported functions + 1 null terminator = 48 bytes
-    assert_eq!(iat_size, 48);
+    // 6+2 imported functions (ExitProcess, GetStdHandle, WriteFile, VirtualAlloc, SetConsoleOutputCP, VirtualFree, GetCommandLineW, GetLastError) + 1 null terminator = 72 bytes
+    assert_eq!(iat_size, 72);
 
     // Verify `.text` section header at 0x148: raw_off = 0x200, vsize
     let text_vsize = u32::from_le_bytes(exe[0x148 + 8..0x148 + 12].try_into().unwrap()) as usize;
@@ -626,6 +903,13 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
     a64.and_low_bits_mask(false, 12, 19, 2);
     a64.and_low_bits_mask(true, 12, 19, 7);
     a64.and_align8(9, 10);
+    a64.and_align16(11, 12);
+    a64.umulh(0, 1, 2);
+    a64.adds_reg(true, 3, 4, 5);
+    a64.adc_reg(true, 6, 7, 8);
+    a64.subs_imm(false, 9, 10, 1);
+    a64.rbit(true, 11, 12);
+    a64.clz(true, 13, 14);
     a64.cmp_reg(true, 0, 1);
     a64.cmp_imm(false, 2, 42);
     a64.cset(0, aarch64::Cond::Lt);
@@ -641,6 +925,8 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
     a64.ldr_uoff64(2, 3, 32);
     a64.stur64(4, 29, -16);
     a64.ldur64(5, 29, -24);
+    a64.stur32(6, 10, -16);
+    a64.ldur32(7, 11, -16);
     a64.strb_uoff(0, 1, 3);
     a64.strb_reg(2, 3, 4);
     a64.ldrb_reg(5, 6, 7);
@@ -723,6 +1009,13 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
   and w12, w19, #0x3
   and x12, x19, #0x7f
   and x9, x10, #-8
+  and x11, x12, #-16
+  umulh x0, x1, x2
+  adds x3, x4, x5
+  adc x6, x7, x8
+  subs w9, w10, #1
+  rbit x11, x12
+  clz x13, x14
   cmp x0, x1
   cmp w2, #42
   cset w0, lt
@@ -738,6 +1031,8 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
   ldr x2, [x3, #32]
   stur x4, [x29, #-16]
   ldur x5, [x29, #-24]
+  stur w6, [x10, #-16]
+  ldur w7, [x11, #-16]
   strb w0, [x1, #3]
   strb w2, [x3, x4]
   ldrb w5, [x6, x7]
@@ -837,6 +1132,8 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
     x64.mov_imm64(Reg::Rdx, 0x0123_4567_89AB_CDEF);
     x64.mov_mr_disp32(Reg::Rbp, -0x120, Reg::R10);
     x64.mov_rm_disp32(Reg::R11, Reg::Rbp, -0x120);
+    x64.mov_mr32_disp32(Reg::Rax, -0x120, Reg::R9);
+    x64.mov_rm32_disp32(Reg::R10, Reg::R12, -0x120);
     x64.lea_rm_disp32(Reg::R8, Reg::Rsp, 0x100);
     x64.mov_mr8_disp0(Reg::R9, Reg::R10);
     x64.mov_mr8_indexed(Reg::Rdi, Reg::Rcx, Reg::R11);
@@ -866,6 +1163,11 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
     x64.idiv_r(true, Reg::Rcx);
     x64.idiv_r(false, Reg::R9);
     x64.div_r(true, Reg::R8);
+    x64.mul_r64(Reg::R9);
+    x64.adc_rr(Reg::R10, Reg::R11);
+    x64.bsf_rr(Reg::Rcx, Reg::R12);
+    x64.bsr_rr(Reg::Rdx, Reg::R13);
+    x64.shrd_cl(Reg::Rax, Reg::Rdx);
     x64.shl_cl(true, Reg::Rax);
     x64.shr_cl(false, Reg::Rdx);
     x64.sar_cl(true, Reg::R8);
@@ -935,6 +1237,8 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
   movabs rdx, 0x0123456789abcdef
   mov qword ptr [rbp - 0x120], r10
   mov r11, qword ptr [rbp - 0x120]
+  mov dword ptr [rax - 0x120], r9d
+  mov r10d, dword ptr [r12 - 0x120]
   lea r8, [rsp + 0x100]
   mov byte ptr [r9], r10b
   mov byte ptr [rdi + rcx], r11b
@@ -964,6 +1268,11 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
   idiv rcx
   idiv r9d
   div r8
+  mul r9
+  adc r10, r11
+  bsf rcx, r12
+  bsr rdx, r13
+  shrd rax, rdx, cl
   shl rax, cl
   shr edx, cl
   sar r8, cl
@@ -1032,4 +1341,255 @@ fn clang_assembler_bit_exact_cross_check_aarch64_and_x86_64() {
             our_x64, clang_x64
         );
     }
+}
+
+#[test]
+fn aarch64_adr_uses_adrp_add_beyond_1mib() {
+    let mut buf = aarch64::AArch64Buf::new();
+    let target = buf.new_label();
+    let data = buf.add_rodata(b"far-rodata".to_vec());
+    buf.adr(0, target);
+    buf.adr(1, data);
+    // Emit 300,000 filler instructions (1.2 MiB > 1 MiB single-instruction ADR limit).
+    for _ in 0..300_000 {
+        buf.orr_reg(true, 31, 31, 31);
+    }
+    buf.bind(target);
+    buf.ret();
+
+    let image = buf.finish().expect("ADRP+ADD encodes targets past 1 MiB");
+    let base: i64 = 0x1_0000_1000;
+    let decode_adrp_add = |pc: usize| -> i64 {
+        let w0 = u32::from_le_bytes(image[pc..pc + 4].try_into().unwrap());
+        let w1 = u32::from_le_bytes(image[pc + 4..pc + 8].try_into().unwrap());
+        assert_eq!(w0 & 0x9F00_0000, 0x9000_0000, "expected ADRP");
+        assert_eq!(w1 & 0xFFC0_0000, 0x9100_0000, "expected ADD imm");
+        let immlo = (w0 >> 29) & 0x3;
+        let immhi = (w0 >> 5) & 0x7_FFFF;
+        let raw21 = ((immhi << 2) | immlo) as i32;
+        let delta_pages = ((raw21 << 11) >> 11) as i64;
+        let page_off = ((w1 >> 10) & 0xFFF) as i64;
+        ((base + pc as i64) & !0xFFF) + (delta_pages << 12) + page_off
+    };
+
+    let target_off: usize = (4 + 300_000) * 4;
+    assert_eq!(decode_adrp_add(0), base + target_off as i64);
+    let data_off = (target_off + 4).next_multiple_of(16);
+    assert_eq!(decode_adrp_add(8), base + data_off as i64);
+}
+
+fn find_arm_tool(name: &str) -> Option<std::path::PathBuf> {
+    if let Ok(out) = std::process::Command::new("which").arg(name).output()
+        && out.status.success()
+    {
+        let p = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if !p.is_empty() {
+            return Some(std::path::PathBuf::from(p));
+        }
+    }
+    let st =
+        std::path::PathBuf::from("/opt/ST/STM32CubeCLT_1.19.0/GNU-tools-for-STM32/bin").join(name);
+    st.exists().then_some(st)
+}
+
+#[test]
+fn thumb2_assembler_bit_exact_cross_check() {
+    use emela_codegen_asm::isa::thumb2::{Cond, Reg, Thumb2Buf};
+
+    let Some(arm_as) = find_arm_tool("arm-none-eabi-as") else {
+        eprintln!("arm-none-eabi-as not installed; skipping Thumb-2 cross-check");
+        return;
+    };
+    let arm_objcopy = find_arm_tool("arm-none-eabi-objcopy").expect("arm-none-eabi-objcopy");
+
+    let mut b = Thumb2Buf::new();
+    let fwd = b.new_label();
+    let back = b.new_label();
+
+    b.bind(back);
+    b.mov_reg(Reg::R0, Reg::R1);
+    b.mov_reg(Reg::R9, Reg::R12);
+    b.movw(Reg::R0, 0x1234);
+    b.movt(Reg::R0, 0xABCD);
+    b.mov_imm32(Reg::R2, 0x0002_0026);
+    b.add_reg(Reg::R0, Reg::R1, Reg::R2);
+    b.adds_reg(Reg::R0, Reg::R1, Reg::R2);
+    b.adc_reg(Reg::R3, Reg::R4, Reg::R5);
+    b.sub_reg(Reg::R0, Reg::R1, Reg::R2);
+    b.subs_reg(Reg::R0, Reg::R1, Reg::R2);
+    b.sbc_reg(Reg::R3, Reg::R4, Reg::R5);
+    b.rsb_imm0(Reg::R5, Reg::R0);
+    b.rsbs_imm0(Reg::R0, Reg::R0);
+    b.addw(Reg::R0, Reg::R1, 0x345);
+    b.subw(Reg::Sp, Reg::Sp, 16);
+    b.addw(Reg::Sp, Reg::Sp, 16);
+    b.add_reg(Reg::Sp, Reg::Sp, Reg::R12);
+    b.mul(Reg::R0, Reg::R1, Reg::R2);
+    b.mla(Reg::R5, Reg::R0, Reg::R3, Reg::R5);
+    b.mls(Reg::R2, Reg::R1, Reg::R7, Reg::R5);
+    b.smull(Reg::R4, Reg::R5, Reg::R0, Reg::R2);
+    b.umull(Reg::R4, Reg::R5, Reg::R0, Reg::R2);
+    b.sdiv(Reg::R0, Reg::R0, Reg::R1);
+    b.udiv(Reg::R1, Reg::R5, Reg::R7);
+    b.and_reg(Reg::R0, Reg::R0, Reg::R1);
+    b.orr_reg(Reg::R0, Reg::R0, Reg::R1);
+    b.eor_reg(Reg::R0, Reg::R0, Reg::R1);
+    b.mvn_reg(Reg::R0, Reg::R0);
+    b.lsl_reg(Reg::R0, Reg::R0, Reg::R1);
+    b.lsr_reg(Reg::R0, Reg::R0, Reg::R1);
+    b.asr_reg(Reg::R0, Reg::R0, Reg::R1);
+    b.lsl_imm(Reg::R0, Reg::R5, 2);
+    b.lsr_imm(Reg::R0, Reg::R5, 7);
+    b.asr_imm(Reg::R1, Reg::R0, 31);
+    b.uxtb(Reg::R0, Reg::R0);
+    b.sxtb(Reg::R1, Reg::R2);
+    b.uxth(Reg::R3, Reg::R4);
+    b.sxth(Reg::R5, Reg::R6);
+    b.cmp_reg(Reg::R0, Reg::R1);
+    b.cmp_imm8(Reg::R1, 32);
+    b.tst_reg(Reg::R0, Reg::R1);
+    b.it(Cond::Eq);
+    b.movw(Reg::R0, 1);
+    b.ldr_imm12(Reg::R4, Reg::Sp, 12);
+    b.str_imm12(Reg::R4, Reg::Sp, 12);
+    b.ldr_imm8_neg(Reg::R0, Reg::R4, 8);
+    b.str_imm8_neg(Reg::R0, Reg::R4, 8);
+    b.ldrb_imm12(Reg::R2, Reg::R4, 4);
+    b.strb_imm12(Reg::R2, Reg::R3, 4);
+    b.ldr_reg_lsl(Reg::R1, Reg::R4, Reg::R2, 2);
+    b.str_reg_lsl(Reg::R1, Reg::R0, Reg::R6, 2);
+    b.push(Reg::R4.bit() | Reg::R5.bit() | Reg::Lr.bit());
+    b.pop(Reg::R4.bit() | Reg::R5.bit() | Reg::Pc.bit());
+    b.push(Reg::R4.bit());
+    b.pop(Reg::R4.bit());
+    b.b_cond(Cond::Eq, fwd);
+    b.b_cond(Cond::Lt, back);
+    b.b_cond(Cond::Ge, fwd);
+    b.b(back);
+    b.bl(fwd);
+    b.bx(Reg::Lr);
+    b.blx(Reg::R12);
+    b.nop();
+    b.wfi();
+    b.bkpt(0xAB);
+    b.bind(fwd);
+    b.nop();
+
+    let (ours, relocs) = b.finish().expect("finish thumb2");
+    assert!(relocs.is_empty());
+
+    let asm_src = r#".syntax unified
+.cpu cortex-m4
+.thumb
+.text
+back:
+  mov r0, r1
+  mov r9, r12
+  movw r0, #0x1234
+  movt r0, #0xABCD
+  movw r2, #0x0026
+  movt r2, #0x0002
+  add.w r0, r1, r2
+  adds.w r0, r1, r2
+  adc.w r3, r4, r5
+  sub.w r0, r1, r2
+  subs.w r0, r1, r2
+  sbc.w r3, r4, r5
+  rsb.w r5, r0, #0
+  rsbs.w r0, r0, #0
+  addw r0, r1, #0x345
+  subw sp, sp, #16
+  addw sp, sp, #16
+  add sp, r12
+  mul r0, r1, r2
+  mla r5, r0, r3, r5
+  mls r2, r1, r7, r5
+  smull r4, r5, r0, r2
+  umull r4, r5, r0, r2
+  sdiv r0, r0, r1
+  udiv r1, r5, r7
+  and.w r0, r0, r1
+  orr.w r0, r0, r1
+  eor.w r0, r0, r1
+  mvn.w r0, r0
+  lsl.w r0, r0, r1
+  lsr.w r0, r0, r1
+  asr.w r0, r0, r1
+  lsl.w r0, r5, #2
+  lsr.w r0, r5, #7
+  asr.w r1, r0, #31
+  uxtb.w r0, r0
+  sxtb.w r1, r2
+  uxth.w r3, r4
+  sxth.w r5, r6
+  cmp.w r0, r1
+  cmp.w r1, #32
+  tst.w r0, r1
+  it eq
+  movweq r0, #1
+  ldr.w r4, [sp, #12]
+  str.w r4, [sp, #12]
+  ldr.w r0, [r4, #-8]
+  str.w r0, [r4, #-8]
+  ldrb.w r2, [r4, #4]
+  strb.w r2, [r3, #4]
+  ldr.w r1, [r4, r2, lsl #2]
+  str.w r1, [r0, r6, lsl #2]
+  push.w {r4, r5, lr}
+  pop.w {r4, r5, pc}
+  str.w r4, [sp, #-4]!
+  ldr.w r4, [sp], #4
+  beq.w fwd
+  blt.w back
+  bge.w fwd
+  b.w back
+  bl fwd
+  bx lr
+  blx r12
+  nop
+  wfi
+  bkpt #0xAB
+fwd:
+  nop
+"#;
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("emela_thumb2_xcheck_{stamp}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let s_path = dir.join("t.s");
+    let o_path = dir.join("t.o");
+    let bin_path = dir.join("t.bin");
+    std::fs::write(&s_path, asm_src).unwrap();
+
+    let st = std::process::Command::new(&arm_as)
+        .args(["-mcpu=cortex-m4", "-mthumb", "-o"])
+        .arg(&o_path)
+        .arg(&s_path)
+        .status()
+        .expect("run arm-none-eabi-as");
+    assert!(st.success(), "arm-none-eabi-as failed");
+
+    let st2 = std::process::Command::new(&arm_objcopy)
+        .args(["-O", "binary", "-j", ".text"])
+        .arg(&o_path)
+        .arg(&bin_path)
+        .status()
+        .expect("run arm-none-eabi-objcopy");
+    assert!(st2.success(), "arm-none-eabi-objcopy failed");
+
+    let expected = std::fs::read(&bin_path).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(
+        ours,
+        expected,
+        "Thumb-2 machine-code mismatch against arm-none-eabi-as!\nours ({}B): {:02X?}\nas   ({}B): {:02X?}",
+        ours.len(),
+        ours,
+        expected.len(),
+        expected
+    );
 }

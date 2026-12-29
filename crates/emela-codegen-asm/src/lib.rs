@@ -16,35 +16,28 @@
 
 pub mod container;
 mod emit;
+mod float_fmt;
 pub mod isa;
 pub mod platform;
-pub(crate) mod unicode_tables;
+mod unicode;
+mod unicode_tables;
 
-use emela_core::{Builtin, FnId};
-use rustc_hash::FxHashMap;
+use emela_core::FnId;
+
+pub use emela_lir::runtime::{
+    AllocatorPolicy, CapabilityLayer, CoreRuntimeLayer, DemandLayer, FIXED_POOL_DEFAULT_BYTES,
+    FIXED_POOL_MIN_BYTES, HostCapability, PlatformSubstrate, RuntimeConfig, RuntimeOverrides,
+    RuntimeProfile, RuntimeTarget, SchedulerPolicy,
+};
 
 use crate::platform::Platform;
 
-/// Pure-Emela self-hosted runtime source implementing IEEE-754 `Float.to_string` (Dragon4).
-pub const RUNTIME_FLOAT_TO_STRING_SRC: &str = include_str!("../runtime/float_to_string.emel");
-
-/// Pure-Emela self-hosted runtime source implementing Unicode 17.0.0 `String` builtins
-/// (`length` grapheme clusters, `contains`, `starts_with`, `ends_with`, `trim`, `ascii_lower`/`upper`).
-pub const RUNTIME_STRING_SRC: &str = include_str!("../runtime/string_rt.emel");
-
-/// Pure-Emela self-hosted standalone HTTP/1.1 server runtime template over OS I/O & TCP intrinsics.
-pub const RUNTIME_HTTP_SERVER_SRC: &str = include_str!("../runtime/http_server.emel");
-
-/// Internal name prefix tagging compiler-spliced runtime intrinsics so user `@external` code
-/// can never invoke low-level memory/bitcast/socket intrinsics (still enforced as E5001).
+/// Prefix rewriting compiler-owned `@external(c, "__asm_rt_*")` declarations after LIR verification.
 pub(crate) const ASM_RT_PREFIX: &str = "__emela_asm_rt::";
 
-/// Compiled pure-Emela self-hosted runtime modules spliced on demand into `--target asm` outputs.
-#[derive(Debug, Default)]
-pub struct AsmRuntimes<'a> {
-    pub float_to_string: Option<&'a emela_lir::Module>,
-    pub string: Option<&'a emela_lir::Module>,
-}
+/// Bundled pure-Emela standalone HTTP/1.1 server source for `--target asm` TCP E2E tests.
+#[doc(hidden)]
+pub const RUNTIME_HTTP_SERVER_SRC: &str = include_str!("../runtime/http_server.emel");
 
 /// What the emitted executable runs.
 #[derive(Debug, Clone)]
@@ -63,15 +56,31 @@ pub struct TestEntry {
     pub function: FnId,
 }
 
-/// The standalone executable produced by [`compile`].
+/// Demand-driven runtime footprint summary for the emitted binary.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RuntimeFootprint {
+    pub needs_heap: bool,
+    pub needs_defects: bool,
+    pub needs_strings: bool,
+    pub needs_arrays: bool,
+    pub needs_semihosting_io: bool,
+    pub uses_dynamic_effects: bool,
+    pub uses_suspension: bool,
+    pub runtime_bytes: usize,
+    pub code_bytes: usize,
+}
+
+/// The standalone executable or object produced by [`compile`].
 #[derive(Debug, Clone)]
 pub struct AsmOutput {
-    /// Raw executable bytes (`main` on Unix, `main.exe` on Windows).
+    /// Raw executable bytes (`main` on Unix, `main.exe` on Windows, `main.elf` / `main.o` on ARM).
     pub executable: Vec<u8>,
-    /// Observable filename inside the output directory (`main` or `main.exe`).
+    /// Observable filename inside the output directory (`main`, `main.exe`, `main.elf`, or `main.o`).
     pub executable_name: &'static str,
     /// Platform the executable was built for.
     pub platform: Platform,
+    /// Demand-driven runtime requirements and byte footprint.
+    pub footprint: RuntimeFootprint,
 }
 
 /// Why a program cannot be compiled directly to machine code.
@@ -123,270 +132,6 @@ pub fn compile(core: &emela_core::Module, entry: &Entry) -> Result<AsmOutput, Ve
     )
 }
 
-/// Compiles a pure-Emela internal runtime module (e.g. [`RUNTIME_FLOAT_TO_STRING_SRC`] or
-/// [`RUNTIME_STRING_SRC`]) down to Heap IR rooted at `entry_names`, tagging its `@external`
-/// declarations with the internal `__emela_asm_rt::` prefix so they can be spliced on demand.
-pub fn prepare_runtime_lir_multi(
-    core: &emela_core::Module,
-    entry_names: &[&str],
-) -> Result<emela_lir::Module, Vec<AsmError>> {
-    let mut roots: Vec<FnId> = Vec::new();
-    for &entry_name in entry_names {
-        let suffix = format!(".{entry_name}");
-        let found: Vec<FnId> = core
-            .functions
-            .iter()
-            .filter(|(_, f)| {
-                f.external.is_none()
-                    && (f.name == entry_name || f.name.ends_with(&suffix))
-                    && f.host_exports.is_empty()
-            })
-            .map(|(id, _)| id)
-            .collect();
-        if found.is_empty() {
-            return Err(vec![AsmError::new(
-                AsmErrorKind::Internal,
-                format!("internal runtime module missing `{entry_name}`"),
-            )]);
-        }
-        roots.extend(found);
-    }
-    let (mono, _) = emela_core::monomorphize_from(core, &roots);
-    if let Err(errors) = emela_core::verify_monomorphic(&mono) {
-        return Err(internal("runtime monomorphisation", errors));
-    }
-    let mut lir =
-        emela_lir::from_core(mono).map_err(|errors| internal("runtime from_core", errors))?;
-    let mut opts = emela_lir::opt::Options::default();
-    opts.rules.scalar_inline = true;
-    opts.rules.sra_records = true;
-    emela_lir::to_heap_with_options(&mut lir, true, opts);
-    emela_lir::opt::scalarize_record_calls(&mut lir);
-    let _ = emela_lir::opt::drop_spec::run(&mut lir);
-    let _ = emela_lir::opt::reuse::run(&mut lir);
-    if cfg!(debug_assertions)
-        && let Err(errors) = emela_lir::verify(&lir)
-    {
-        return Err(internal("runtime Heap IR verifier", errors));
-    }
-    // Spliced runtime functions share fixed pre-interned primitive TypeIds across modules;
-    // verify no module-local TypeIds (enums/tuples/lists/arrays) escaped into the runtime LIR.
-    for (_, f) in lir.functions.iter() {
-        for (_, v) in f.vars.iter() {
-            debug_assert!(
-                matches!(
-                    lir.core.ty(v.ty),
-                    emela_core::Type::Int
-                        | emela_core::Type::Int64
-                        | emela_core::Type::UInt8
-                        | emela_core::Type::UInt
-                        | emela_core::Type::UInt64
-                        | emela_core::Type::Float
-                        | emela_core::Type::Bool
-                        | emela_core::Type::String
-                        | emela_core::Type::Unit
-                        | emela_core::Type::Never
-                ),
-                "spliced runtime `{}` must only use pre-interned primitive TypeIds",
-                f.name
-            );
-        }
-    }
-    for (_, f) in lir.functions.iter_mut() {
-        if let Some(ext) = &f.external {
-            if let Some(binding) = ext.binding("c")
-                && let emela_core::HostRef::Global(sym) = &binding.host
-            {
-                f.name = format!("{ASM_RT_PREFIX}{sym}");
-            }
-        } else {
-            for &entry_name in entry_names {
-                let suffix = format!(".{entry_name}");
-                if f.name == entry_name || f.name.ends_with(&suffix) {
-                    f.name = format!("{ASM_RT_PREFIX}entry::{entry_name}");
-                    break;
-                }
-            }
-        }
-    }
-    Ok(lir)
-}
-
-/// Convenience wrapper for single-entry pure-Emela runtime modules.
-pub fn prepare_runtime_lir(
-    core: &emela_core::Module,
-    entry_name: &str,
-) -> Result<emela_lir::Module, Vec<AsmError>> {
-    prepare_runtime_lir_multi(core, &[entry_name])
-}
-
-/// Compiles a standalone trusted pure-Emela runtime program (such as [`RUNTIME_HTTP_SERVER_SRC`])
-/// that directly uses internal `@external(c, "__asm_rt_*")` OS/socket intrinsics into an executable.
-///
-/// # Security boundary
-/// Strictly for bundled, compiler-owned runtime programs. Never pass untrusted user modules here;
-/// all user compilation MUST go through [`compile_for_platform_with_runtime`] so E5001 is enforced.
-#[doc(hidden)]
-pub fn compile_trusted_runtime_program(
-    core: &emela_core::Module,
-    platform: Platform,
-    optimize: bool,
-    runtimes: AsmRuntimes<'_>,
-) -> Result<AsmOutput, Vec<AsmError>> {
-    compile_for_platform_inner(
-        core,
-        &Entry::Main,
-        platform,
-        optimize,
-        emela_lir::opt::Options::default(),
-        runtimes,
-        true,
-    )
-}
-
-fn lir_uses_builtin(lir: &emela_lir::Module, target: Builtin) -> bool {
-    lir.functions.iter().any(|(_, f)| {
-        f.stmts.iter().any(|(_, s)| {
-            matches!(
-                s,
-                emela_lir::Stmt::Let {
-                    value: emela_lir::Value::Builtin { op, .. },
-                    ..
-                } if *op == target
-            )
-        })
-    })
-}
-
-fn lir_uses_prim(
-    lir: &emela_lir::Module,
-    target_op: emela_lir::PrimOp,
-    target_ty: emela_lir::PrimTy,
-) -> bool {
-    lir.functions.iter().any(|(_, f)| {
-        f.stmts.iter().any(|(_, s)| {
-            matches!(
-                s,
-                emela_lir::Stmt::Let {
-                    value: emela_lir::Value::Prim { op, ty, .. },
-                    ..
-                } if *op == target_op && *ty == target_ty
-            )
-        })
-    })
-}
-
-fn splice_runtime_for_builtins(
-    lir: &mut emela_lir::Module,
-    rt: &emela_lir::Module,
-    mappings: &[(Builtin, &str)],
-    prim_mappings: &[(emela_lir::PrimOp, emela_lir::PrimTy, &str)],
-) -> Result<(), Vec<AsmError>> {
-    let uses_builtin = mappings.iter().any(|&(b, _)| lir_uses_builtin(lir, b));
-    let uses_prim = prim_mappings
-        .iter()
-        .any(|&(op, ty, _)| lir_uses_prim(lir, op, ty));
-    if !uses_builtin && !uses_prim {
-        return Ok(());
-    }
-    let mut fn_map: FxHashMap<emela_lir::FnId, emela_lir::FnId> = FxHashMap::default();
-    let mut targets: FxHashMap<Builtin, emela_lir::FnId> = FxHashMap::default();
-    let mut prim_targets: Vec<(emela_lir::PrimOp, emela_lir::PrimTy, emela_lir::FnId)> = Vec::new();
-    for (old_id, f) in rt.functions.iter() {
-        let mut cloned = f.clone();
-        if cloned.name.starts_with(&format!("{ASM_RT_PREFIX}entry::")) {
-            cloned.exported = false;
-        }
-        let new_id = lir.functions.alloc(cloned);
-        fn_map.insert(old_id, new_id);
-        for &(builtin, entry_name) in mappings {
-            let entry_tag = format!("{ASM_RT_PREFIX}entry::{entry_name}");
-            if f.name == entry_tag {
-                targets.insert(builtin, new_id);
-            }
-        }
-        for &(op, ty, entry_name) in prim_mappings {
-            let entry_tag = format!("{ASM_RT_PREFIX}entry::{entry_name}");
-            if f.name == entry_tag {
-                prim_targets.push((op, ty, new_id));
-            }
-        }
-    }
-    // Remap internal `Callee::Direct` / `FnRef` / `MakeClosure` references inside spliced fns.
-    for &new_id in fn_map.values() {
-        let f = &mut lir.functions[new_id];
-        for (_, stmt) in f.stmts.iter_mut() {
-            if let emela_lir::Stmt::Let { value, .. } = stmt {
-                match value {
-                    emela_lir::Value::Call {
-                        callee: emela_lir::Callee::Direct(fid),
-                        ..
-                    }
-                    | emela_lir::Value::FnRef(fid)
-                    | emela_lir::Value::MakeClosure { function: fid, .. } => {
-                        if let Some(&mapped) = fn_map.get(fid) {
-                            *fid = mapped;
-                        }
-                    }
-                    emela_lir::Value::Const(_)
-                    | emela_lir::Value::Prim { .. }
-                    | emela_lir::Value::Builtin { .. }
-                    | emela_lir::Value::Runtime { .. }
-                    | emela_lir::Value::Call { .. }
-                    | emela_lir::Value::Make { .. }
-                    | emela_lir::Value::Field { .. }
-                    | emela_lir::Value::Tag(_)
-                    | emela_lir::Value::Coerce(_)
-                    | emela_lir::Value::Tuple(_)
-                    | emela_lir::Value::TupleGet { .. }
-                    | emela_lir::Value::List { .. }
-                    | emela_lir::Value::ListIsEmpty(_)
-                    | emela_lir::Value::ListHead(_)
-                    | emela_lir::Value::ListTail(_)
-                    | emela_lir::Value::EnvGet { .. }
-                    | emela_lir::Value::EvLookup { .. }
-                    | emela_lir::Value::EvExtend { .. }
-                    | emela_lir::Value::Closure(_)
-                    | emela_lir::Value::Handler { .. }
-                    | emela_lir::Value::Fiber { .. }
-                    | emela_lir::Value::IsError { .. }
-                    | emela_lir::Value::AsError { .. } => {}
-                }
-            }
-        }
-    }
-    // Rewrite every matched builtin or primitive op in user/stdlib functions to `Callee::Direct`.
-    for (_, f) in lir.functions.iter_mut() {
-        for (_, stmt) in f.stmts.iter_mut() {
-            if let emela_lir::Stmt::Let { value, .. } = stmt {
-                if let emela_lir::Value::Builtin { op, args } = value
-                    && let Some(&target_fn) = targets.get(op)
-                {
-                    let call_args = std::mem::take(args);
-                    *value = emela_lir::Value::Call {
-                        callee: emela_lir::Callee::Direct(target_fn),
-                        args: call_args,
-                        suspends: false,
-                        on_fail: None,
-                    };
-                } else if let emela_lir::Value::Prim { op, ty, args } = value
-                    && let Some(&(_, _, target_fn)) =
-                        prim_targets.iter().find(|&&(o, t, _)| o == *op && t == *ty)
-                {
-                    let call_args = std::mem::take(args);
-                    *value = emela_lir::Value::Call {
-                        callee: emela_lir::Callee::Direct(target_fn),
-                        args: call_args,
-                        suspends: false,
-                        on_fail: None,
-                    };
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Compiles lowered Core IR directly to a standalone executable for `platform`.
 pub fn compile_for_platform(
     core: &emela_core::Module,
@@ -395,25 +140,18 @@ pub fn compile_for_platform(
     optimize: bool,
     lir_options: emela_lir::opt::Options,
 ) -> Result<AsmOutput, Vec<AsmError>> {
-    compile_for_platform_with_runtime(
-        core,
-        entry,
-        platform,
-        optimize,
-        lir_options,
-        AsmRuntimes::default(),
-    )
+    compile_for_platform_checked(core, entry, platform, optimize, lir_options, false)
 }
 
-/// Compiles lowered Core IR directly to a standalone executable for `platform`, splicing
-/// pure-Emela self-hosted runtime modules (`Float.to_string`, Unicode `String.*`) on demand.
-pub fn compile_for_platform_with_runtime(
+/// Internal entry point enabling runtime Perceus RC leak checking (`em_live == 0`, exit `99` on leak).
+#[doc(hidden)]
+pub fn compile_for_platform_checked(
     core: &emela_core::Module,
     entry: &Entry,
     platform: Platform,
     optimize: bool,
     lir_options: emela_lir::opt::Options,
-    runtimes: AsmRuntimes<'_>,
+    leak_check: bool,
 ) -> Result<AsmOutput, Vec<AsmError>> {
     compile_for_platform_inner(
         core,
@@ -421,18 +159,69 @@ pub fn compile_for_platform_with_runtime(
         platform,
         optimize,
         lir_options,
-        runtimes,
+        leak_check,
+        RuntimeConfig::for_profile(RuntimeProfile::Standard, RuntimeTarget::Asm),
         false,
     )
 }
 
+/// Compiles lowered Core IR directly to a standalone executable for `platform` using an explicit
+/// 4-layer [`RuntimeConfig`].
+pub fn compile_for_platform_with_runtime(
+    core: &emela_core::Module,
+    entry: &Entry,
+    platform: Platform,
+    optimize: bool,
+    lir_options: emela_lir::opt::Options,
+    leak_check: bool,
+    runtime: RuntimeConfig,
+) -> Result<AsmOutput, Vec<AsmError>> {
+    compile_for_platform_inner(
+        core,
+        entry,
+        platform,
+        optimize,
+        lir_options,
+        leak_check,
+        runtime,
+        false,
+    )
+}
+
+/// Compiles a compiler-owned trusted runtime program whose `@external(c, "__asm_rt_*")`
+/// declarations bind directly to internal asm runtime intrinsics.
+///
+/// # Security boundary
+/// Strictly for bundled, compiler-owned runtime programs. Never pass untrusted user modules here;
+/// all user compilation MUST go through [`compile_for_platform`] so E5001 is enforced.
+#[doc(hidden)]
+pub fn compile_trusted_runtime_program(
+    core: &emela_core::Module,
+    platform: Platform,
+    optimize: bool,
+    leak_check: bool,
+) -> Result<AsmOutput, Vec<AsmError>> {
+    compile_for_platform_inner(
+        core,
+        &Entry::Main,
+        platform,
+        optimize,
+        emela_lir::opt::Options::default(),
+        leak_check,
+        RuntimeConfig::for_profile(RuntimeProfile::Server, RuntimeTarget::Asm),
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn compile_for_platform_inner(
     core: &emela_core::Module,
     entry: &Entry,
     platform: Platform,
     optimize: bool,
     lir_options: emela_lir::opt::Options,
-    runtimes: AsmRuntimes<'_>,
+    leak_check: bool,
+    runtime: RuntimeConfig,
     trust_internal_rt_externals: bool,
 ) -> Result<AsmOutput, Vec<AsmError>> {
     let roots: Vec<FnId> = match entry {
@@ -464,7 +253,7 @@ fn compile_for_platform_inner(
         }
     }
 
-    let run = match entry {
+    let mut run = match entry {
         Entry::Main => emit::Run::Main(copied.first().copied()),
         Entry::Tests(tests) => emit::Run::Tests(
             tests
@@ -479,6 +268,19 @@ fn compile_for_platform_inner(
         return Err(internal("monomorphisation", errors));
     }
     let mut lir = emela_lir::from_core(mono).map_err(|errors| internal("from_core", errors))?;
+    let flow_reach = emela_lir::analysis::reach::Reachability::walk(&lir, &run.roots());
+    let policy_errors = emela_lir::runtime::validate_capabilities_and_scheduler(
+        &lir,
+        &flow_reach,
+        &runtime,
+        !trust_internal_rt_externals,
+    );
+    if !policy_errors.is_empty() {
+        return Err(policy_errors
+            .into_iter()
+            .map(|e| AsmError::new(AsmErrorKind::Unsupported, e.message))
+            .collect());
+    }
     let mut effective_options = lir_options;
     if optimize {
         effective_options.rules.scalar_inline = true;
@@ -489,7 +291,7 @@ fn compile_for_platform_inner(
         emela_lir::opt::scalarize_record_calls(&mut lir);
     }
     // Always run Perceus drop specialisation (and constructor reuse when optimizing) AFTER
-    // `scalarize_record_calls` compacts statements so `drop_kinds` and `reuse` IDs are final!
+    // `scalarize_record_calls` compacts statements so `drop_kinds` and `reuse` IDs are final.
     let _ = emela_lir::opt::drop_spec::run(&mut lir);
     if optimize {
         let _ = emela_lir::opt::reuse::run(&mut lir);
@@ -498,6 +300,26 @@ fn compile_for_platform_inner(
         && let Err(errors) = emela_lir::verify(&lir)
     {
         return Err(internal("the Heap IR verifier", errors));
+    }
+    let mut heap_reach = emela_lir::analysis::reach::Reachability::walk(&lir, &run.roots());
+    if runtime.demand.prune_unreachable_fns {
+        let roots = run.roots();
+        let pruned = emela_lir::analysis::reach::prune_functions(&mut lir, &roots, &heap_reach);
+        run.set_roots(&pruned.roots);
+        if cfg!(debug_assertions)
+            && let Err(errors) = emela_lir::verify(&lir)
+        {
+            return Err(internal("the Heap IR verifier", errors));
+        }
+        heap_reach = emela_lir::analysis::reach::Reachability::walk(&lir, &run.roots());
+    }
+    let alloc_errors =
+        emela_lir::runtime::validate_no_heap(&lir, &heap_reach, &runtime, false, |_| false);
+    if !alloc_errors.is_empty() {
+        return Err(alloc_errors
+            .into_iter()
+            .map(|e| AsmError::new(AsmErrorKind::Unsupported, e.message))
+            .collect());
     }
     if trust_internal_rt_externals {
         for (_, f) in lir.functions.iter_mut() {
@@ -510,66 +332,16 @@ fn compile_for_platform_inner(
             }
         }
     }
-    if let Some(rt_f) = runtimes.float_to_string {
-        splice_runtime_for_builtins(
-            &mut lir,
-            rt_f,
-            &[(Builtin::FloatToString, "float_to_string")],
-            &[],
-        )?;
-    }
-    if let Some(rt_s) = runtimes.string {
-        splice_runtime_for_builtins(
-            &mut lir,
-            rt_s,
-            &[
-                (Builtin::StringLength, "string_length"),
-                (Builtin::StringContains, "string_contains"),
-                (Builtin::StringStartsWith, "string_starts_with"),
-                (Builtin::StringEndsWith, "string_ends_with"),
-                (Builtin::StringTrim, "string_trim"),
-                (Builtin::StringAsciiLower, "string_ascii_lower"),
-                (Builtin::StringAsciiUpper, "string_ascii_upper"),
-            ],
-            &[
-                (
-                    emela_lir::PrimOp::Eq,
-                    emela_lir::PrimTy::String,
-                    "string_eq",
-                ),
-                (
-                    emela_lir::PrimOp::Ne,
-                    emela_lir::PrimTy::String,
-                    "string_ne",
-                ),
-                (
-                    emela_lir::PrimOp::Lt,
-                    emela_lir::PrimTy::String,
-                    "string_lt",
-                ),
-                (
-                    emela_lir::PrimOp::Le,
-                    emela_lir::PrimTy::String,
-                    "string_le",
-                ),
-                (
-                    emela_lir::PrimOp::Gt,
-                    emela_lir::PrimTy::String,
-                    "string_gt",
-                ),
-                (
-                    emela_lir::PrimOp::Ge,
-                    emela_lir::PrimTy::String,
-                    "string_ge",
-                ),
-            ],
-        )?;
-    }
 
     match platform {
-        Platform::MacOsArm64 | Platform::LinuxAarch64 => emit::emit_aarch64(&lir, &run, platform),
+        Platform::MacOsArm64 | Platform::LinuxAarch64 => {
+            emit::emit_aarch64(&lir, &run, platform, leak_check, runtime)
+        }
         Platform::LinuxX86_64 | Platform::WindowsX86_64 => {
-            emit::x86_64::emit_x86_64(&lir, &run, platform)
+            emit::x86_64::emit_x86_64(&lir, &run, platform, leak_check, runtime)
+        }
+        Platform::Stm32G473Rc | Platform::CortexM4Qemu | Platform::Stm32G473RcObj => {
+            emit::thumb2::emit_thumb2(&lir, &run, platform, runtime)
         }
     }
 }

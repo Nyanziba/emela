@@ -52,6 +52,7 @@ ROOT = Path(__file__).resolve().parent.parent
 CRATE_DIR = ROOT / "crates" / "emela-codegen-wasm"
 DATA_DIR = CRATE_DIR / "data" / "unicode" / VERSION
 OUTPUT = CRATE_DIR / "src" / "emit" / "runtime" / "text" / "unicode_tables.rs"
+ASM_OUTPUT = ROOT / "crates" / "emela-codegen-asm" / "src" / "unicode_tables.rs"
 C_OUTPUT = ROOT / "crates" / "emela-codegen-c" / "src" / "emela_unicode_tables.c"
 
 
@@ -193,15 +194,15 @@ def incb_ranges(data_dir):
     return merge(ranges, "Indic_Conjunct_Break")
 
 
-def emit_table(name, ranges, doc, class_name):
-    out = [f"/// {doc}", f"pub(super) const {name}: &[(u32, u32, u8)] = &["]
+def emit_table(name, ranges, doc, class_name, vis="pub(super)"):
+    out = [f"/// {doc}", f"{vis} const {name}: &[(u32, u32, u8)] = &["]
     for first, last, cls in ranges:
         out.append(f"    (0x{first:04X}, 0x{last:04X}, {class_name(cls)}),")
     out.append("];")
     return "\n".join(out)
 
 
-def render(gcb, pictographic, incb):
+def render(gcb, pictographic, incb, vis="pub(super)"):
     out = [
         f"//! Unicode {VERSION} property tables for grapheme cluster segmentation (UAX #29). **Do not edit.**",
         "//!",
@@ -214,11 +215,11 @@ def render(gcb, pictographic, incb):
         "// The classes of `Grapheme_Cluster_Break` (UAX #29), numbered as the runtime expects.",
     ]
     for cls, (_, name) in enumerate(GCB_CLASSES[1:], 1):
-        out.append(f"pub(super) const {name}: u8 = {cls};")
+        out.append(f"{vis} const {name}: u8 = {cls};")
     out.append("")
     out.append("// The classes of `Indic_Conjunct_Break` (UAX #29 GB9c).")
     for cls, (_, name) in enumerate(INCB_CLASSES[1:], 1):
-        out.append(f"pub(super) const {name}: u8 = {cls};")
+        out.append(f"{vis} const {name}: u8 = {cls};")
     out.append("")
     out.append(
         emit_table(
@@ -226,6 +227,7 @@ def render(gcb, pictographic, incb):
             gcb,
             "`Grapheme_Cluster_Break`, without `Other` and `LV`/`LVT`.",
             lambda cls: GCB_CLASSES[cls][1],
+            vis=vis,
         )
     )
     out.append("")
@@ -235,6 +237,7 @@ def render(gcb, pictographic, incb):
             pictographic,
             "`Extended_Pictographic` from `emoji-data.txt` (GB11). The class is always 1.",
             lambda _cls: "1",
+            vis=vis,
         )
     )
     out.append("")
@@ -244,6 +247,7 @@ def render(gcb, pictographic, incb):
             incb,
             "`Indic_Conjunct_Break` from the InCB extract of `DerivedCoreProperties.txt` (GB9c).",
             lambda cls: INCB_CLASSES[cls][1],
+            vis=vis,
         )
     )
     return "\n".join(out) + "\n"
@@ -325,6 +329,7 @@ def generate():
     incb = incb_ranges(DATA_DIR)
     return [
         (OUTPUT, render(gcb, pictographic, incb)),
+        (ASM_OUTPUT, render(gcb, pictographic, incb, vis="pub(crate)")),
         (C_OUTPUT, render_c(gcb, pictographic, incb)),
     ]
 

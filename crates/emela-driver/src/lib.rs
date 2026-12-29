@@ -24,7 +24,7 @@ mod source;
 mod target;
 mod version;
 
-pub use backend::asm::{CoreAsm, asm_runtimes};
+pub use backend::asm::CoreAsm;
 pub use backend::c::{
     C_ENTRY_FILE, C_EXECUTABLE, CC_ARGS_ENV, CC_ENV, CoreC, build_executable, cc_command,
     run_native,
@@ -60,6 +60,11 @@ pub use check::program::TypedProgram;
 pub use check::test_fns::{TEST_ANNOTATION, TestDef, TestFn, collect_tests, is_test_fn};
 pub use command::new::{NewFile, NewPome, new};
 pub use diagnostic::render::{render, render_one, summary};
+pub use emela_lir::runtime::{
+    AllocatorPolicy, CapabilityLayer, CoreRuntimeLayer, DemandLayer, FIXED_POOL_DEFAULT_BYTES,
+    FIXED_POOL_MIN_BYTES, HostCapability, PlatformSubstrate, RuntimeConfig, RuntimeOverrides,
+    RuntimeProfile, RuntimeTarget, SchedulerPolicy,
+};
 pub use ide::nav::{
     DocumentSymbol, NavTarget, RenameError, SymbolKind, WorkspaceSymbol, document_symbols,
     workspace_symbols,
@@ -76,8 +81,8 @@ pub use pipeline::{
 pub use project::pome::project_dependencies;
 pub use project::{
     ASM_OUT_DIR, DOC_OUT_DIR, Dependencies, DependencyPome, DependencyRef, ENTRY_FILE, Input,
-    JS_OUT_DIR, NATIVE_OUT_DIR, SOURCE_DIR, TEST_DIR, WASM_OUT_DIR, enclosing_project_target,
-    project_target,
+    JS_OUT_DIR, NATIVE_OUT_DIR, ProjectRuntime, SOURCE_DIR, TEST_DIR, WASM_OUT_DIR,
+    enclosing_project_target, project_runtime, project_target,
 };
 pub use run::{
     DEFECT_EXIT_CODE, DEFECT_NAME, ERROR_EXIT_CODE, FAIL_KEY, INTERRUPTED_EXIT_CODE, Output,

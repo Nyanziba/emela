@@ -10,7 +10,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use emela_driver::{
-    Analysis, CoreAsm, CoreJs, Input, Lower, OsFs, Output, RunOptions, RunOutput, Target, build,
+    Analysis, CoreAsm, CoreJs, Input, Lower, OsFs, Output, RunOptions, RunOutput, Severity, Target,
     run,
 };
 use proptest::prelude::*;
@@ -36,6 +36,11 @@ fn require_node_host() -> Option<PathBuf> {
         .is_ok_and(|o| o.status.success());
     if ok {
         Some(host)
+    } else if std::env::var_os("EMELA_ASM_REQUIRE_NODE").is_some() {
+        panic!(
+            "EMELA_ASM_REQUIRE_NODE is set, but JS oracle `{}` is not available",
+            host.display()
+        );
     } else {
         eprintln!(
             "skipping asm_parity: JS oracle `{}` is not installed",
@@ -78,74 +83,17 @@ fn run_source(
             |_, _| {},
         ),
         Target::Asm => {
-            let docker_target = if std::env::var_os("EMELA_ASM_DOCKER_ARM64").is_some() {
-                Some((
-                    emela_codegen_asm::platform::Platform::LinuxAarch64,
-                    "linux/arm64",
-                ))
-            } else if std::env::var_os("EMELA_ASM_DOCKER_X64").is_some() {
-                Some((
-                    emela_codegen_asm::platform::Platform::LinuxX86_64,
-                    "linux/amd64",
-                ))
-            } else {
-                None
-            };
-            if let Some((docker_plat, docker_arch)) = docker_target {
-                let mut backend = CoreAsm::default()
-                    .with_optimize(optimize)
-                    .with_platform(docker_plat);
-                let (analysis, entry) =
-                    build(&OsFs, &input, &mut frontend, &mut backend, &options.out_dir);
-                let output = if !analysis.has_errors()
-                    && let Some(exe) = entry
-                {
-                    let mount = format!("{}:/work:ro", options.out_dir.display());
-                    let bin_name = exe.file_name().expect("bin name").to_string_lossy();
-                    let out = Command::new("docker")
-                        .args([
-                            "run",
-                            "--rm",
-                            "--platform",
-                            docker_arch,
-                            "-v",
-                            &mount,
-                            "alpine:latest",
-                            &format!("/work/{bin_name}"),
-                        ])
-                        .output()
-                        .unwrap_or_else(|e| panic!("run docker {docker_arch}: {e}"));
-                    let code = out.status.code().unwrap_or_else(|| {
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::process::ExitStatusExt;
-                            out.status.signal().map_or(-1, |s| 128 + s)
-                        }
-                        #[cfg(not(unix))]
-                        {
-                            -1
-                        }
-                    });
-                    Some(RunOutput {
-                        code,
-                        stdout: out.stdout,
-                        stderr: out.stderr,
-                    })
-                } else {
-                    None
-                };
-                (analysis, output)
-            } else {
-                let mut backend = CoreAsm::default().with_optimize(optimize);
-                run(
-                    &OsFs,
-                    &input,
-                    &mut frontend,
-                    &mut backend,
-                    &options,
-                    |_, _| {},
-                )
-            }
+            let mut backend = CoreAsm::default()
+                .with_optimize(optimize)
+                .with_leak_check(true);
+            run(
+                &OsFs,
+                &input,
+                &mut frontend,
+                &mut backend,
+                &options,
+                |_, _| {},
+            )
         }
         Target::Native | Target::Wasm => unreachable!("asm_parity only runs js and asm"),
     };
@@ -648,74 +596,6 @@ fn main() {
 }
 
 #[test]
-fn parity_array_set_inplace_and_cow_aliasing() {
-    assert_parity(
-        "array_set_inplace_and_cow",
-        r#"
-import Std.Array.{Array}
-
-fn fill_linear(a: Array[Int], i: Int, n: Int) -> Array[Int] {
-  if i >= n {
-    a
-  } else {
-    fill_linear(Array.set(a, i, i * 3 + 1), i + 1, n)
-  }
-}
-
-fn main() {
-  # 1. Linear rc==1 in-place fill
-  a1 = fill_linear(Array.repeat(0, 8), 0, 8)
-  _ = dbg(Array.get(a1, 0).or(-1))
-  _ = dbg(Array.get(a1, 7).or(-1))
-
-  # 2. Direct sharing (rc > 1): mutating b must not corrupt a1
-  b1 = Array.set(a1, 0, 999)
-  _ = dbg(Array.get(a1, 0).or(-1))
-  _ = dbg(Array.get(b1, 0).or(-1))
-
-  # 3. Escaping into Option, Tuple, List, Closure (sticky-shared pinning)
-  base = Array.from_list([10, 20, 30])
-  wrapped = Some(base)
-  pair = (base, 1)
-  lst = [base]
-  getter = || Array.get(base, 1).or(-1)
-  m1 = wrapped match {
-    None -> base
-    Some(x) -> Array.set(x, 1, 777)
-  }
-  (p_arr, _) = pair
-  m2 = Array.set(p_arr, 0, 555)
-  _ = dbg(Array.get(base, 0).or(-1))
-  _ = dbg(Array.get(base, 1).or(-1))
-  _ = dbg(Array.get(m1, 1).or(-1))
-  _ = dbg(Array.get(m2, 0).or(-1))
-  _ = dbg(getter())
-  _ = dbg(List.length(lst))
-
-  # 4. Linear accumulator inside Array.fold
-  idxs = Array.from_list([0, 1, 2, 1, 0, 2, 2])
-  hist = Array.fold(idxs, Array.repeat(0, 3), |acc, k| {
-    cur = Array.get(acc, k).or(0)
-    Array.set(acc, k, cur + 1)
-  })
-  _ = dbg(Array.get(hist, 0).or(-1))
-  _ = dbg(Array.get(hist, 1).or(-1))
-  _ = dbg(Array.get(hist, 2).or(-1))
-
-  # 5. Nested Array[Array[Int]] created via Array.repeat
-  nested = Array.repeat(Array.from_list([1, 2]), 3)
-  inner0 = Array.get(nested, 0).or(Array.from_list([]))
-  inner0_mod = Array.set(inner0, 0, 42)
-  inner1 = Array.get(nested, 1).or(Array.from_list([]))
-  _ = dbg(Array.get(inner0_mod, 0).or(-1))
-  _ = dbg(Array.get(inner1, 0).or(-1))
-}
-"#,
-        &[],
-    );
-}
-
-#[test]
 fn parity_enums_records_recursive_trees_lists_and_closures() {
     assert_parity(
         "enums_records_and_trees",
@@ -883,6 +763,515 @@ fn main() {
     );
 }
 
+#[test]
+fn parity_string_length_graphemes() {
+    // Use explicit Unicode escapes so editors never NFC-normalize decomposing sequences.
+    assert_parity(
+        "string_length_graphemes",
+        r#"
+fn pick_piece(i: Int) -> String {
+  if i == 0 {
+    "e"
+  } else if i == 1 {
+    "\u{301}"
+  } else if i == 2 {
+    "\u{1f469}"
+  } else if i == 3 {
+    "\u{200d}"
+  } else if i == 4 {
+    "\u{1f527}"
+  } else if i == 5 {
+    "\r"
+  } else {
+    "\n"
+  }
+}
+
+fn build_dynamic(start: Int, count: Int) -> String {
+  loop go(i: 0, acc: "") {
+    if i >= count {
+      acc
+    } else {
+      go(i + 1, String.append(acc, pick_piece(start + i)))
+    }
+  }
+}
+
+fn measure(s: String) -> Int {
+  _ = dbg(String.byte_size(s))
+  String.length(s)
+}
+
+fn check_case(s: String, expected_len: Int, expected_bytes: Int) -> Int {
+  got_len = String.length(s)
+  got_bytes = String.byte_size(s)
+  if got_len == expected_len && got_bytes == expected_bytes {
+    1
+  } else {
+    _ = dbg(got_len)
+    _ = dbg(got_bytes)
+    0
+  }
+}
+
+fn main() {
+  # Section 5 M2 normative table (length and byte_size)
+  samples = [
+    "",
+    "hello",
+    "\r\n",
+    "e\u{301}",
+    "\u{e9}",
+    "\u{65e5}\u{672c}\u{8a9e}",
+    "\u{1f469}\u{200d}\u{1f527}",
+    "\u{1f1ef}\u{1f1f5}\u{1f1fa}\u{1f1f8}",
+    "A\u{0}B",
+    # Hangul L/V/T/LV/LVT (GB6, GB7, GB8)
+    "\u{1100}\u{1161}\u{11a8}",
+    "\u{ac00}\u{11a8}",
+    "\u{ac01}\u{11a8}",
+    "\u{ac00}\u{ac00}",
+    # Indic GB9c
+    "\u{0915}\u{094d}\u{0937}",
+    "\u{0915}\u{094d}\u{200d}\u{0937}",
+    "\u{0915}\u{094d}\u{0937}\u{0924}\u{094d}\u{0930}\u{093f}\u{092f}",
+    # ASCII fast-path edges and control characters (GB3, GB4, GB5)
+    "abc\u{301}",
+    "\r\n\r\n",
+    "\r\r",
+    "\ra",
+    "\u{0}\u{301}",
+    # ZWJ, Extend, SpacingMark, Prepend, Regional Indicator odd/even runs
+    "\u{1f3f3}\u{fe0f}\u{200d}\u{1f308}",
+    "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\u{200d}\u{1f466}",
+    "\u{1f1ef}\u{1f1f5}\u{1f1fa}\u{1f1f8}\u{1f1eb}\u{1f1f7}",
+    "\u{1f1ef}\u{1f1f5}\u{1f1fa}",
+    "\u{1f1e6}",
+    "\u{600}a",
+    "a\u{0903}",
+  ]
+  _ = dbg(List.fold(samples, 0, |acc, s| acc * 10 + String.length(s)))
+  _ = dbg(List.fold(samples, 0, |acc, s| acc + String.byte_size(s)))
+
+  # Explicit per-case assertions matching the section 5 M2 table
+  ok = check_case("", 0, 0)
+    + check_case("hello", 5, 5)
+    + check_case("\r\n", 1, 2)
+    + check_case("e\u{301}", 1, 3)
+    + check_case("\u{e9}", 1, 2)
+    + check_case("\u{65e5}\u{672c}\u{8a9e}", 3, 9)
+    + check_case("\u{1f469}\u{200d}\u{1f527}", 1, 11)
+    + check_case("\u{1f1ef}\u{1f1f5}\u{1f1fa}\u{1f1f8}", 2, 16)
+    + check_case("A\u{0}B", 3, 3)
+  _ = dbg(ok)
+
+  # Runtime-constructed dynamic strings inside the same binary (defeats constant folding).
+  # Note: Std.Process.Args requires effects/handlers (M7), so dynamic inputs are built via loop/append/join.
+  dyn_decomposed = build_dynamic(0, 2)
+  dyn_zwj = build_dynamic(2, 3)
+  dyn_crlf = build_dynamic(5, 2)
+  dyn_joined = String.join(["A", "\u{0}", "B"], "")
+  dyn_mixed = String.append(dyn_decomposed, dyn_zwj)
+  _ = dbg(measure(dyn_decomposed))
+  _ = dbg(measure(dyn_zwj))
+  _ = dbg(measure(dyn_crlf))
+  _ = dbg(measure(dyn_joined))
+  _ = dbg(measure(dyn_mixed))
+}
+"#,
+        &[],
+    );
+}
+
+#[test]
+fn parity_string_chars_and_empty_split() {
+    assert_parity(
+        "string_chars_and_empty_split",
+        r#"
+fn pick_piece(i: Int) -> String {
+  if i == 0 {
+    "e"
+  } else if i == 1 {
+    "\u{301}"
+  } else if i == 2 {
+    "\u{1f469}"
+  } else if i == 3 {
+    "\u{200d}"
+  } else if i == 4 {
+    "\u{1f527}"
+  } else if i == 5 {
+    "\u{0}"
+  } else {
+    "B"
+  }
+}
+
+fn build_dynamic(start: Int, count: Int) -> String {
+  loop go(i: 0, acc: "") {
+    if i >= count {
+      acc
+    } else {
+      go(i + 1, String.append(acc, pick_piece(start + i)))
+    }
+  }
+}
+
+fn check_roundtrip(s: String) -> Int {
+  cs = String.chars(s)
+  sp = String.split(s, "")
+  rebuilt = String.join(cs, "")
+  same_text = if rebuilt == s { 1 } else { 0 }
+  same_bytes = if String.byte_size(rebuilt) == String.byte_size(s) { 1 } else { 0 }
+  same_split = if String.join(cs, "|") == String.join(sp, "|") { 1 } else { 0 }
+  same_len = if List.length(cs) == String.length(s) { 1 } else { 0 }
+  same_text + same_bytes + same_split + same_len
+}
+
+fn main() {
+  samples = [
+    "",
+    "hello",
+    "\r\n",
+    "e\u{301}",
+    "\u{e9}",
+    "\u{65e5}\u{672c}\u{8a9e}",
+    "\u{1f469}\u{200d}\u{1f527}",
+    "\u{1f1ef}\u{1f1f5}\u{1f1fa}\u{1f1f8}",
+    "A\u{0}B",
+    # Hangul L/V/T/LV/LVT
+    "\u{1100}\u{1161}\u{11a8}",
+    "\u{ac00}\u{11a8}",
+    "\u{ac01}\u{11a8}",
+    "\u{ac00}\u{ac00}",
+    # Indic GB9c
+    "\u{0915}\u{094d}\u{0937}",
+    "\u{0915}\u{094d}\u{200d}\u{0937}",
+  ]
+  _ = dbg(List.length(String.chars("")))
+  _ = dbg(List.length(String.split("", "")))
+  _ = dbg(List.fold(samples, 0, |acc, s| acc + check_roundtrip(s)))
+  _ = dbg(String.join(String.chars("e\u{301}\u{1f469}\u{200d}\u{1f527}\u{1f1ef}\u{1f1f5}"), "|"))
+  _ = dbg(String.join(String.split("A\u{0}B\r\n", ""), "|"))
+
+  # Dynamic runtime-constructed strings inside the same binary
+  d1 = build_dynamic(0, 5)
+  d2 = String.join(["A", build_dynamic(5, 2)], "")
+  _ = dbg(check_roundtrip(d1))
+  _ = dbg(check_roundtrip(d2))
+  _ = dbg(String.join(String.chars(d1), "|"))
+  _ = dbg(String.byte_size(String.join(String.split(d2, ""), "")))
+}
+"#,
+        &[],
+    );
+}
+
+#[test]
+fn parity_string_search_split_trim_ascii_codepoints_and_cmp() {
+    assert_parity(
+        "string_search_split_trim_ascii_codepoints_and_cmp",
+        r##"
+fn b2i(b: Bool) -> Int { if b { 1 } else { 0 } }
+
+# Leaf-shaped helper using PrimTy::String comparisons (regression-tests fn_has_calls).
+fn cmp_leaf(a: String, b: String) -> Int {
+  b2i(a == b) * 1
+    + b2i(a != b) * 2
+    + b2i(a < b) * 4
+    + b2i(a <= b) * 8
+    + b2i(a > b) * 16
+    + b2i(a >= b) * 32
+}
+
+fn check_split(s: String, sep: String) -> Int {
+  parts = String.split(s, sep)
+  rejoined = String.join(parts, sep)
+  ok_rt = if rejoined == s { 1 } else { 0 }
+  ok_bs = if String.byte_size(rejoined) == String.byte_size(s) { 1 } else { 0 }
+  _ = dbg(List.length(parts))
+  ok_rt + ok_bs
+}
+
+fn opt_bytes(o: Option[String]) -> Int {
+  o match {
+    Some(s) -> String.byte_size(s)
+    None -> -1
+  }
+}
+
+fn opt_cp_eq(cp: Int) -> Int {
+  String.from_code_point(cp) match {
+    Some(s) -> String.code_points(s) match {
+      [got] -> if got == cp { 1 } else { 0 }
+      _ -> 0
+    }
+    None -> 0
+  }
+}
+
+fn main() {
+  # Search: contains, starts_with, ends_with (code point sequences, no NFC, internal NUL)
+  _ = dbg(b2i(String.contains("", "")))
+  _ = dbg(b2i(String.contains("abc", "")))
+  _ = dbg(b2i(String.contains("", "a")))
+  _ = dbg(b2i(String.contains("abc", "abcd")))
+  _ = dbg(b2i(String.contains("e\u{301}", "e")))
+  _ = dbg(b2i(String.contains("e\u{301}", "\u{301}")))
+  _ = dbg(b2i(String.contains("\u{e9}", "e\u{301}")))
+  _ = dbg(b2i(String.contains("A\u{0}B", "\u{0}B")))
+  _ = dbg(b2i(String.starts_with("e\u{301}", "e")))
+  _ = dbg(b2i(String.starts_with("e\u{301}", "\u{301}")))
+  _ = dbg(b2i(String.starts_with("", "")))
+  _ = dbg(b2i(String.starts_with("a", "ab")))
+  _ = dbg(b2i(String.ends_with("e\u{301}", "\u{301}")))
+  _ = dbg(b2i(String.ends_with("e\u{301}", "e")))
+  _ = dbg(b2i(String.ends_with("A\u{0}B", "\u{0}B")))
+  _ = dbg(b2i(String.ends_with("a", "ba")))
+
+  # Non-empty split + round-trip
+  _ = dbg(check_split("", ","))
+  _ = dbg(check_split(",", ","))
+  _ = dbg(check_split("a,,b", ","))
+  _ = dbg(check_split("a,b,", ","))
+  _ = dbg(check_split("e\u{301}x", "\u{301}"))
+  _ = dbg(check_split("A\u{0}B\u{0}", "\u{0}"))
+  _ = dbg(String.join(String.split("a,b,,c,", ","), "|"))
+  _ = dbg(String.join(String.split("e\u{301}x", "\u{301}"), "|"))
+
+  # Trim: all 25 Unicode White_Space scalars on both ends; keep U+FEFF and U+200B
+  ws = "\u{9}\u{a}\u{b}\u{c}\u{d} \u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}"
+  _ = dbg(String.byte_size(String.trim(ws)))
+  _ = dbg(String.byte_size(String.trim("")))
+  _ = dbg(String.trim(String.join([ws, "hi \u{0} mid", ws], "")))
+  _ = dbg(String.byte_size(String.trim(String.join([ws, "\u{feff}", ws], ""))))
+  _ = dbg(String.byte_size(String.trim(String.join([ws, "\u{200b}", ws], ""))))
+  _ = dbg(b2i(String.trim("\u{feff}ok\u{200b}") == "\u{feff}ok\u{200b}"))
+
+  # ASCII case conversion (boundaries, non-ASCII untouched, internal NUL untouched, immutability)
+  orig = "@AZ[`az{\u{c9}\u{e9}\u{3a9}\u{65e5}\u{1f469}\u{200d}\u{1f527}\u{0}A"
+  lo = String.to_ascii_lowercase(orig)
+  up = String.to_ascii_uppercase(orig)
+  _ = dbg(lo)
+  _ = dbg(up)
+  _ = dbg(b2i(orig == "@AZ[`az{\u{c9}\u{e9}\u{3a9}\u{65e5}\u{1f469}\u{200d}\u{1f527}\u{0}A"))
+  _ = dbg(String.byte_size(lo))
+  _ = dbg(String.byte_size(up))
+
+  # Code points and from_code_point boundaries + invalid inputs
+  cps = [0, 0x7f, 0x80, 0x7ff, 0x800, 0xd7ff, 0xe000, 0xffff, 0x10000, 0x10ffff]
+  _ = dbg(List.fold(cps, 0, |acc, c| acc + opt_cp_eq(c)))
+  _ = dbg(opt_bytes(String.from_code_point(0)))
+  _ = dbg(opt_bytes(String.from_code_point(0x7f)))
+  _ = dbg(opt_bytes(String.from_code_point(0x80)))
+  _ = dbg(opt_bytes(String.from_code_point(0x800)))
+  _ = dbg(opt_bytes(String.from_code_point(0x10ffff)))
+  _ = dbg(opt_bytes(String.from_code_point(-1)))
+  _ = dbg(opt_bytes(String.from_code_point(0xd800)))
+  _ = dbg(opt_bytes(String.from_code_point(0xdfff)))
+  _ = dbg(opt_bytes(String.from_code_point(0x110000)))
+  _ = dbg(List.fold(String.code_points("A\u{0}\u{e9}\u{3042}\u{1f600}"), 0, |acc, c| acc * 31 + c))
+
+  # String comparisons (empty, equal, prefix, internal NUL, no NFC, UTF-8 scalar order)
+  _ = dbg(cmp_leaf("", ""))
+  _ = dbg(cmp_leaf("abc", "abc"))
+  _ = dbg(cmp_leaf("ab", "abc"))
+  _ = dbg(cmp_leaf("abc", "ab"))
+  _ = dbg(cmp_leaf("a\u{0}a", "a\u{0}b"))
+  _ = dbg(cmp_leaf("e\u{301}", "\u{e9}"))
+  _ = dbg(cmp_leaf("a", "\u{e9}"))
+  _ = dbg(cmp_leaf("\u{e9}", "\u{3042}"))
+  _ = dbg(cmp_leaf("\u{3042}", "\u{1f600}"))
+
+  # ShowString escaping parity (`"`, `\`, `#{`, `#`, `\n`, `\t`, `\r`, control bytes)
+  _ = dbg("\"\\\#{x}#x\n\t\r\u{0}\u{b}\u{1f}\u{7f}")
+  _ = dbg("#")
+}
+"##,
+        &[],
+    );
+}
+
+#[test]
+fn parity_float_to_string_and_dbg() {
+    assert_parity(
+        "float_to_string_and_dbg",
+        r##"
+fn f(x: Float) -> Float { x }
+fn show(x: Float) -> String { Float.to_string(f(x)) }
+
+fn main() {
+  _ = dbg(f(0.0))
+  _ = dbg(f(-0.0))
+  _ = dbg(f(1.0))
+  _ = dbg(f(-1.0))
+  _ = dbg(f(1.25))
+  _ = dbg(f(0.1))
+  _ = dbg(f(0.2))
+  _ = dbg(f(0.1) + f(0.2))
+  _ = dbg(f(0.3))
+  _ = dbg(f(0.0) / f(0.0))
+  _ = dbg(f(1.0) / f(0.0))
+  _ = dbg(f(-1.0) / f(0.0))
+  _ = dbg(f(5.0e-324))
+  _ = dbg(f(2.225073858507201e-308))
+  _ = dbg(f(2.2250738585072014e-308))
+  _ = dbg(f(1.7976931348623157e+308))
+  _ = dbg(f(-1.7976931348623157e+308))
+  _ = dbg(f(1.0e-6))
+  _ = dbg(f(1.0e-7))
+  _ = dbg(f(9.999999999999999e-7))
+  _ = dbg(f(1.0e20))
+  _ = dbg(f(1.0e21))
+  _ = dbg(f(999999999999999900000.0))
+  _ = dbg(f(1.0e-100))
+  _ = dbg(f(1.0e100))
+  _ = dbg(f(1234567890123456.0))
+  _ = dbg(show(1.25))
+  _ = dbg("#{f(0.1)}|#{f(-0.0)}|#{f(1.0e21)}|#{f(1.0e-7)}|#{f(5.0e-324)}")
+}
+"##,
+        &[],
+    );
+}
+
+#[test]
+fn parity_perceus_rc_ownership_cow_and_deep_drop() {
+    assert_parity(
+        "perceus_rc_ownership",
+        r##"
+import Std.Array.{Array}
+
+enum Boxed {
+  Empty
+  Pair(String, List[String])
+}
+
+enum Tree {
+  Leaf(Int)
+  Node(String, Tree, Tree)
+}
+
+fn mk_str_list(n: Int) -> List[String] {
+  loop go(i: 0, acc: []) {
+    if i >= n { acc } else { go(i + 1, ["item-#{i}", ..acc]) }
+  }
+}
+
+fn build_str_tree(depth: Int, seed: Int) -> Tree {
+  if depth <= 0 {
+    Leaf(seed)
+  } else {
+    ns = seed * 1664525 + 1013904223
+    Node("n", build_str_tree(depth - 1, ns), build_str_tree(depth - 1, ns + 1))
+  }
+}
+
+fn sum_str_tree(t: Tree) -> Int {
+  t match {
+    Leaf(v) -> v
+    Node(s, l, r) -> String.byte_size(s) + sum_str_tree(l) + sum_str_tree(r)
+  }
+}
+
+fn mk_ints(n: Int) -> List[Int] {
+  loop go(i: 0, acc: []) {
+    if i >= n { acc } else { go(i + 1, [i % 97, ..acc]) }
+  }
+}
+
+fn make_adder(prefix: String, tag: Int) -> fn(Int) -> String {
+  |x| "#{prefix}:#{tag + x}"
+}
+
+fn early_branch(flag: Bool, s: String) -> String {
+  b = Pair(s, [s, "tail"])
+  if flag {
+    b match {
+      Empty -> "empty"
+      Pair(h, xs) -> String.join([h, ..xs], ",")
+    }
+  } else {
+    "skipped"
+  }
+}
+
+fn cow_and_unique_array_ops() -> Int {
+  # Unique in-place Array.set over 10,000 updates on Array[String].
+  base = Array.from_list(["a", "b", "c", "d"])
+  updated = loop go(i: 0, arr: base) {
+    if i >= 10000 {
+      arr
+    } else {
+      go(i + 1, Array.set(arr, i % 4, "v#{i % 13}"))
+    }
+  }
+  # Self-aliasing unique update: a[0] = a[0] must dup before drop!
+  aliased = Array.set(updated, 0, Array.get(updated, 0).or("none"))
+
+  # Shared COW Array.set: original must remain unchanged.
+  shared_a = Array.from_list(["x", "y", "z"])
+  shared_b = Array.set(shared_a, 1, "CHANGED")
+  cow_ok = if Array.get(shared_a, 1).or("") == "y" && Array.get(shared_b, 1).or("") == "CHANGED" {
+    1
+  } else {
+    0
+  }
+
+  # All Array builtins on Array[String] and Array[Int] (incl. ArrayMapRange fusion under --opt).
+  sl = Array.slice(shared_b, 0, 2)
+  cc = Array.concat([sl, Array.from_list(["w"])])
+  lst = Array.to_list(cc)
+  mr_s = Array.from_list(List.map(List.range(0, 4), |i| "m#{i}"))
+  mr_i = Array.from_list(List.map(List.range(0, 5), |i| i * 3))
+  ai = Array.concat([Array.from_list([10, 20]), Array.slice(mr_i, 1, 4)])
+
+  # Huge (> 1 MiB) Array[Int] exercising bin=63 OS map/unmap (plus cons-builder fusion under --opt).
+  huge_sum = loop iter(k: 0, acc: 0) {
+    if k >= 3 {
+      acc
+    } else {
+      big = Array.from_list(mk_ints(200000))
+      iter(k + 1, acc + Array.size(big) + Array.get(big, 199999).or(0))
+    }
+  }
+
+  String.byte_size(String.join(lst, "|"))
+    + String.byte_size(Array.get(aliased, 0).or(""))
+    + String.byte_size(Array.get(mr_s, 3).or(""))
+    + Array.size(ai)
+    + cow_ok
+    + huge_sum
+}
+
+fn main() {
+  # Closures capturing String + Int
+  f = make_adder("hi", 10)
+  _ = dbg(f(5))
+  _ = dbg(early_branch(True, "ok"))
+  _ = dbg(early_branch(False, "drop"))
+
+  # Deep iterative drop of 100,000-element List[String]
+  big_list = mk_str_list(100000)
+  _ = dbg(List.length(big_list))
+
+  # Repeated depth-14 Tree build + drop (16,383 nodes per tree)
+  tree_acc = loop tr(k: 0, acc: 0) {
+    if k >= 4 {
+      acc
+    } else {
+      t = build_str_tree(14, k + 1)
+      tr(k + 1, acc + (sum_str_tree(t) % 1000))
+    }
+  }
+  _ = dbg(tree_acc)
+
+  _ = dbg(cow_and_unique_array_ops())
+}
+"##,
+        &[],
+    );
+}
+
 // ============================================================================
 // Pillar 2B: Strict Bidirectional XFAIL Burndown Ledger
 // ============================================================================
@@ -890,56 +1279,96 @@ fn main() {
 /// Features not yet implemented on `--target asm`.
 ///
 /// Rules enforced by `xfail_ledger_is_strict_and_bidirectional`:
-/// 1. Every snippet MUST compile and run cleanly on `--target js` (proving the test is valid).
-/// 2. Every snippet MUST fail to compile on `--target asm` with an explicit diagnostic
-///    (never silently miscompile or crash!).
-/// 3. If a snippet unexpectedly starts passing on `--target asm`, THIS TEST FAILS so you
-///    must remove it from `XFAIL_CASES` and promote it to the parity suite!
-const XFAIL_CASES: &[(&str, &str)] = &[(
-    "effect_suspend_handler",
-    r#"
-effect Ask {
-  suspend fn ask() -> Int
+/// 1. Every snippet MUST compile and run cleanly on `--target js` and match its expected
+///    exit code, stdout, and stderr verbatim.
+/// 2. Every snippet MUST fail to compile on `--target asm` under BOTH `--opt` and `--no-opt`
+///    with an uncoded `Unsupported` error diagnostic (never parse/type/E5001/internal errors)
+///    matching `expected_asm_diag_substrings`.
+/// 3. If a snippet unexpectedly starts passing on `--target asm` in either optimization mode,
+///    THIS TEST FAILS so you must remove it from `XFAIL_CASES` and promote it to the parity suite!
+#[allow(dead_code)]
+struct XfailCase {
+    name: &'static str,
+    src: &'static str,
+    expected_js_exit: i32,
+    expected_js_stdout: &'static str,
+    expected_js_stderr: &'static str,
+    expected_asm_diag_substrings: &'static [&'static str],
 }
 
-handler AskConst: Ask {
-  suspend fn ask(resume) { resume(41) }
-}
-
-fn ask_plus_one() -> Int uses { Ask } {
-  (use Ask).ask() + 1
-}
-
-fn main() {
-  v = with AskConst {
-    ask_plus_one()
-  }
-  _ = dbg(v)
-}
-"#,
-)];
+const XFAIL_CASES: &[XfailCase] = &[];
 
 #[test]
 fn xfail_ledger_is_strict_and_bidirectional() {
     if require_node_host().is_none() {
         return;
     }
-    for (name, src) in XFAIL_CASES {
-        // 1. Must be valid Emela on the JS oracle.
-        run_source(&format!("xfail_js_{name}"), src, &[], Target::Js, true)
+    for case in XFAIL_CASES {
+        let name = case.name;
+        // 1. Must be valid Emela on the JS oracle and match the expected observable outcome.
+        let js = run_source(&format!("xfail_js_{name}"), case.src, &[], Target::Js, true)
             .unwrap_or_else(|a| panic!("[xfail:{name}] JS oracle failed: {:?}", diag_summary(&a)));
+        let expected_js = (
+            case.expected_js_exit,
+            case.expected_js_stdout.to_owned(),
+            case.expected_js_stderr.to_owned(),
+        );
+        assert_eq!(
+            js, expected_js,
+            "[xfail:{name}] JS oracle outcome drifted from expected value"
+        );
 
-        // 2. Must still fail compilation on `--target asm` (if it starts passing, promote it!).
-        match run_source(&format!("xfail_asm_{name}"), src, &[], Target::Asm, false) {
-            Ok(outcome) => panic!(
-                "[xfail:{name}] UNEXPECTED PASS on --target asm ({outcome:?})! \
-                 Remove `{name}` from XFAIL_CASES and add it to the parity suite."
-            ),
-            Err(analysis) => {
-                assert!(
-                    analysis.has_errors(),
-                    "[xfail:{name}] failed without an error diagnostic"
-                );
+        // 2. Must still fail compilation on `--target asm` under BOTH opt and no-opt with the
+        //    expected unsupported-feature diagnostic (never an unrelated error or silent pass).
+        for optimize in [true, false] {
+            let mode = if optimize { "opt" } else { "no-opt" };
+            match run_source(
+                &format!("xfail_asm_{name}_{mode}"),
+                case.src,
+                &[],
+                Target::Asm,
+                optimize,
+            ) {
+                Ok(outcome) => panic!(
+                    "[xfail:{name}:{mode}] UNEXPECTED PASS on --target asm ({outcome:?})! \
+                     Remove `{name}` from XFAIL_CASES (or narrow it) and promote it to the parity suite."
+                ),
+                Err(analysis) => {
+                    let errors: Vec<_> = analysis
+                        .diagnostics
+                        .iter()
+                        .filter(|d| d.severity == Severity::Error)
+                        .collect();
+                    assert!(
+                        !errors.is_empty(),
+                        "[xfail:{name}:{mode}] failed without an error diagnostic: {:?}",
+                        diag_summary(&analysis)
+                    );
+                    for err in &errors {
+                        assert!(
+                            err.code.is_none(),
+                            "[xfail:{name}:{mode}] unexpected coded error {:?}: {}",
+                            err.code,
+                            err.message
+                        );
+                        assert!(
+                            !err.message.to_ascii_lowercase().contains("internal error"),
+                            "[xfail:{name}:{mode}] internal error masquerading as XFAIL: {}",
+                            err.message
+                        );
+                    }
+                    let matched = errors.iter().any(|err| {
+                        case.expected_asm_diag_substrings
+                            .iter()
+                            .all(|needle| err.message.contains(needle))
+                    });
+                    assert!(
+                        matched,
+                        "[xfail:{name}:{mode}] diagnostics did not match expected unsupported reason {:?}: {:?}",
+                        case.expected_asm_diag_substrings,
+                        diag_summary(&analysis)
+                    );
+                }
             }
         }
     }
@@ -1077,8 +1506,6 @@ proptest! {
                _ = dbg(a <= b)\n\
                _ = dbg(a > b)\n\
                _ = dbg(a >= b)\n\
-               _ = dbg(a)\n\
-               _ = dbg(b)\n\
                _ = dbg({round_fn}(a))\n\
              }}\n"
         );
@@ -1092,6 +1519,126 @@ proptest! {
             js, asm, src
         );
     }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 40,
+        .. ProptestConfig::default()
+    })]
+
+    #[test]
+    fn proptest_float_to_string_matches_js_oracle(
+        bits in prop::collection::vec(any::<u64>(), 5),
+    ) {
+        if require_node_host().is_none() {
+            return Ok(());
+        }
+        let mut lines = String::new();
+        for b in bits {
+            let x = f64::from_bits(b);
+            let expr = if x.is_nan() {
+                "(f(0.0) / f(0.0))".to_owned()
+            } else if x == f64::INFINITY {
+                "(f(1.0) / f(0.0))".to_owned()
+            } else if x == f64::NEG_INFINITY {
+                "(f(-1.0) / f(0.0))".to_owned()
+            } else if x == 0.0 {
+                if x.is_sign_negative() { "-0.0".to_owned() } else { "0.0".to_owned() }
+            } else {
+                let raw = format!("{x:?}");
+                let s = if let Some(pos) = raw.find('e')
+                    && !raw[..pos].contains('.')
+                {
+                    format!("{}.0{}", &raw[..pos], &raw[pos..])
+                } else {
+                    raw
+                };
+                if s.starts_with('-') { format!("({s})") } else { s }
+            };
+            lines.push_str(&format!("  _ = dbg(f({expr}))\n"));
+        }
+        let src = format!("fn f(v: Float) -> Float {{ v }}\nfn main() {{\n{lines}}}\n");
+        let js = run_source("prop_fts_js", &src, &[], Target::Js, true)
+            .expect("generated float_to_string program must run on JS");
+        for optimize in [true, false] {
+            let asm = run_source("prop_fts_asm", &src, &[], Target::Asm, optimize)
+                .expect("generated float_to_string program must compile on ASM");
+            prop_assert!(
+                outcomes_match(&js, &asm),
+                "proptest float_to_string mismatch (opt={}):\n  JS : {:?}\n  ASM: {:?}\nSource:\n{}",
+                optimize, js, asm, src
+            );
+        }
+    }
+}
+
+#[test]
+fn parity_array_set_inplace_and_cow_aliasing() {
+    assert_parity(
+        "array_set_inplace_and_cow",
+        r#"
+import Std.Array.{Array}
+
+fn fill_linear(a: Array[Int], i: Int, n: Int) -> Array[Int] {
+  if i >= n {
+    a
+  } else {
+    fill_linear(Array.set(a, i, i * 3 + 1), i + 1, n)
+  }
+}
+
+fn main() {
+  # 1. Linear rc==1 in-place fill
+  a1 = fill_linear(Array.repeat(0, 8), 0, 8)
+  _ = dbg(Array.get(a1, 0).or(-1))
+  _ = dbg(Array.get(a1, 7).or(-1))
+
+  # 2. Direct sharing (rc > 1): mutating b must not corrupt a1
+  b1 = Array.set(a1, 0, 999)
+  _ = dbg(Array.get(a1, 0).or(-1))
+  _ = dbg(Array.get(b1, 0).or(-1))
+
+  # 3. Escaping into Option, Tuple, List, Closure (RC-counted container pinning)
+  base = Array.from_list([10, 20, 30])
+  wrapped = Some(base)
+  pair = (base, 1)
+  lst = [base]
+  getter = || Array.get(base, 1).or(-1)
+  m1 = wrapped match {
+    None -> base
+    Some(x) -> Array.set(x, 1, 777)
+  }
+  (p_arr, _) = pair
+  m2 = Array.set(p_arr, 0, 555)
+  _ = dbg(Array.get(base, 0).or(-1))
+  _ = dbg(Array.get(base, 1).or(-1))
+  _ = dbg(Array.get(m1, 1).or(-1))
+  _ = dbg(Array.get(m2, 0).or(-1))
+  _ = dbg(getter())
+  _ = dbg(List.length(lst))
+
+  # 4. Linear accumulator inside Array.fold
+  idxs = Array.from_list([0, 1, 2, 1, 0, 2, 2])
+  hist = Array.fold(idxs, Array.repeat(0, 3), |acc, k| {
+    cur = Array.get(acc, k).or(0)
+    Array.set(acc, k, cur + 1)
+  })
+  _ = dbg(Array.get(hist, 0).or(-1))
+  _ = dbg(Array.get(hist, 1).or(-1))
+  _ = dbg(Array.get(hist, 2).or(-1))
+
+  # 5. Nested Array[Array[Int]] created via Array.repeat
+  nested = Array.repeat(Array.from_list([1, 2]), 3)
+  inner0 = Array.get(nested, 0).or(Array.from_list([]))
+  inner0_mod = Array.set(inner0, 0, 42)
+  inner1 = Array.get(nested, 1).or(Array.from_list([]))
+  _ = dbg(Array.get(inner0_mod, 0).or(-1))
+  _ = dbg(Array.get(inner1, 0).or(-1))
+}
+"#,
+        &[],
+    );
 }
 
 #[test]
@@ -1183,7 +1730,7 @@ fn step_vec3(n: Int, v: Vec3) -> Float {
   }
 }
 
-# 4. Multi-variant Block enum switching sizes across iterations (max_words free-list soundness!)
+# 4. Multi-variant Block enum switching sizes across iterations (bin-checked dynamic reuse!)
 fn step_shape(n: Int, s: Shape, acc: Int) -> Int {
   if n <= 0 {
     acc
@@ -1226,14 +1773,13 @@ fn main() {
   _ = dbg(Float.round(step_vec3(1000, Vec3(x: 1.0, y: 2.0, z: 3.0)) * 100.0))
   _ = dbg(step_shape(3000, Empty, 0))
 
-  # 6. Sticky-shared pinning when escaping record is stored in Option/List/Array/Tuple/Closure
+  # 6. Shared escaping record stored in Option/List/Array/Tuple/Closure
   pinned = Pair(x: 11, y: 22)
   opt = Some(pinned)
   lst = [pinned]
   arr = Array.from_list([pinned])
   tup = (pinned, 99)
   cls = || pinned.x * 10 + pinned.y
-  # Churn thousands of same-class Pair allocations after pinning: pinned MUST stay intact!
   churn = step_pair(2000, Pair(x: 5, y: 6))
   _ = dbg(churn.x)
   opt_val = opt match {
@@ -1272,69 +1818,193 @@ fn main() {
 }
 
 #[test]
-fn parity_float_to_string_pure_emela_dragon4() {
+fn parity_effect_suspend_handler_and_combined_bytes_cell() {
     assert_parity(
-        "float_to_string_dragon4",
+        "effect_suspend_handler",
         r#"
-fn f(x: Float) -> Float { x }
+effect Ask {
+  suspend fn ask() -> Int
+}
+
+handler AskConst: Ask {
+  suspend fn ask(resume) { resume(41) }
+}
+
+fn ask_plus_one() -> Int uses { Ask } {
+  (use Ask).ask() + 1
+}
 
 fn main() {
-  nan = f(0.0) / f(0.0)
-  inf = f(1.0) / f(0.0)
-  ninf = f(-1.0) / f(0.0)
-
-  # Special values & signed zero (`-0.0` formats as `0.0` per JS/Emela spec!)
-  _ = dbg(nan)
-  _ = dbg(inf)
-  _ = dbg(ninf)
-  _ = dbg(f(0.0))
-  _ = dbg(f(-0.0))
-
-  # Integral values (`k <= n <= 21` get `.0`)
-  _ = dbg(f(1.0))
-  _ = dbg(f(-1.0))
-  _ = dbg(f(42.0))
-  _ = dbg(f(1000000.0))
-  _ = dbg(f(1.0e20))
-  _ = dbg(f(-1.0e20))
-
-  # Fixed decimal & shortest round-trip tricky numbers
-  _ = dbg(f(0.1))
-  _ = dbg(f(0.2))
-  _ = dbg(f(0.3))
-  _ = dbg(f(0.1) + f(0.2))
-  _ = dbg(f(1.25))
-  _ = dbg(f(-3.141592653589793))
-  _ = dbg(f(0.9999999999999999))
-  _ = dbg(f(1.0000000000000002))
-  _ = dbg(f(0.000001))
-  _ = dbg(f(-0.000001))
-  _ = dbg(f(0.0000012345))
-
-  # Scientific thresholds (`n > 21` and `n <= -6`)
-  _ = dbg(f(1.0e21))
-  _ = dbg(f(-1.0e21))
-  _ = dbg(f(1.5e21))
-  _ = dbg(f(1.0e-7))
-  _ = dbg(f(-1.0e-7))
-  _ = dbg(f(1.2345e-7))
-  _ = dbg(f(1.0e100))
-  _ = dbg(f(1.0e-100))
-
-  # Extreme normals, powers of 2, and subnormals
-  _ = dbg(f(1.7976931348623157e308))
-  _ = dbg(f(-1.7976931348623157e308))
-  _ = dbg(f(2.2250738585072014e-308))
-  _ = dbg(f(2.225073858507201e-308))
-  _ = dbg(f(5.0e-324))
-  _ = dbg(f(-5.0e-324))
-  _ = dbg(f(1.0) / f(3.0))
-  _ = dbg(f(1.0) / f(7.0))
-
-  # Direct Float.to_string & string interpolation
-  _ = dbg("val=#{f(1.25)} zero=#{f(-0.0)} big=#{f(1.0e21)}")
+  v = with AskConst {
+    ask_plus_one()
+  }
+  _ = dbg(v)
 }
 "#,
+        &[],
+    );
+
+    assert_parity(
+        "stateful_cell_handler_suspend_and_release",
+        r##"
+import Std.State.{State}
+
+effect Step {
+  suspend fn step(n: Int) -> Int
+}
+
+effect Log {
+  fn log(msg: String) -> ()
+}
+
+handler ScopedLog(name: String): Log {
+  init(name: String) {
+    _ = dbg("open #{name}")
+    Self(name:)
+  }
+  release {
+    _ = dbg("close #{self.name}")
+  }
+  fn log(msg) {
+    _ = dbg("#{self.name}: #{msg}")
+  }
+}
+
+handler Stepper: Step {
+  suspend fn step(n, resume) {
+    st = use State[Int]
+    st.update(|x| x + n)
+    log_st = use State[String]
+    log_st.update(|s| "#{s}#{n},")
+    resume(st.get())
+  }
+}
+
+fn run_steps(k: Int) -> Int uses { Step, Log } {
+  if k <= 0 {
+    0
+  } else {
+    v = (use Step).step(k)
+    (use Log).log("v=#{v}")
+    v + run_steps(k - 1)
+  }
+}
+
+fn main() {
+  ((total, trace), count) = State.run(0, || {
+    State.run("", || {
+      with ScopedLog("job"), Stepper {
+        run_steps(4)
+      }
+    })
+  })
+  _ = dbg(total)
+  _ = dbg(trace)
+  _ = dbg(count)
+}
+"##,
+        &[],
+    );
+
+    assert_parity(
+        "bytes_hex_defect_unwinds_release",
+        r#"
+import Std.Bytes.{Bytes}
+
+effect Guard {
+  fn ping() -> Int
+}
+
+handler GuardH: Guard {
+  init { Self }
+  release { _ = dbg("release guard") }
+  fn ping() { 1 }
+}
+
+fn main() {
+  with GuardH {
+    _ = dbg((use Guard).ping())
+    _ = dbg(Bytes.hex("not-hex"))
+  }
+}
+"#,
+        &[],
+    );
+}
+
+#[test]
+fn parity_deep_make_coalesce_lower_bound_and_map_update() {
+    assert_parity(
+        "deep_make_coalesce",
+        r#"
+enum Chain {
+  End
+  Link(Int, Chain)
+}
+
+fn build(n: Int, acc: Chain) -> Chain {
+  if n <= 0 { acc } else { build(n - 1, Link(n, acc)) }
+}
+
+fn sum_chain(c: Chain, acc: Int) -> Int {
+  c match {
+    End -> acc
+    Link(v, rest) -> sum_chain(rest, acc + v)
+  }
+}
+
+fn main() {
+  _ = dbg(sum_chain(build(1000, End), 0))
+}
+"#,
+        &[],
+    );
+
+    assert_parity(
+        "array_lower_bound_edges",
+        r#"
+import Std.Array.{Array}
+
+fn main() {
+  a = Array.from_list([1, 3, 3, 3, 5, 8])
+  _ = dbg(Array.lower_bound(a, 0))
+  _ = dbg(Array.lower_bound(a, 1))
+  _ = dbg(Array.lower_bound(a, 3))
+  _ = dbg(Array.lower_bound(a, 4))
+  _ = dbg(Array.lower_bound(a, 8))
+  _ = dbg(Array.lower_bound(a, 9))
+}
+"#,
+        &[],
+    );
+
+    assert_parity(
+        "map_update_rc_local_bases",
+        r##"
+import Std.Map.{Map}
+
+error Stop(code: Int)
+
+fn maybe_fail(x: Int) -> Int fails Stop {
+  if x == 3 { fail Stop(code: x) }
+  x
+}
+
+fn main() {
+  m = Map.from_list([(1, "a"), (2, "b"), (3, "c")])
+  m2 = Map.update(m, 2, |old| Option.map(old, |v| "#{v}!"))
+  _ = dbg(Map.get(m2, 2).or("missing"))
+  m3 = Map.update(m2, 4, |_| Some("d"))
+  _ = dbg(Map.size(m3))
+  unchanged = Map.update(m3, 2, |_| Some("#{maybe_fail(3)}")) escape {
+    Stop(code:) -> {
+      _ = dbg("stopped #{code}")
+      m3
+    }
+  }
+  _ = dbg(unchanged == m3)
+}
+"##,
         &[],
     );
 }
@@ -1435,61 +2105,6 @@ fn main() {
   _ = dbg(run_frames(50))
   # O(1)-stack tail-recursive drop of a 200,000-node user-defined recursive enum!
   _ = dbg(sum_chain_head(build_chain(200000)))
-}
-"#,
-        &[],
-    );
-}
-
-#[test]
-fn parity_string_unicode_and_self_hosted_runtime() {
-    assert_parity(
-        "string_unicode_self_hosted",
-        r#"
-fn id(s: String) -> String { s }
-
-fn main() {
-  # 1. Unicode 17.0.0 UAX #29 grapheme cluster String.length (pure-Emela self-hosted!)
-  _ = dbg(String.length(id("")))
-  _ = dbg(String.length(id("hello")))
-  _ = dbg(String.length(id("a\r\nb")))
-  _ = dbg(String.length(id("日本語")))
-  _ = dbg(String.length(id("e\u{0301}")))
-  _ = dbg(String.length(id("👍")))
-  _ = dbg(String.length(id("👍🏽")))
-  _ = dbg(String.length(id("👨‍👩‍👧‍👦")))
-  _ = dbg(String.length(id("🇯🇵🇺🇸")))
-  _ = dbg(String.length(id("🇯🇵a🇺🇸")))
-
-  # 2. Substring predicates
-  _ = dbg(String.contains(id("hello world"), id("world")))
-  _ = dbg(String.contains(id("hello world"), id("")))
-  _ = dbg(String.contains(id("hello"), id("hello!")))
-  _ = dbg(String.contains(id("日本語テスト"), id("語テ")))
-  _ = dbg(String.starts_with(id("GET /health HTTP/1.1"), id("GET ")))
-  _ = dbg(String.starts_with(id("GET /health"), id("POST")))
-  _ = dbg(String.ends_with(id("index.html"), id(".html")))
-  _ = dbg(String.ends_with(id("index.html"), id(".js")))
-
-  # 3. Unicode White_Space trim (ASCII + NBSP + EM SPACE + IDEOGRAPHIC SPACE)
-  _ = dbg(String.trim(id("  \t\r\nhello world \n\t ")))
-  _ = dbg(String.trim(id("\u{3000}\u{00A0}\u{2003}日本語\u{3000}\u{00A0}")))
-  _ = dbg(String.trim(id("   \u{3000}\t  ")))
-  _ = dbg(String.trim(id("")))
-
-  # 4. ASCII case conversion (preserves non-ASCII UTF-8 bytes)
-  _ = dbg(String.to_ascii_lowercase(id("Hello, HTTP/1.1 日本語! Z09A")))
-  _ = dbg(String.to_ascii_uppercase(id("Hello, http/1.1 日本語! z09a")))
-
-  # 5. Pure-Emela String equality & lexicographical ordering
-  _ = dbg(id("abc") == id("abc"))
-  _ = dbg(id("abc") == id("abd"))
-  _ = dbg(id("abc") != id("abd"))
-  _ = dbg(id("abc") < id("abd"))
-  _ = dbg(id("abc") <= id("abc"))
-  _ = dbg(id("abd") > id("abc"))
-  _ = dbg(id("ab") < id("abc"))
-  _ = dbg(id("あ") < id("い"))
 }
 "#,
         &[],

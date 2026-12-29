@@ -116,6 +116,19 @@ pub(crate) fn emit(
         "the WASM emitter reads the Heap IR"
     );
     let mut b = Builder::new(m, options, &entry.roots());
+    if options.runtime.core.allocator == crate::AllocatorPolicy::NoHeap {
+        let reach = emela_lir::analysis::reach::Reachability::walk(m, &entry.roots());
+        let alloc_errors =
+            emela_lir::runtime::validate_no_heap(m, &reach, &options.runtime, true, |ty| {
+                b.layout(ty).is_some()
+            });
+        if !alloc_errors.is_empty() {
+            return Err(alloc_errors
+                .into_iter()
+                .map(|e| WasmError::new(WasmErrorKind::Unsupported, e.message))
+                .collect());
+        }
+    }
     b.build(entry)?;
     let (core, layout) = b.finish();
     let optional = crate::component::OptionalImports {

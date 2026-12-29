@@ -169,7 +169,7 @@ pub fn run(m: &mut Module) -> Stats {
 
 /// The sequences reachable from the function body, so that a pass does not rewrite an arm it has
 /// just made unreachable.
-fn reachable_seqs(f: &Function) -> Vec<SeqId> {
+pub(crate) fn reachable_seqs(f: &Function) -> Vec<SeqId> {
     let mut seen = FxHashSet::default();
     let mut out = Vec::new();
     if let Some(body) = f.body {

@@ -57,8 +57,8 @@ enum FixupKind {
     Branch26,
     /// `B.cond` / `CBZ` / `CBNZ`: signed 19-bit instruction offset (`imm19` at bits 5..24).
     Branch19,
-    /// `ADR Xd, label`: signed 21-bit byte offset (`immlo` bits 29..31, `immhi` bits 5..24).
-    Adr21,
+    /// `ADRP Xd, page` + `ADD Xd, Xd, #page_off`: signed 21-bit page delta (±4 GiB).
+    AdrpAdd,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -76,8 +76,10 @@ pub struct AArch64Buf {
     next_label: u32,
     labels: FxHashMap<Label, usize>,
     fixups: Vec<Fixup>,
-    /// Read-only data appended immediately after `.text` (4-byte aligned), each tagged with a Label.
-    rodata: Vec<(Label, Vec<u8>)>,
+    /// Read-only data appended immediately after `.text` (16-byte aligned), each tagged with a
+    /// `Label` and the byte offset inside the blob where the label points (`0` for raw data, `16`
+    /// for static heap objects whose RC header precedes the payload).
+    rodata: Vec<(Label, Vec<u8>, usize)>,
 }
 
 impl AArch64Buf {
@@ -101,7 +103,28 @@ impl AArch64Buf {
     /// via [`Self::adr`].
     pub fn add_rodata(&mut self, bytes: Vec<u8>) -> Label {
         let label = self.new_label();
-        self.rodata.push((label, bytes));
+        self.rodata.push((label, bytes, 0));
+        label
+    }
+
+    /// Registers a static immortal heap object with a 16-byte Perceus RC header
+    /// (`[rc = 0u32, aux = 0u32, desc = 0u64]`) immediately preceding `payload`.
+    /// The returned `Label` points directly at `payload` (offset `+16`).
+    pub fn add_static_obj(&mut self, payload: Vec<u8>) -> Label {
+        self.add_static_obj_with_aux(0, payload)
+    }
+
+    /// Registers a static immortal heap object with a 16-byte Perceus RC header
+    /// (`[rc = 0u32, aux: u32, desc = 0u64]`) immediately preceding `payload`.
+    /// The returned `Label` points directly at `payload` (offset `+16`).
+    pub fn add_static_obj_with_aux(&mut self, aux: u32, payload: Vec<u8>) -> Label {
+        let label = self.new_label();
+        let mut bytes = Vec::with_capacity(16 + payload.len());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&aux.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&payload);
+        self.rodata.push((label, bytes, 16));
         label
     }
 
@@ -149,6 +172,20 @@ impl AArch64Buf {
 
     pub fn sub_imm64(&mut self, rd: u32, rn: u32, imm12: u32) {
         self.sub_imm(true, rd, rn, imm12);
+    }
+
+    /// `ADD rd, rn, #(imm12 << 12)` (for stack frames and offsets >= 4 KiB).
+    pub fn add_imm_lsl12(&mut self, is64: bool, rd: u32, rn: u32, imm12: u32) {
+        debug_assert!(imm12 < 4096);
+        let sf = if is64 { 0x8000_0000 } else { 0 };
+        self.emit(sf | 0x1140_0000 | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31));
+    }
+
+    /// `SUB rd, rn, #(imm12 << 12)` (for stack frames and offsets >= 4 KiB).
+    pub fn sub_imm_lsl12(&mut self, is64: bool, rd: u32, rn: u32, imm12: u32) {
+        debug_assert!(imm12 < 4096);
+        let sf = if is64 { 0x8000_0000 } else { 0 };
+        self.emit(sf | 0x5140_0000 | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31));
     }
 
     pub fn add_reg(&mut self, is64: bool, rd: u32, rn: u32, rm: u32) {
@@ -264,6 +301,42 @@ impl AArch64Buf {
         self.emit(0x9B20_7C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
     }
 
+    /// `UMULH Xd, Xn, Xm` (high 64 bits of unsigned 64x64->128 multiply).
+    pub fn umulh(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.emit(0x9BC0_7C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
+    }
+
+    /// `ADDS Rd, Rn, Rm` (sets NZCV flags including unsigned carry `C`).
+    pub fn adds_reg(&mut self, is64: bool, rd: u32, rn: u32, rm: u32) {
+        let sf = if is64 { 0x8000_0000 } else { 0 };
+        self.emit(sf | 0x2B00_0000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
+    }
+
+    /// `ADC Rd, Rn, Rm` (`Rd = Rn + Rm + C`).
+    pub fn adc_reg(&mut self, is64: bool, rd: u32, rn: u32, rm: u32) {
+        let sf = if is64 { 0x8000_0000 } else { 0 };
+        self.emit(sf | 0x1A00_0000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
+    }
+
+    /// `SUBS Rd, Rn, #imm12` (sets NZCV flags).
+    pub fn subs_imm(&mut self, is64: bool, rd: u32, rn: u32, imm12: u32) {
+        debug_assert!(imm12 < 4096);
+        let sf = if is64 { 0x8000_0000 } else { 0 };
+        self.emit(sf | 0x7100_0000 | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31));
+    }
+
+    /// `RBIT Rd, Rn` (reverses all bits).
+    pub fn rbit(&mut self, is64: bool, rd: u32, rn: u32) {
+        let sf = if is64 { 0x8000_0000 } else { 0 };
+        self.emit(sf | 0x5AC0_0000 | ((rn & 31) << 5) | (rd & 31));
+    }
+
+    /// `CLZ Rd, Rn` (counts leading zero bits).
+    pub fn clz(&mut self, is64: bool, rd: u32, rn: u32) {
+        let sf = if is64 { 0x8000_0000 } else { 0 };
+        self.emit(sf | 0x5AC0_1000 | ((rn & 31) << 5) | (rd & 31));
+    }
+
     /// `ASR Xd, Xn, #shift` (`SBFM Xd, Xn, #shift, #63`, `0..=63`).
     pub fn asr_imm64(&mut self, rd: u32, rn: u32, shift: u32) {
         debug_assert!(shift < 64);
@@ -317,6 +390,11 @@ impl AArch64Buf {
     /// `AND Xd, Xn, #-8` (clears low 3 bits for 8-byte alignment: N=1, immr=61, imms=60).
     pub fn and_align8(&mut self, rd: u32, rn: u32) {
         self.emit(0x927D_F000 | ((rn & 31) << 5) | (rd & 31));
+    }
+
+    /// `AND Xd, Xn, #-16` (clears low 4 bits for 16-byte alignment: N=1, immr=60, imms=59).
+    pub fn and_align16(&mut self, rd: u32, rn: u32) {
+        self.emit(0x927C_EC00 | ((rn & 31) << 5) | (rd & 31));
     }
 
     pub fn cmp_reg(&mut self, is64: bool, rn: u32, rm: u32) {
@@ -448,10 +526,58 @@ impl AArch64Buf {
         self.emit(0xF840_0000 | (imm9 << 12) | ((rn & 31) << 5) | (rt & 31));
     }
 
+    /// `STUR Wt, [Xn, #simm9]` (32-bit store, signed byte offset `-256..255`).
+    pub fn stur32(&mut self, rt: u32, rn: u32, byte_off: i32) {
+        debug_assert!((-256..=255).contains(&byte_off));
+        let imm9 = (byte_off as u32) & 0x1FF;
+        self.emit(0xB800_0000 | (imm9 << 12) | ((rn & 31) << 5) | (rt & 31));
+    }
+
+    /// `LDUR Wt, [Xn, #simm9]` (32-bit zero-extending load, signed byte offset `-256..255`).
+    pub fn ldur32(&mut self, rt: u32, rn: u32, byte_off: i32) {
+        debug_assert!((-256..=255).contains(&byte_off));
+        let imm9 = (byte_off as u32) & 0x1FF;
+        self.emit(0xB840_0000 | (imm9 << 12) | ((rn & 31) << 5) | (rt & 31));
+    }
+
     /// `STRB Wt, [Xn, #uimm12]`.
     pub fn strb_uoff(&mut self, rt: u32, rn: u32, byte_off: u32) {
         debug_assert!(byte_off < 4096);
         self.emit(0x3900_0000 | (byte_off << 10) | ((rn & 31) << 5) | (rt & 31));
+    }
+
+    /// `LDRB Wt, [Xn, #uimm12]`.
+    pub fn ldrb_uoff(&mut self, rt: u32, rn: u32, byte_off: u32) {
+        debug_assert!(byte_off < 4096);
+        self.emit(0x3940_0000 | (byte_off << 10) | ((rn & 31) << 5) | (rt & 31));
+    }
+
+    /// `STR Wt, [Xn, #uimm12*4]` (32-bit unsigned-offset store, 0..16380).
+    pub fn str_uoff32(&mut self, rt: u32, rn: u32, byte_off: u32) {
+        debug_assert!(byte_off.is_multiple_of(4) && (byte_off / 4) < 4096);
+        let imm12 = byte_off / 4;
+        self.emit(0xB900_0000 | (imm12 << 10) | ((rn & 31) << 5) | (rt & 31));
+    }
+
+    /// `LDR Wt, [Xn, #uimm12*4]` (32-bit unsigned-offset zero-extending load, 0..16380).
+    pub fn ldr_uoff32(&mut self, rt: u32, rn: u32, byte_off: u32) {
+        debug_assert!(byte_off.is_multiple_of(4) && (byte_off / 4) < 4096);
+        let imm12 = byte_off / 4;
+        self.emit(0xB940_0000 | (imm12 << 10) | ((rn & 31) << 5) | (rt & 31));
+    }
+
+    /// `STR St, [Xn, #uimm12*4]` (32-bit FP32 unsigned-offset store, 0..16380).
+    pub fn str_s_uoff(&mut self, st: u32, rn: u32, byte_off: u32) {
+        debug_assert!(byte_off.is_multiple_of(4) && (byte_off / 4) < 4096);
+        let imm12 = byte_off / 4;
+        self.emit(0xBD00_0000 | (imm12 << 10) | ((rn & 31) << 5) | (st & 31));
+    }
+
+    /// `LDR St, [Xn, #uimm12*4]` (32-bit FP32 unsigned-offset load, 0..16380).
+    pub fn ldr_s_uoff(&mut self, st: u32, rn: u32, byte_off: u32) {
+        debug_assert!(byte_off.is_multiple_of(4) && (byte_off / 4) < 4096);
+        let imm12 = byte_off / 4;
+        self.emit(0xBD40_0000 | (imm12 << 10) | ((rn & 31) << 5) | (st & 31));
     }
 
     /// `STRB Wt, [Xn, Xm]`.
@@ -525,6 +651,26 @@ impl AArch64Buf {
     /// `FMOV Xd, Dn` (bit-preserving FPR -> GPR).
     pub fn fmov_x_from_d(&mut self, xd: u32, dn: u32) {
         self.emit(0x9E66_0000 | ((dn & 31) << 5) | (xd & 31));
+    }
+
+    /// `FMOV Sd, Wn` (bit-preserving GPR32 -> FP32).
+    pub fn fmov_s_from_w(&mut self, sd: u32, wn: u32) {
+        self.emit(0x1E27_0000 | ((wn & 31) << 5) | (sd & 31));
+    }
+
+    /// `FMOV Wd, Sn` (bit-preserving FP32 -> GPR32).
+    pub fn fmov_w_from_s(&mut self, wd: u32, sn: u32) {
+        self.emit(0x1E26_0000 | ((sn & 31) << 5) | (wd & 31));
+    }
+
+    /// `FCVT Sd, Dn` (IEEE 754 binary64 -> binary32 conversion).
+    pub fn fcvt_s_from_d(&mut self, sd: u32, dn: u32) {
+        self.emit(0x1E62_4000 | ((dn & 31) << 5) | (sd & 31));
+    }
+
+    /// `FCVT Dd, Sn` (IEEE 754 binary32 -> binary64 conversion).
+    pub fn fcvt_d_from_s(&mut self, dd: u32, sn: u32) {
+        self.emit(0x1E22_C000 | ((sn & 31) << 5) | (dd & 31));
     }
 
     pub fn fadd_d(&mut self, dd: u32, dn: u32, dm: u32) {
@@ -653,6 +799,11 @@ impl AArch64Buf {
         self.emit(0xD63F_0000 | ((rn & 31) << 5));
     }
 
+    /// `BR Xn` (indirect branch through register `Xn`).
+    pub fn br(&mut self, rn: u32) {
+        self.emit(0xD61F_0000 | ((rn & 31) << 5));
+    }
+
     pub fn b_cond(&mut self, cond: Cond, target: Label) {
         let word_idx = self.words.len();
         self.emit(0x5400_0000 | (cond as u32));
@@ -685,14 +836,17 @@ impl AArch64Buf {
         });
     }
 
-    /// `ADR Xd, label` (PC-relative address within ±1 MiB).
+    /// `ADRP Xd, page; ADD Xd, Xd, #page_off` (PC-relative address within ±4 GiB).
+    /// Requires the emitted image base address to be 4 KiB-aligned.
     pub fn adr(&mut self, rd: u32, target: Label) {
         let word_idx = self.words.len();
-        self.emit(0x1000_0000 | (rd & 31));
+        let r = rd & 31;
+        self.emit(0x9000_0000 | r);
+        self.emit(0x9100_0000 | (r << 5) | r);
         self.fixups.push(Fixup {
             word_idx,
             target,
-            kind: FixupKind::Adr21,
+            kind: FixupKind::AdrpAdd,
         });
     }
 
@@ -711,14 +865,18 @@ impl AArch64Buf {
 
     /// Finalizes code + rodata, resolves all branch and ADR fixups, and returns the flat byte image.
     pub fn finish(mut self) -> Result<Vec<u8>, String> {
-        // Place rodata right after code words (4-byte aligned).
+        // Place rodata right after code words, aligning each blob to a 16-byte boundary so
+        // static RC headers (`[ptr - 16]`), 64-bit table loads, and payloads stay aligned.
         let code_len = self.words.len() * 4;
         let mut rodata_bytes = Vec::new();
-        for (label, data) in self.rodata {
+        for (label, data, label_off) in self.rodata {
+            while !(code_len + rodata_bytes.len()).is_multiple_of(16) {
+                rodata_bytes.push(0);
+            }
             let off = code_len + rodata_bytes.len();
-            self.labels.insert(label, off);
+            self.labels.insert(label, off + label_off);
             rodata_bytes.extend_from_slice(&data);
-            while rodata_bytes.len() % 4 != 0 {
+            while !(code_len + rodata_bytes.len()).is_multiple_of(8) {
                 rodata_bytes.push(0);
             }
         }
@@ -751,14 +909,19 @@ impl AArch64Buf {
                     }
                     self.words[fix.word_idx] |= ((imm19 as u32) & 0x0007_FFFF) << 5;
                 }
-                FixupKind::Adr21 => {
-                    if !(-(1 << 20)..(1 << 20)).contains(&delta_bytes) {
-                        return Err(format!("ADR target out of range: {delta_bytes}"));
+                FixupKind::AdrpAdd => {
+                    let pc_page = (pc_off >> 12) as isize;
+                    let target_page = (target_off >> 12) as isize;
+                    let delta_pages = target_page - pc_page;
+                    if !(-(1 << 20)..(1 << 20)).contains(&delta_pages) {
+                        return Err(format!("ADRP target out of range: {delta_pages} pages"));
                     }
-                    let u = delta_bytes as u32;
+                    let u = delta_pages as u32;
                     let immlo = u & 0x3;
                     let immhi = (u >> 2) & 0x7_FFFF;
                     self.words[fix.word_idx] |= (immlo << 29) | (immhi << 5);
+                    let page_off = (target_off & 0xFFF) as u32;
+                    self.words[fix.word_idx + 1] |= page_off << 10;
                 }
             }
         }

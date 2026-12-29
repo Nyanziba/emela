@@ -9,6 +9,18 @@
 //! - IEEE 754 `Float` comparisons handle `NaN` accurately; `Float -> Int` checks `NaN` and range.
 //! - `Stmt::Loop` + `Term::Recur` executes in constant stack space (guaranteed self-tail loops).
 
+mod bytes_a64;
+mod bytes_x64;
+mod effects_a64;
+mod effects_x64;
+mod fiber;
+mod host_a64;
+mod host_x64;
+mod numeric_a64;
+mod numeric_x64;
+mod rt_intrinsics_a64;
+mod rt_intrinsics_x64;
+pub(crate) mod thumb2;
 pub(crate) mod x86_64;
 
 use emela_core::Builtin;
@@ -21,7 +33,18 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::container::{elf64, macho};
 use crate::isa::aarch64::{AArch64Buf, Cond, Label};
 use crate::platform::Platform;
-use crate::{AsmError, AsmErrorKind, AsmOutput};
+use crate::unicode::{
+    EXT_PICT_COUNT, GCB_COUNT, INCB_COUNT, ext_pict_table_bytes, gcb_table_bytes, incb_table_bytes,
+};
+use crate::unicode_tables::{
+    GCB_CONTROL, GCB_CR, GCB_EXTEND, GCB_L, GCB_LF, GCB_LV, GCB_LVT, GCB_PREPEND,
+    GCB_REGIONAL_INDICATOR, GCB_SPACING_MARK, GCB_T, GCB_V, GCB_ZWJ, INCB_CONSONANT, INCB_EXTEND,
+    INCB_LINKER,
+};
+use crate::{
+    AllocatorPolicy, AsmError, AsmErrorKind, AsmOutput, FIXED_POOL_MIN_BYTES, PlatformSubstrate,
+    RuntimeConfig, RuntimeFootprint,
+};
 
 /// Entry point to emit.
 pub(crate) enum Run {
@@ -29,41 +52,125 @@ pub(crate) enum Run {
     Tests(Vec<(String, FnId)>),
 }
 
-struct AArch64Emitter<'a> {
-    m: &'a Module,
-    platform: Platform,
-    buf: AArch64Buf,
-    fn_labels: FxHashMap<FnId, Label>,
+impl Run {
+    pub(crate) fn roots(&self) -> Vec<FnId> {
+        match self {
+            Run::Main(main) => main.iter().copied().collect(),
+            Run::Tests(tests) => tests.iter().map(|&(_, id)| id).collect(),
+        }
+    }
+
+    pub(crate) fn set_roots(&mut self, roots: &[FnId]) {
+        let mut iter = roots.iter().copied();
+        match self {
+            Run::Main(main) => {
+                if main.is_some() {
+                    *main = iter.next();
+                }
+            }
+            Run::Tests(tests) => {
+                for (_, id) in tests {
+                    *id = iter.next().expect("a test is a root");
+                }
+            }
+        }
+    }
+}
+
+pub(super) struct AArch64Emitter<'a> {
+    pub(super) m: &'a Module,
+    pub(super) platform: Platform,
+    pub(super) runtime: RuntimeConfig,
+    pub(super) buf: AArch64Buf,
+    pub(super) fn_labels: FxHashMap<FnId, Label>,
+    pub(super) fn_resume_labels: FxHashMap<FnId, Label>,
     /// Optional fused `Array`-building companion entry points for counted cons-list builders.
     fused_array_labels: FxHashMap<FnId, (Label, ConsListBuilder)>,
     strings: FxHashMap<String, Label>,
-    ucd_tables: Option<[Label; 3]>,
-    defect_div0: Label,
-    defect_shift: Label,
-    defect_float_range: Label,
-    defect_array_bounds: Label,
-    defect_str_helper: Label,
-    write_stderr_helper: Label,
-    write_stdout_helper: Label,
-    exit_helper: Label,
-    alloc_helper: Label,
-    alloc_array_helper: Label,
-    recycle_array_helper: Label,
-    drop_list_helper: Label,
-    drop_list_block_helper: Label,
-    drop_list_of_list_helper: Label,
-    drop_list_fn_helper: Label,
-    drop_array_fn_helper: Label,
-    array_set_rc_helper: Label,
-    /// Per-type recursive drop plans (multi-variant/generic/nested enums & tuples).
-    deep_drop_plans: FxHashMap<emela_core::TypeId, DeepDropPlan>,
-    /// Labels for lazily-emitted `_em_drop_ty_<TypeId>(x0 = obj_ptr)` helpers.
-    deep_drop_labels: FxHashMap<emela_core::TypeId, Label>,
-    int_to_str_helper: Label,
-    uint_to_str_helper: Label,
-    concat2_helper: Label,
-    concat_n_helper: Label,
+    static_ctors: FxHashMap<u32, Label>,
+    pub(super) static_error_ctors: FxHashMap<(u32, u32), Label>,
+    pub(super) interrupted_obj: Option<Label>,
+    pub(super) leak_check: bool,
+    pub(super) defect_div0: Label,
+    pub(super) defect_shift: Label,
+    pub(super) defect_float_range: Label,
+    pub(super) defect_array_bounds: Label,
+    pub(super) defect_str_helper: Label,
+    pub(super) write_stderr_helper: Label,
+    pub(super) write_stdout_helper: Label,
+    pub(super) exit_helper: Label,
+    pub(super) alloc_helper: Label,
+    pub(super) alloc_rc_helper: Label,
+    pub(super) free_helper: Label,
+    pub(super) int_to_str_helper: Label,
+    pub(super) uint_to_str_helper: Label,
+    pub(super) concat2_helper: Label,
+    pub(super) concat_n_helper: Label,
     string_join_helper: Label,
+    string_length_helper: Label,
+    string_chars_helper: Label,
+    string_split_helper: Label,
+    string_contains_helper: Label,
+    string_starts_with_helper: Label,
+    string_ends_with_helper: Label,
+    string_trim_helper: Label,
+    ascii_case_helper: Label,
+    string_code_points_helper: Label,
+    string_from_code_point_helper: Label,
+    str_eq_helper: Label,
+    str_cmp_helper: Label,
+    pub(super) float_to_str_helper: Label,
+    show_string_helper: Label,
+    string_needs: StringRuntimeNeeds,
+    pub(super) numeric_needs: NumericRuntimeNeeds,
+    pub(super) host_needs: HostRuntimeNeeds,
+    pub(super) bytes_needs: BytesRuntimeNeeds,
+    pub(super) effect_needs: EffectRuntimeNeeds,
+    uses_fmod: bool,
+    fmod_helper: Label,
+    pub(super) int_parse_helper: Label,
+    pub(super) uint_parse_helper: Label,
+    pub(super) float_parse_helper: Label,
+    pub(super) const_enter_helper: Label,
+    pub(super) const_leave_helper: Label,
+    pub(super) const_cleanup_helper: Label,
+    pub(super) defect_neg_shift_val_helper: Label,
+    pub(super) defect_float_range_val_helper: Label,
+    pub(super) write_stdout_checked_helper: Label,
+    pub(super) write_stderr_checked_helper: Label,
+    pub(super) bytes_from_list_helper: Label,
+    pub(super) bytes_to_list_helper: Label,
+    pub(super) bytes_get_helper: Label,
+    pub(super) bytes_slice_helper: Label,
+    pub(super) bytes_concat_helper: Label,
+    pub(super) ensure_rt_state_helper: Label,
+    pub(super) frame_free_helper: Label,
+    pub(super) raise_helper: Label,
+    pub(super) defect_take_helper: Label,
+    pub(super) defect_resume_helper: Label,
+    pub(super) retire_helper: Label,
+    pub(super) show_error_helper: Label,
+    pub(super) ev_new_helper: Label,
+    pub(super) ev_lookup_helper: Label,
+    pub(super) frame_push_helper: Label,
+    pub(super) suspend_on_helper: Label,
+    pub(super) wait_link_helper: Label,
+    pub(super) wait_unlink_helper: Label,
+    pub(super) queue_push_helper: Label,
+    pub(super) queue_pop_helper: Label,
+    pub(super) resume_new_helper: Label,
+    pub(super) resume_entry_helper: Label,
+    pub(super) pass_helper: Label,
+    pub(super) cont_helper: Label,
+    pub(super) settled_helper: Label,
+    pub(super) run_fails_helper: Label,
+    pub(super) perform_end_helper: Label,
+    pub(super) sync_leave_helper: Label,
+    pub(super) step_helper: Label,
+    pub(super) run_helper: Label,
+    pub(super) root_finish_helper: Label,
+    #[allow(dead_code)]
+    pub(super) fiber_labels: [Label; 32],
     array_from_list_helper: Label,
     array_to_list_helper: Label,
     array_get_helper: Label,
@@ -71,28 +178,29 @@ struct AArch64Emitter<'a> {
     array_slice_helper: Label,
     array_concat_helper: Label,
     array_map_range_helper: Label,
-    errors: Vec<AsmError>,
+    pub(super) errors: Vec<AsmError>,
 }
 
-struct FnCtx {
+pub(super) struct FnCtx {
+    pub(super) fn_id: FnId,
     /// Positive byte offset below `x29` (frame pointer) for spilled `VarId`s.
     /// Stored at `[x29, #-off]`.
-    slots: FxHashMap<VarId, i32>,
+    pub(super) slots: FxHashMap<VarId, i32>,
     /// Hot integer/ref `VarId`s pinned directly to callee-saved GPRs `x19..=x26` (never `x18`, never arena `x27`/`x28`).
-    gprs: FxHashMap<VarId, u32>,
+    pub(super) gprs: FxHashMap<VarId, u32>,
     /// Hot `Repr::F64` `VarId`s pinned directly to callee-saved FPRs `d8..=d15`.
-    fprs: FxHashMap<VarId, u32>,
+    pub(super) fprs: FxHashMap<VarId, u32>,
     /// Number of callee-saved GPR pairs (`0..=4`) and FPR pairs (`0..=4`) saved in prologue.
-    saved_gpr_pairs: usize,
-    saved_fpr_pairs: usize,
+    pub(super) saved_gpr_pairs: usize,
+    pub(super) saved_fpr_pairs: usize,
     /// Total stack frame size (16-byte aligned) reserved below `x29`.
-    frame_size: u32,
+    pub(super) frame_size: u32,
     /// Active `Stmt::Block` exit labels and optional destination slots.
     blocks: FxHashMap<LabelId, (Label, Option<VarId>)>,
     /// Stack of enclosing `Stmt::Loop` `(header_label, loop_vars)`.
     loops: Vec<(Label, Vec<VarId>)>,
     /// Epilogue label for `Term::Return`.
-    epilogue: Label,
+    pub(super) epilogue: Label,
     /// Total runtime read counts per `VarId` (used for safe compare-and-branch / MADD / coalescing).
     use_counts: FxHashMap<VarId, u32>,
     /// True if any variables are pinned to caller-saved `x12..=x15` / `d16..=d23` (leaf functions only).
@@ -111,6 +219,15 @@ struct FnCtx {
     fused_builder: Option<ConsListBuilder>,
     /// If `Some(lbl)`, the current statement sits immediately before `lbl` (so a trailing `b lbl` is a no-op!).
     fallthrough_loop_lbl: Option<Label>,
+    /// True when the function suspends, fails, or contains `on_defect`/`on_fail`/`on_suspend` edges.
+    pub(super) has_control_edges: bool,
+    /// Recorded resume points `(state, saved_vars, dst, resume_label)` for state-machine functions.
+    pub(super) resumes: Vec<(u32, Vec<VarId>, Option<VarId>, Label)>,
+    /// Dedicated stack slot holding `rs` across a suspending `Callee::Op` call.
+    pub(super) temp_rs_slot: Option<i32>,
+    /// Dedicated stack slots holding incoming `(fr, in_val)` at resume entry.
+    pub(super) resume_fr_slot: Option<i32>,
+    pub(super) resume_in_slot: Option<i32>,
 }
 
 /// Describes a pure function whose body is a counted `0..limit` loop prepending `[elem, ..acc]`
@@ -126,6 +243,188 @@ pub(super) struct ConsListBuilder {
     pub(super) iv_init_param: Option<usize>,
     /// If `acc` is initialized from a function parameter (lifted `loop go(..., acc: [])`), its param index.
     pub(super) acc_init_param: Option<usize>,
+    /// True when the fused array elements have `Repr::Ref` (sets `DESC_REF_ARRAY`).
+    pub(super) elem_is_ref: bool,
+}
+
+// ---- Perceus RC descriptor constants & helpers (shared by AArch64 and x86_64) ----
+pub(super) const DESC_REF_ARRAY: u64 = 1u64 << 63;
+pub(super) const DESC_EXT: u64 = 1u64 << 62;
+pub(super) const DESC_BIN_SHIFT: u32 = 56;
+pub(super) const DESC_BIN_HUGE: u64 = 63;
+pub(super) const DESC_MASK_BITS: u64 = (1u64 << 56) - 1;
+pub(super) const RT_STATE_BINS_OFF: u32 = 32;
+pub(super) const RT_STATE_LIVE_OFF: u32 = 8;
+pub(super) const RT_STATE_EXIT_CODE_OFF: u32 = 16;
+pub(super) const RT_STATE_INIT_SKIP: u32 = 4096;
+pub(super) const SLAB_CHUNK_BYTES: u32 = 0x0020_0000; // 2 MiB
+pub(super) const SERVER_SLAB_CHUNK_BYTES: u32 = 0x0040_0000; // 4 MiB
+
+// Header `aux` tags (`[obj - 12]`, `u32`). Error enum objects use `enum_id + 1` (`1..0x8000_0000`).
+pub(super) const AUX_INTERRUPTED: u32 = 0x8000_0002;
+pub(super) const AUX_SELF_REFERENCE: u32 = 0x8000_0004;
+
+// M7 runtime state offsets inside the zeroed 4 KiB `rt_state` header (`+256..+504`).
+pub(super) const RT_STATE_DEFECT_OFF: u32 = 256;
+pub(super) const RT_STATE_FAILURE_OFF: u32 = 264;
+pub(super) const RT_STATE_LAST_RETIRED_OFF: u32 = 272;
+pub(super) const RT_STATE_SUSPENDING_OFF: u32 = 280;
+pub(super) const RT_STATE_SUSP_HEAD_OFF: u32 = 288;
+pub(super) const RT_STATE_SUSP_TAIL_OFF: u32 = 296;
+pub(super) const RT_STATE_SUSP_WAIT_OFF: u32 = 304;
+pub(super) const RT_STATE_SYNC_DEPTH_OFF: u32 = 312;
+pub(super) const RT_STATE_SYNC_DEFECT_OFF: u32 = 320;
+pub(super) const RT_STATE_HOLDS_OFF: u32 = 328;
+pub(super) const RT_STATE_BUDGET_OFF: u32 = 336;
+pub(super) const RT_STATE_WAIT_HEAD_OFF: u32 = 344;
+pub(super) const RT_STATE_WAIT_TAIL_OFF: u32 = 352;
+pub(super) const RT_STATE_QUEUE_HEAD_OFF: u32 = 360;
+pub(super) const RT_STATE_ROOT_OVER_OFF: u32 = 376;
+pub(super) const RT_STATE_ROOT_MODE_OFF: u32 = 384;
+pub(super) const RT_STATE_ROOT_VAL_OFF: u32 = 392;
+pub(super) const RT_STATE_RUN_ID_OFF: u32 = 408;
+pub(super) const RT_STATE_CUR_MAIN_OFF: u32 = 416;
+pub(super) const RT_STATE_CUR_IMPL_OFF: u32 = 424;
+pub(super) const RT_STATE_ARGC_OFF: u32 = 464;
+pub(super) const RT_STATE_ARGV_OFF: u32 = 472;
+pub(super) const RT_STATE_STDOUT_CLOSED_OFF: u32 = 480;
+pub(super) const RT_STATE_STDERR_CLOSED_OFF: u32 = 488;
+pub(super) const RT_STATE_CONSTS_OFF: u32 = 496;
+
+/// Maps payload byte size to `(bin_idx, block_size)` for the 28 LIFO bins, or `None` for huge
+/// OS-mapped allocations (`> 1 MiB`, `bin_idx = 63`).
+pub(super) fn rc_size_class(payload_bytes: usize) -> Option<(u64, u32)> {
+    let p = payload_bytes.max(16);
+    let total = (16 + p + 15) & !15;
+    if total <= 272 {
+        Some((((total >> 4) - 2) as u64, total as u32))
+    } else if total <= (1 << 20) {
+        let pow = usize::BITS - (total - 1).leading_zeros();
+        Some(((16 + (pow - 9)) as u64, 1u32 << pow))
+    } else {
+        None
+    }
+}
+
+pub(super) fn operand_repr(f: &Function, op: &Operand) -> Repr {
+    match op {
+        Operand::Var(v) => f.vars[*v].repr,
+        Operand::Const(Const::String(_)) => Repr::Ref,
+        Operand::Const(
+            Const::Int(_) | Const::Int64(_) | Const::Float(_) | Const::Bool(_) | Const::Unit,
+        ) => Repr::I64,
+    }
+}
+
+pub(super) fn array_elem_is_ref(core: &emela_core::Module, ty: emela_core::TypeId) -> bool {
+    matches!(core.ty(ty), emela_core::Type::Array(elem) if emela_lir::repr_of(core, *elem) == Repr::Ref)
+}
+
+pub(super) fn compute_ref_mask_bits(
+    f: &Function,
+    first_slot: usize,
+    args: &[Operand],
+) -> Option<u64> {
+    if first_slot + args.len() > 56 {
+        return None;
+    }
+    let mut mask = 0u64;
+    for (i, arg) in args.iter().enumerate() {
+        if operand_repr(f, arg) == Repr::Ref {
+            mask |= 1u64 << (first_slot + i);
+        }
+    }
+    Some(mask)
+}
+
+pub(super) fn build_ext_mask_blob(f: &Function, first_slot: usize, args: &[Operand]) -> Vec<u8> {
+    let total_slots = first_slot + args.len();
+    let n_words = total_slots.div_ceil(64);
+    let mut words = vec![0u64; n_words];
+    for (i, arg) in args.iter().enumerate() {
+        if operand_repr(f, arg) == Repr::Ref {
+            let slot = first_slot + i;
+            words[slot / 64] |= 1u64 << (slot % 64);
+        }
+    }
+    let mut blob = Vec::with_capacity(8 + n_words * 8);
+    blob.extend_from_slice(&(n_words as u64).to_le_bytes());
+    for w in words {
+        blob.extend_from_slice(&w.to_le_bytes());
+    }
+    blob
+}
+
+pub(super) fn compute_capture_mask_bits(
+    f: &Function,
+    first_slot: usize,
+    captures: &[VarId],
+) -> Option<u64> {
+    if first_slot + captures.len() > 56 {
+        return None;
+    }
+    let mut mask = 0u64;
+    for (i, &cap) in captures.iter().enumerate() {
+        if f.vars[cap].repr == Repr::Ref {
+            mask |= 1u64 << (first_slot + i);
+        }
+    }
+    Some(mask)
+}
+
+pub(super) fn build_ext_capture_mask_blob(
+    f: &Function,
+    first_slot: usize,
+    captures: &[VarId],
+) -> Vec<u8> {
+    let total_slots = first_slot + captures.len();
+    let n_words = total_slots.div_ceil(64);
+    let mut words = vec![0u64; n_words];
+    for (i, &cap) in captures.iter().enumerate() {
+        if f.vars[cap].repr == Repr::Ref {
+            let slot = first_slot + i;
+            words[slot / 64] |= 1u64 << (slot % 64);
+        }
+    }
+    let mut blob = Vec::with_capacity(8 + n_words * 8);
+    blob.extend_from_slice(&(n_words as u64).to_le_bytes());
+    for w in words {
+        blob.extend_from_slice(&w.to_le_bytes());
+    }
+    blob
+}
+
+pub(super) fn seq_has_rc_ops(f: &Function, seq_id: SeqId) -> bool {
+    let seq = &f.seqs[seq_id];
+    for &sid in &seq.stmts {
+        match &f.stmts[sid] {
+            Stmt::Dup(_) | Stmt::Drop(_) => return true,
+            Stmt::If { then, else_, .. } => {
+                if seq_has_rc_ops(f, *then) || seq_has_rc_ops(f, *else_) {
+                    return true;
+                }
+            }
+            Stmt::Switch { cases, default, .. } => {
+                if cases.iter().any(|c| seq_has_rc_ops(f, c.body))
+                    || default.is_some_and(|d| seq_has_rc_ops(f, d))
+                {
+                    return true;
+                }
+            }
+            Stmt::Loop { body, .. } | Stmt::Block { body, .. } => {
+                if seq_has_rc_ops(f, *body) {
+                    return true;
+                }
+            }
+            Stmt::Protect { body, cleanup, .. } => {
+                if seq_has_rc_ops(f, *body) || seq_has_rc_ops(f, *cleanup) {
+                    return true;
+                }
+            }
+            Stmt::Let { .. } => {}
+        }
+    }
+    false
 }
 
 /// Computes Warren's exact unsigned 32-bit magic multiplier `(m_u32, shift)` for signed 32-bit
@@ -427,204 +726,1503 @@ pub(super) struct GuardedArrayLoop {
     pub(super) has_nested_guards: bool,
 }
 
-pub(super) fn fn_has_calls(
-    core: &emela_core::Module,
-    deep_plans: &FxHashMap<emela_core::TypeId, DeepDropPlan>,
-    f: &Function,
-    seq_id: SeqId,
-) -> bool {
-    let seq = &f.seqs[seq_id];
-    for &stmt_id in &seq.stmts {
-        match &f.stmts[stmt_id] {
-            Stmt::Let { dst, value, .. } => match value {
-                Value::Call { .. }
-                | Value::Runtime { .. }
-                | Value::Tuple(_)
-                | Value::List { .. }
-                | Value::MakeClosure { .. }
-                | Value::Handler { .. }
-                | Value::Fiber { .. } => return true,
-                Value::Make { .. } => {
-                    if dst.is_some_and(|d| f.vars[d].repr == Repr::Ref) {
-                        return true;
+/// Demand-driven flags controlling which string runtime helpers and Unicode tables are emitted.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct StringRuntimeNeeds {
+    pub(super) string_length: bool,
+    pub(super) string_chars: bool,
+    pub(super) string_split: bool,
+    pub(super) contains: bool,
+    pub(super) starts_with: bool,
+    pub(super) ends_with: bool,
+    pub(super) string_trim: bool,
+    pub(super) ascii_case: bool,
+    pub(super) code_points: bool,
+    pub(super) from_code_point: bool,
+    pub(super) str_cmp: bool,
+    pub(super) show_string: bool,
+    pub(super) float_to_string: bool,
+}
+
+impl StringRuntimeNeeds {
+    pub(super) fn str_find(self) -> bool {
+        self.contains || self.string_split
+    }
+
+    pub(super) fn grapheme_tables(self) -> bool {
+        self.string_length || self.string_chars
+    }
+
+    pub(super) fn utf8_next(self) -> bool {
+        self.grapheme_tables() || self.string_trim || self.code_points
+    }
+
+    pub(super) fn str_from_slice(self) -> bool {
+        self.string_chars || self.string_split || self.string_trim
+    }
+
+    pub(super) fn any(self) -> bool {
+        self.string_length
+            || self.string_chars
+            || self.string_split
+            || self.contains
+            || self.starts_with
+            || self.ends_with
+            || self.string_trim
+            || self.ascii_case
+            || self.code_points
+            || self.from_code_point
+            || self.str_cmp
+            || self.show_string
+            || self.float_to_string
+    }
+}
+
+/// Scans reachable function bodies in `m` to collect required string runtime helpers.
+pub(super) fn collect_string_runtime_needs(m: &Module) -> StringRuntimeNeeds {
+    fn walk_seq(f: &Function, seq_id: SeqId, needs: &mut StringRuntimeNeeds) {
+        let seq = &f.seqs[seq_id];
+        for &stmt_id in &seq.stmts {
+            match &f.stmts[stmt_id] {
+                Stmt::Let {
+                    value, on_defect, ..
+                } => {
+                    match value {
+                        Value::Builtin { op, .. } => match op {
+                            Builtin::StringLength => needs.string_length = true,
+                            Builtin::StringChars => needs.string_chars = true,
+                            Builtin::StringSplit => {
+                                needs.string_split = true;
+                                needs.string_chars = true;
+                            }
+                            Builtin::StringContains => needs.contains = true,
+                            Builtin::StringStartsWith => needs.starts_with = true,
+                            Builtin::StringEndsWith => needs.ends_with = true,
+                            Builtin::StringTrim => needs.string_trim = true,
+                            Builtin::StringAsciiLower | Builtin::StringAsciiUpper => {
+                                needs.ascii_case = true;
+                            }
+                            Builtin::StringCodePoints => needs.code_points = true,
+                            Builtin::StringFromCodePoint => needs.from_code_point = true,
+                            Builtin::FloatToString
+                            | Builtin::FloatFloor
+                            | Builtin::FloatCeil
+                            | Builtin::FloatRound
+                            | Builtin::FloatTruncate => needs.float_to_string = true,
+                            Builtin::StringByteSize
+                            | Builtin::StringAppend
+                            | Builtin::StringJoin
+                            | Builtin::ShowNested
+                            | Builtin::ShowString
+                            | Builtin::IntToString
+                            | Builtin::IntParse
+                            | Builtin::IntCheckedAdd
+                            | Builtin::IntCheckedSub
+                            | Builtin::Int64FromInt
+                            | Builtin::Int64ToInt
+                            | Builtin::Int64ToString
+                            | Builtin::Int64CheckedAdd
+                            | Builtin::Int64CheckedSub
+                            | Builtin::UInt8FromInt
+                            | Builtin::UInt8ToInt
+                            | Builtin::UInt8FromIntBits
+                            | Builtin::UInt8ToString
+                            | Builtin::UInt8Parse
+                            | Builtin::UInt8CheckedAdd
+                            | Builtin::UInt8CheckedSub
+                            | Builtin::UIntFromInt64
+                            | Builtin::UIntToInt64
+                            | Builtin::UIntFromIntBits
+                            | Builtin::UIntToIntBits
+                            | Builtin::UIntToString
+                            | Builtin::UIntParse
+                            | Builtin::UIntCheckedAdd
+                            | Builtin::UIntCheckedSub
+                            | Builtin::UInt64FromUInt
+                            | Builtin::UInt64ToUInt
+                            | Builtin::UInt64FromInt64
+                            | Builtin::UInt64ToInt64
+                            | Builtin::UInt64FromInt64Bits
+                            | Builtin::UInt64ToInt64Bits
+                            | Builtin::UInt64ToString
+                            | Builtin::UInt64Parse
+                            | Builtin::UInt64CheckedAdd
+                            | Builtin::UInt64CheckedSub
+                            | Builtin::IntBitAnd
+                            | Builtin::UIntBitAnd
+                            | Builtin::UInt8BitAnd
+                            | Builtin::IntBitOr
+                            | Builtin::UIntBitOr
+                            | Builtin::UInt8BitOr
+                            | Builtin::IntBitXor
+                            | Builtin::UIntBitXor
+                            | Builtin::UInt8BitXor
+                            | Builtin::IntBitNot
+                            | Builtin::UIntBitNot
+                            | Builtin::UInt8BitNot
+                            | Builtin::Int64BitAnd
+                            | Builtin::UInt64BitAnd
+                            | Builtin::Int64BitOr
+                            | Builtin::UInt64BitOr
+                            | Builtin::Int64BitXor
+                            | Builtin::UInt64BitXor
+                            | Builtin::Int64BitNot
+                            | Builtin::UInt64BitNot
+                            | Builtin::IntShiftLeft
+                            | Builtin::IntShiftRight
+                            | Builtin::IntShiftRightUnsigned
+                            | Builtin::Int64ShiftLeft
+                            | Builtin::Int64ShiftRight
+                            | Builtin::Int64ShiftRightUnsigned
+                            | Builtin::UInt8ShiftLeft
+                            | Builtin::UInt8ShiftRight
+                            | Builtin::UIntShiftLeft
+                            | Builtin::UIntShiftRight
+                            | Builtin::UInt64ShiftLeft
+                            | Builtin::UInt64ShiftRight
+                            | Builtin::FloatFromInt
+                            | Builtin::FloatParse
+                            | Builtin::ArrayFromList
+                            | Builtin::ArrayToList
+                            | Builtin::ArraySize
+                            | Builtin::ArrayGet
+                            | Builtin::ArrayGetOr
+                            | Builtin::ArrayLoadUnchecked
+                            | Builtin::ArraySet
+                            | Builtin::ArraySlice
+                            | Builtin::ArrayConcat
+                            | Builtin::ArrayMapRange
+                            | Builtin::BytesFromList
+                            | Builtin::BytesToList
+                            | Builtin::BytesSize
+                            | Builtin::BytesGet
+                            | Builtin::BytesSlice
+                            | Builtin::BytesConcat
+                            | Builtin::BytesEncodeUtf8
+                            | Builtin::BytesDecodeValidUtf8
+                            | Builtin::Panic
+                            | Builtin::Todo
+                            | Builtin::Dbg
+                            | Builtin::Inspect
+                            | Builtin::DebugPrint
+                            | Builtin::AssertFail
+                            | Builtin::CellNew
+                            | Builtin::CellGet
+                            | Builtin::CellSet => {}
+                        },
+                        Value::Prim { ty, .. } if *ty == PrimTy::String => {
+                            needs.str_cmp = true;
+                        }
+                        Value::Runtime {
+                            op: RuntimeOp::ShowString,
+                            ..
+                        } => {
+                            needs.show_string = true;
+                        }
+                        Value::Const(_)
+                        | Value::Prim { .. }
+                        | Value::Call { .. }
+                        | Value::Make { .. }
+                        | Value::Field { .. }
+                        | Value::Tag(_)
+                        | Value::Tuple(_)
+                        | Value::TupleGet { .. }
+                        | Value::List { .. }
+                        | Value::ListIsEmpty(_)
+                        | Value::ListHead(_)
+                        | Value::ListTail(_)
+                        | Value::FnRef(_)
+                        | Value::Closure(_)
+                        | Value::MakeClosure { .. }
+                        | Value::EnvGet { .. }
+                        | Value::EvLookup { .. }
+                        | Value::EvExtend { .. }
+                        | Value::Handler { .. }
+                        | Value::Fiber { .. }
+                        | Value::Runtime { .. }
+                        | Value::Coerce(_)
+                        | Value::IsError { .. }
+                        | Value::AsError { .. } => {}
+                    }
+                    if let Some(d_seq) = on_defect {
+                        walk_seq(f, *d_seq, needs);
+                    }
+                    if let Value::Call {
+                        on_fail: Some(emela_lir::OnFail::Handle { body, .. }),
+                        ..
+                    }
+                    | Value::Fiber {
+                        on_fail: Some(emela_lir::OnFail::Handle { body, .. }),
+                        ..
+                    } = value
+                    {
+                        walk_seq(f, *body, needs);
                     }
                 }
-                Value::Builtin { op, .. } => match op {
-                    Builtin::Int64FromInt
-                    | Builtin::Int64ToInt
-                    | Builtin::UIntFromIntBits
-                    | Builtin::UIntToIntBits
-                    | Builtin::UInt8ToInt
-                    | Builtin::UInt8FromIntBits
-                    | Builtin::UIntToInt64
-                    | Builtin::UInt64FromUInt
-                    | Builtin::UInt64FromInt64Bits
-                    | Builtin::UInt64ToInt64Bits
-                    | Builtin::IntBitAnd
-                    | Builtin::UIntBitAnd
-                    | Builtin::UInt8BitAnd
-                    | Builtin::IntBitOr
-                    | Builtin::UIntBitOr
-                    | Builtin::UInt8BitOr
-                    | Builtin::IntBitXor
-                    | Builtin::UIntBitXor
-                    | Builtin::UInt8BitXor
-                    | Builtin::IntBitNot
-                    | Builtin::UIntBitNot
-                    | Builtin::UInt8BitNot
-                    | Builtin::Int64BitAnd
-                    | Builtin::UInt64BitAnd
-                    | Builtin::Int64BitOr
-                    | Builtin::UInt64BitOr
-                    | Builtin::Int64BitXor
-                    | Builtin::UInt64BitXor
-                    | Builtin::Int64BitNot
-                    | Builtin::UInt64BitNot
-                    | Builtin::IntShiftLeft
-                    | Builtin::IntShiftRight
-                    | Builtin::IntShiftRightUnsigned
-                    | Builtin::Int64ShiftLeft
-                    | Builtin::Int64ShiftRight
-                    | Builtin::Int64ShiftRightUnsigned
-                    | Builtin::UInt8ShiftLeft
-                    | Builtin::UInt8ShiftRight
-                    | Builtin::UIntShiftLeft
-                    | Builtin::UIntShiftRight
-                    | Builtin::UInt64ShiftLeft
-                    | Builtin::UInt64ShiftRight
-                    | Builtin::FloatFromInt
-                    | Builtin::FloatFloor
-                    | Builtin::FloatCeil
-                    | Builtin::FloatRound
-                    | Builtin::FloatTruncate
-                    | Builtin::StringByteSize
-                    | Builtin::ArraySize
-                    | Builtin::ArrayGetOr
-                    | Builtin::ArrayLoadUnchecked => {}
-                    Builtin::StringAppend
-                    | Builtin::StringJoin
-                    | Builtin::IntToString
-                    | Builtin::Int64ToString
-                    | Builtin::UInt8ToString
-                    | Builtin::UIntToString
-                    | Builtin::UInt64ToString
-                    | Builtin::ArrayFromList
-                    | Builtin::ArrayToList
-                    | Builtin::ArrayGet
-                    | Builtin::ArraySet
-                    | Builtin::ArraySlice
-                    | Builtin::ArrayConcat
-                    | Builtin::ArrayMapRange
-                    | Builtin::StringLength
-                    | Builtin::StringContains
-                    | Builtin::StringStartsWith
-                    | Builtin::StringEndsWith
-                    | Builtin::StringSplit
-                    | Builtin::StringChars
-                    | Builtin::StringTrim
-                    | Builtin::StringCodePoints
-                    | Builtin::StringFromCodePoint
-                    | Builtin::StringAsciiLower
-                    | Builtin::StringAsciiUpper
-                    | Builtin::ShowNested
-                    | Builtin::IntParse
-                    | Builtin::IntCheckedAdd
-                    | Builtin::IntCheckedSub
-                    | Builtin::Int64CheckedAdd
-                    | Builtin::Int64CheckedSub
-                    | Builtin::UInt8FromInt
-                    | Builtin::UInt8Parse
-                    | Builtin::UInt8CheckedAdd
-                    | Builtin::UInt8CheckedSub
-                    | Builtin::UIntFromInt64
-                    | Builtin::UIntParse
-                    | Builtin::UIntCheckedAdd
-                    | Builtin::UIntCheckedSub
-                    | Builtin::UInt64ToUInt
-                    | Builtin::UInt64FromInt64
-                    | Builtin::UInt64ToInt64
-                    | Builtin::UInt64Parse
-                    | Builtin::UInt64CheckedAdd
-                    | Builtin::UInt64CheckedSub
-                    | Builtin::FloatToString
-                    | Builtin::FloatParse
-                    | Builtin::BytesFromList
-                    | Builtin::BytesToList
-                    | Builtin::BytesSize
-                    | Builtin::BytesGet
-                    | Builtin::BytesSlice
-                    | Builtin::BytesConcat
-                    | Builtin::BytesEncodeUtf8
-                    | Builtin::BytesDecodeValidUtf8
-                    | Builtin::Panic
-                    | Builtin::Todo
-                    | Builtin::Dbg
-                    | Builtin::Inspect
-                    | Builtin::CellNew
-                    | Builtin::CellGet
-                    | Builtin::CellSet
-                    | Builtin::ShowString
-                    | Builtin::DebugPrint
-                    | Builtin::AssertFail => return true,
+                Stmt::If { then, else_, .. } => {
+                    walk_seq(f, *then, needs);
+                    walk_seq(f, *else_, needs);
+                }
+                Stmt::Switch { cases, default, .. } => {
+                    for c in cases {
+                        walk_seq(f, c.body, needs);
+                    }
+                    if let Some(def) = default {
+                        walk_seq(f, *def, needs);
+                    }
+                }
+                Stmt::Loop { body, .. } | Stmt::Block { body, .. } => {
+                    walk_seq(f, *body, needs);
+                }
+                Stmt::Protect { body, cleanup, .. } => {
+                    walk_seq(f, *body, needs);
+                    walk_seq(f, *cleanup, needs);
+                }
+                Stmt::Dup(_) | Stmt::Drop(_) => {}
+            }
+        }
+    }
+
+    let mut needs = StringRuntimeNeeds::default();
+    for (_, f) in m.functions.iter() {
+        if let Some(body) = f.body {
+            walk_seq(f, body, &mut needs);
+        }
+    }
+    needs
+}
+
+/// Demand-driven flags controlling which numeric parsing runtime helpers are emitted.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct NumericRuntimeNeeds {
+    pub(super) int_parse: bool,
+    pub(super) uint_parse: bool,
+    pub(super) float_parse: bool,
+}
+
+impl NumericRuntimeNeeds {
+    #[allow(dead_code)]
+    pub(super) fn any(&self) -> bool {
+        self.int_parse || self.uint_parse || self.float_parse
+    }
+}
+
+/// Demand-driven flags controlling host boundary, module `const`, and defect formatting helpers.
+#[derive(Debug, Default, Clone)]
+pub(super) struct HostRuntimeNeeds {
+    pub(super) uses_args: bool,
+    pub(super) uses_stdout: bool,
+    pub(super) uses_stderr: bool,
+    pub(super) const_indices: FxHashMap<FnId, usize>,
+    pub(super) const_count: usize,
+    pub(super) uses_shift_defect: bool,
+    pub(super) uses_float_int_defect: bool,
+}
+
+impl HostRuntimeNeeds {
+    #[allow(dead_code)]
+    pub(super) fn needs_entry_init(&self) -> bool {
+        self.uses_args || self.uses_stdout || self.uses_stderr
+    }
+}
+
+pub(super) fn collect_numeric_runtime_needs(m: &Module) -> NumericRuntimeNeeds {
+    fn walk_seq(f: &Function, seq_id: SeqId, needs: &mut NumericRuntimeNeeds) {
+        let seq = &f.seqs[seq_id];
+        for &sid in &seq.stmts {
+            match &f.stmts[sid] {
+                Stmt::Let {
+                    value, on_defect, ..
+                } => {
+                    if let Value::Builtin { op, .. } = value {
+                        match op {
+                            Builtin::IntParse => needs.int_parse = true,
+                            Builtin::UInt8Parse | Builtin::UIntParse | Builtin::UInt64Parse => {
+                                needs.uint_parse = true;
+                            }
+                            Builtin::FloatParse => needs.float_parse = true,
+                            Builtin::StringLength
+                            | Builtin::StringByteSize
+                            | Builtin::StringAppend
+                            | Builtin::StringContains
+                            | Builtin::StringStartsWith
+                            | Builtin::StringEndsWith
+                            | Builtin::StringSplit
+                            | Builtin::StringChars
+                            | Builtin::StringJoin
+                            | Builtin::StringTrim
+                            | Builtin::StringCodePoints
+                            | Builtin::StringFromCodePoint
+                            | Builtin::StringAsciiLower
+                            | Builtin::StringAsciiUpper
+                            | Builtin::ShowNested
+                            | Builtin::ShowString
+                            | Builtin::IntToString
+                            | Builtin::IntCheckedAdd
+                            | Builtin::IntCheckedSub
+                            | Builtin::IntBitAnd
+                            | Builtin::IntBitOr
+                            | Builtin::IntBitXor
+                            | Builtin::IntBitNot
+                            | Builtin::IntShiftLeft
+                            | Builtin::IntShiftRight
+                            | Builtin::IntShiftRightUnsigned
+                            | Builtin::Int64FromInt
+                            | Builtin::Int64ToString
+                            | Builtin::Int64ToInt
+                            | Builtin::Int64BitAnd
+                            | Builtin::Int64BitOr
+                            | Builtin::Int64BitXor
+                            | Builtin::Int64BitNot
+                            | Builtin::Int64ShiftLeft
+                            | Builtin::Int64ShiftRight
+                            | Builtin::Int64ShiftRightUnsigned
+                            | Builtin::Int64CheckedAdd
+                            | Builtin::Int64CheckedSub
+                            | Builtin::UInt8ToInt
+                            | Builtin::UInt8FromInt
+                            | Builtin::UInt8FromIntBits
+                            | Builtin::UInt8ToString
+                            | Builtin::UInt8CheckedAdd
+                            | Builtin::UInt8CheckedSub
+                            | Builtin::UInt8BitAnd
+                            | Builtin::UInt8BitOr
+                            | Builtin::UInt8BitXor
+                            | Builtin::UInt8BitNot
+                            | Builtin::UInt8ShiftLeft
+                            | Builtin::UInt8ShiftRight
+                            | Builtin::UIntToInt64
+                            | Builtin::UIntFromInt64
+                            | Builtin::UIntFromIntBits
+                            | Builtin::UIntToIntBits
+                            | Builtin::UIntToString
+                            | Builtin::UIntCheckedAdd
+                            | Builtin::UIntCheckedSub
+                            | Builtin::UIntBitAnd
+                            | Builtin::UIntBitOr
+                            | Builtin::UIntBitXor
+                            | Builtin::UIntBitNot
+                            | Builtin::UIntShiftLeft
+                            | Builtin::UIntShiftRight
+                            | Builtin::UInt64FromUInt
+                            | Builtin::UInt64ToUInt
+                            | Builtin::UInt64FromInt64
+                            | Builtin::UInt64ToInt64
+                            | Builtin::UInt64FromInt64Bits
+                            | Builtin::UInt64ToInt64Bits
+                            | Builtin::UInt64ToString
+                            | Builtin::UInt64CheckedAdd
+                            | Builtin::UInt64CheckedSub
+                            | Builtin::UInt64BitAnd
+                            | Builtin::UInt64BitOr
+                            | Builtin::UInt64BitXor
+                            | Builtin::UInt64BitNot
+                            | Builtin::UInt64ShiftLeft
+                            | Builtin::UInt64ShiftRight
+                            | Builtin::FloatToString
+                            | Builtin::FloatFromInt
+                            | Builtin::FloatFloor
+                            | Builtin::FloatCeil
+                            | Builtin::FloatRound
+                            | Builtin::FloatTruncate
+                            | Builtin::BytesFromList
+                            | Builtin::BytesToList
+                            | Builtin::BytesSize
+                            | Builtin::BytesGet
+                            | Builtin::BytesSlice
+                            | Builtin::BytesConcat
+                            | Builtin::BytesEncodeUtf8
+                            | Builtin::BytesDecodeValidUtf8
+                            | Builtin::ArrayFromList
+                            | Builtin::ArrayToList
+                            | Builtin::ArraySize
+                            | Builtin::ArrayGet
+                            | Builtin::ArrayGetOr
+                            | Builtin::ArrayLoadUnchecked
+                            | Builtin::ArraySet
+                            | Builtin::ArraySlice
+                            | Builtin::ArrayConcat
+                            | Builtin::ArrayMapRange
+                            | Builtin::Panic
+                            | Builtin::Todo
+                            | Builtin::Dbg
+                            | Builtin::Inspect
+                            | Builtin::DebugPrint
+                            | Builtin::AssertFail
+                            | Builtin::CellNew
+                            | Builtin::CellGet
+                            | Builtin::CellSet => {}
+                        }
+                    }
+                    if let Value::Call {
+                        on_fail: Some(emela_lir::OnFail::Handle { body, .. }),
+                        ..
+                    }
+                    | Value::Fiber {
+                        on_fail: Some(emela_lir::OnFail::Handle { body, .. }),
+                        ..
+                    } = value
+                    {
+                        walk_seq(f, *body, needs);
+                    }
+                    if let Some(d) = on_defect {
+                        walk_seq(f, *d, needs);
+                    }
+                }
+                Stmt::If { then, else_, .. } => {
+                    walk_seq(f, *then, needs);
+                    walk_seq(f, *else_, needs);
+                }
+                Stmt::Switch { cases, default, .. } => {
+                    for c in cases {
+                        walk_seq(f, c.body, needs);
+                    }
+                    if let Some(d) = default {
+                        walk_seq(f, *d, needs);
+                    }
+                }
+                Stmt::Loop { body, .. } | Stmt::Block { body, .. } => walk_seq(f, *body, needs),
+                Stmt::Protect { body, cleanup, .. } => {
+                    walk_seq(f, *body, needs);
+                    walk_seq(f, *cleanup, needs);
+                }
+                Stmt::Dup(_) | Stmt::Drop(_) => {}
+            }
+        }
+    }
+    let mut needs = NumericRuntimeNeeds::default();
+    for (_, f) in m.functions.iter() {
+        if let Some(body) = f.body {
+            walk_seq(f, body, &mut needs);
+        }
+    }
+    needs
+}
+
+pub(super) fn collect_host_runtime_needs(m: &Module) -> HostRuntimeNeeds {
+    fn walk_seq(f: &Function, seq_id: SeqId, needs: &mut HostRuntimeNeeds) {
+        let seq = &f.seqs[seq_id];
+        for &sid in &seq.stmts {
+            match &f.stmts[sid] {
+                Stmt::Let {
+                    value, on_defect, ..
+                } => {
+                    if let Value::Builtin { op, .. } = value {
+                        match op {
+                            Builtin::IntShiftLeft
+                            | Builtin::IntShiftRight
+                            | Builtin::IntShiftRightUnsigned
+                            | Builtin::Int64ShiftLeft
+                            | Builtin::Int64ShiftRight
+                            | Builtin::Int64ShiftRightUnsigned
+                            | Builtin::UInt8ShiftLeft
+                            | Builtin::UInt8ShiftRight
+                            | Builtin::UIntShiftLeft
+                            | Builtin::UIntShiftRight
+                            | Builtin::UInt64ShiftLeft
+                            | Builtin::UInt64ShiftRight => needs.uses_shift_defect = true,
+                            Builtin::FloatFloor
+                            | Builtin::FloatCeil
+                            | Builtin::FloatRound
+                            | Builtin::FloatTruncate => needs.uses_float_int_defect = true,
+                            Builtin::StringLength
+                            | Builtin::StringByteSize
+                            | Builtin::StringAppend
+                            | Builtin::StringContains
+                            | Builtin::StringStartsWith
+                            | Builtin::StringEndsWith
+                            | Builtin::StringSplit
+                            | Builtin::StringChars
+                            | Builtin::StringJoin
+                            | Builtin::StringTrim
+                            | Builtin::StringCodePoints
+                            | Builtin::StringFromCodePoint
+                            | Builtin::StringAsciiLower
+                            | Builtin::StringAsciiUpper
+                            | Builtin::ShowNested
+                            | Builtin::ShowString
+                            | Builtin::IntToString
+                            | Builtin::IntParse
+                            | Builtin::IntCheckedAdd
+                            | Builtin::IntCheckedSub
+                            | Builtin::IntBitAnd
+                            | Builtin::IntBitOr
+                            | Builtin::IntBitXor
+                            | Builtin::IntBitNot
+                            | Builtin::Int64FromInt
+                            | Builtin::Int64ToString
+                            | Builtin::Int64ToInt
+                            | Builtin::Int64BitAnd
+                            | Builtin::Int64BitOr
+                            | Builtin::Int64BitXor
+                            | Builtin::Int64BitNot
+                            | Builtin::Int64CheckedAdd
+                            | Builtin::Int64CheckedSub
+                            | Builtin::UInt8ToInt
+                            | Builtin::UInt8FromInt
+                            | Builtin::UInt8FromIntBits
+                            | Builtin::UInt8ToString
+                            | Builtin::UInt8Parse
+                            | Builtin::UInt8CheckedAdd
+                            | Builtin::UInt8CheckedSub
+                            | Builtin::UInt8BitAnd
+                            | Builtin::UInt8BitOr
+                            | Builtin::UInt8BitXor
+                            | Builtin::UInt8BitNot
+                            | Builtin::UIntToInt64
+                            | Builtin::UIntFromInt64
+                            | Builtin::UIntFromIntBits
+                            | Builtin::UIntToIntBits
+                            | Builtin::UIntToString
+                            | Builtin::UIntParse
+                            | Builtin::UIntCheckedAdd
+                            | Builtin::UIntCheckedSub
+                            | Builtin::UIntBitAnd
+                            | Builtin::UIntBitOr
+                            | Builtin::UIntBitXor
+                            | Builtin::UIntBitNot
+                            | Builtin::UInt64FromUInt
+                            | Builtin::UInt64ToUInt
+                            | Builtin::UInt64FromInt64
+                            | Builtin::UInt64ToInt64
+                            | Builtin::UInt64FromInt64Bits
+                            | Builtin::UInt64ToInt64Bits
+                            | Builtin::UInt64ToString
+                            | Builtin::UInt64Parse
+                            | Builtin::UInt64CheckedAdd
+                            | Builtin::UInt64CheckedSub
+                            | Builtin::UInt64BitAnd
+                            | Builtin::UInt64BitOr
+                            | Builtin::UInt64BitXor
+                            | Builtin::UInt64BitNot
+                            | Builtin::FloatToString
+                            | Builtin::FloatFromInt
+                            | Builtin::FloatParse
+                            | Builtin::BytesFromList
+                            | Builtin::BytesToList
+                            | Builtin::BytesSize
+                            | Builtin::BytesGet
+                            | Builtin::BytesSlice
+                            | Builtin::BytesConcat
+                            | Builtin::BytesEncodeUtf8
+                            | Builtin::BytesDecodeValidUtf8
+                            | Builtin::ArrayFromList
+                            | Builtin::ArrayToList
+                            | Builtin::ArraySize
+                            | Builtin::ArrayGet
+                            | Builtin::ArrayGetOr
+                            | Builtin::ArrayLoadUnchecked
+                            | Builtin::ArraySet
+                            | Builtin::ArraySlice
+                            | Builtin::ArrayConcat
+                            | Builtin::ArrayMapRange
+                            | Builtin::Dbg
+                            | Builtin::Inspect
+                            | Builtin::DebugPrint
+                            | Builtin::CellNew
+                            | Builtin::CellGet
+                            | Builtin::CellSet => {}
+                            Builtin::Panic | Builtin::Todo | Builtin::AssertFail => {
+                                needs.uses_stderr = true;
+                            }
+                        }
+                    }
+                    if matches!(
+                        value,
+                        Value::Runtime {
+                            op: RuntimeOp::DebugPrint,
+                            ..
+                        }
+                    ) {
+                        needs.uses_stderr = true;
+                    }
+                    if let Value::Call {
+                        on_fail: Some(emela_lir::OnFail::Handle { body, .. }),
+                        ..
+                    }
+                    | Value::Fiber {
+                        on_fail: Some(emela_lir::OnFail::Handle { body, .. }),
+                        ..
+                    } = value
+                    {
+                        walk_seq(f, *body, needs);
+                    }
+                    if let Some(d) = on_defect {
+                        walk_seq(f, *d, needs);
+                    }
+                }
+                Stmt::If { then, else_, .. } => {
+                    walk_seq(f, *then, needs);
+                    walk_seq(f, *else_, needs);
+                }
+                Stmt::Switch { cases, default, .. } => {
+                    for c in cases {
+                        walk_seq(f, c.body, needs);
+                    }
+                    if let Some(d) = default {
+                        walk_seq(f, *d, needs);
+                    }
+                }
+                Stmt::Loop { body, .. } | Stmt::Block { body, .. } => walk_seq(f, *body, needs),
+                Stmt::Protect { body, cleanup, .. } => {
+                    walk_seq(f, *body, needs);
+                    walk_seq(f, *cleanup, needs);
+                }
+                Stmt::Dup(_) | Stmt::Drop(_) => {}
+            }
+        }
+    }
+    let mut needs = HostRuntimeNeeds::default();
+    for (id, f) in m.functions.iter() {
+        if f.external.is_some() {
+            match f.name.as_str() {
+                "Std.Process.arg_count" | "Std.Process.arg_at" => needs.uses_args = true,
+                "Std.Process.write_stdout" | "Std.Console.console_log" => needs.uses_stdout = true,
+                "Std.Process.write_stderr" | "Std.Console.console_error" => {
+                    needs.uses_stderr = true;
+                }
+                _ => {}
+            }
+        }
+        if f.fails {
+            needs.uses_stderr = true;
+        }
+        if f.constant {
+            let idx = needs.const_count;
+            needs.const_indices.insert(id, idx);
+            needs.const_count += 1;
+        }
+        if let Some(body) = f.body {
+            walk_seq(f, body, &mut needs);
+        }
+    }
+    needs
+}
+
+/// Demand-driven flags controlling which `Std.Bytes` runtime helpers are emitted.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct BytesRuntimeNeeds {
+    pub(super) from_list: bool,
+    pub(super) to_list: bool,
+    pub(super) get: bool,
+    pub(super) slice: bool,
+    pub(super) concat: bool,
+}
+
+/// Demand-driven flags controlling which M7 runtime helpers are emitted.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct EffectRuntimeNeeds {
+    pub(super) needs_rt_state: bool,
+    pub(super) needs_effects_runtime: bool,
+    pub(super) needs_fiber_runtime: bool,
+    pub(super) needs_ev_helpers: bool,
+    pub(super) needs_defect_resume: bool,
+}
+
+pub(super) fn is_machine(f: &Function) -> bool {
+    f.suspends
+        && f.body.is_some()
+        && f.stmts.iter().any(|(_, s)| {
+            matches!(
+                s,
+                Stmt::Let {
+                    on_suspend: Some(_),
+                    ..
+                }
+            )
+        })
+}
+
+pub(super) fn fn_has_suspending_op(m: &Module, f: &Function) -> bool {
+    f.stmts.iter().any(|(_, s)| {
+        matches!(
+            s,
+            Stmt::Let {
+                value: Value::Call {
+                    callee: Callee::Op { effect, op, .. },
+                    ..
                 },
-                Value::Const(_)
-                | Value::Prim { .. }
-                | Value::Field { .. }
-                | Value::TupleGet { .. }
-                | Value::Tag(_)
-                | Value::Coerce(_)
-                | Value::ListIsEmpty(_)
-                | Value::ListHead(_)
-                | Value::ListTail(_)
-                | Value::EnvGet { .. }
-                | Value::EvLookup { .. }
-                | Value::EvExtend { .. }
-                | Value::FnRef(_)
-                | Value::Closure(_)
-                | Value::IsError { .. }
-                | Value::AsError { .. } => {}
-            },
+                ..
+            } if m.core.effects[*effect].ops[*op].suspend
+        )
+    })
+}
+
+pub(super) fn stmt_has_control_edges(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Let {
+            value,
+            on_defect,
+            on_suspend,
+            ..
+        } => {
+            on_defect.is_some()
+                || on_suspend.is_some()
+                || matches!(
+                    value,
+                    Value::Call {
+                        on_fail: Some(_),
+                        ..
+                    } | Value::Fiber {
+                        on_fail: Some(_),
+                        ..
+                    }
+                )
+        }
+        Stmt::If { .. }
+        | Stmt::Switch { .. }
+        | Stmt::Loop { .. }
+        | Stmt::Block { .. }
+        | Stmt::Protect { .. }
+        | Stmt::Dup(_)
+        | Stmt::Drop(_) => false,
+    }
+}
+
+pub(super) fn seq_has_control_edges(f: &Function, seq_id: SeqId) -> bool {
+    let seq = &f.seqs[seq_id];
+    if matches!(seq.term, Term::Fail(_) | Term::Unwind) {
+        return true;
+    }
+    for &sid in &seq.stmts {
+        let s = &f.stmts[sid];
+        if stmt_has_control_edges(s) {
+            return true;
+        }
+        match s {
             Stmt::If { then, else_, .. } => {
-                if fn_has_calls(core, deep_plans, f, *then)
-                    || fn_has_calls(core, deep_plans, f, *else_)
-                {
+                if seq_has_control_edges(f, *then) || seq_has_control_edges(f, *else_) {
                     return true;
                 }
             }
             Stmt::Switch { cases, default, .. } => {
-                if cases
-                    .iter()
-                    .any(|c| fn_has_calls(core, deep_plans, f, c.body))
-                    || default.is_some_and(|d| fn_has_calls(core, deep_plans, f, d))
+                if cases.iter().any(|c| seq_has_control_edges(f, c.body))
+                    || default.is_some_and(|d| seq_has_control_edges(f, d))
                 {
                     return true;
                 }
             }
             Stmt::Loop { body, .. } | Stmt::Block { body, .. } => {
-                if fn_has_calls(core, deep_plans, f, *body) {
+                if seq_has_control_edges(f, *body) {
                     return true;
                 }
             }
-            Stmt::Drop(v) => {
-                let ty = f.vars[*v].ty;
-                if matches!(core.ty(ty), emela_core::Type::List(_)) {
+            Stmt::Protect { body, cleanup, .. } => {
+                if seq_has_control_edges(f, *body) || seq_has_control_edges(f, *cleanup) {
+                    return true;
+                }
+            }
+            Stmt::Let { .. } | Stmt::Dup(_) | Stmt::Drop(_) => {}
+        }
+    }
+    false
+}
+
+pub(super) fn collect_bytes_runtime_needs(m: &Module) -> BytesRuntimeNeeds {
+    fn walk_seq(f: &Function, seq_id: SeqId, needs: &mut BytesRuntimeNeeds) {
+        let seq = &f.seqs[seq_id];
+        for &sid in &seq.stmts {
+            match &f.stmts[sid] {
+                Stmt::Let {
+                    value, on_defect, ..
+                } => {
+                    if let Value::Builtin { op, .. } = value {
+                        match op {
+                            Builtin::BytesFromList => needs.from_list = true,
+                            Builtin::BytesToList => needs.to_list = true,
+                            Builtin::BytesGet => needs.get = true,
+                            Builtin::BytesSlice => needs.slice = true,
+                            Builtin::BytesConcat => needs.concat = true,
+                            Builtin::BytesSize
+                            | Builtin::BytesEncodeUtf8
+                            | Builtin::BytesDecodeValidUtf8
+                            | Builtin::StringLength
+                            | Builtin::StringByteSize
+                            | Builtin::StringAppend
+                            | Builtin::StringContains
+                            | Builtin::StringStartsWith
+                            | Builtin::StringEndsWith
+                            | Builtin::StringChars
+                            | Builtin::StringSplit
+                            | Builtin::StringJoin
+                            | Builtin::StringTrim
+                            | Builtin::StringCodePoints
+                            | Builtin::StringFromCodePoint
+                            | Builtin::StringAsciiLower
+                            | Builtin::StringAsciiUpper
+                            | Builtin::ArrayFromList
+                            | Builtin::ArrayToList
+                            | Builtin::ArraySize
+                            | Builtin::ArrayGet
+                            | Builtin::ArrayGetOr
+                            | Builtin::ArrayLoadUnchecked
+                            | Builtin::ArraySet
+                            | Builtin::ArraySlice
+                            | Builtin::ArrayConcat
+                            | Builtin::ArrayMapRange
+                            | Builtin::IntToString
+                            | Builtin::IntParse
+                            | Builtin::IntCheckedAdd
+                            | Builtin::IntCheckedSub
+                            | Builtin::IntBitAnd
+                            | Builtin::IntBitOr
+                            | Builtin::IntBitXor
+                            | Builtin::IntBitNot
+                            | Builtin::IntShiftLeft
+                            | Builtin::IntShiftRight
+                            | Builtin::IntShiftRightUnsigned
+                            | Builtin::Int64FromInt
+                            | Builtin::Int64ToInt
+                            | Builtin::Int64ToString
+                            | Builtin::Int64CheckedAdd
+                            | Builtin::Int64CheckedSub
+                            | Builtin::Int64BitAnd
+                            | Builtin::Int64BitOr
+                            | Builtin::Int64BitXor
+                            | Builtin::Int64BitNot
+                            | Builtin::Int64ShiftLeft
+                            | Builtin::Int64ShiftRight
+                            | Builtin::Int64ShiftRightUnsigned
+                            | Builtin::UInt8ToInt
+                            | Builtin::UInt8FromInt
+                            | Builtin::UInt8FromIntBits
+                            | Builtin::UInt8ToString
+                            | Builtin::UInt8Parse
+                            | Builtin::UInt8CheckedAdd
+                            | Builtin::UInt8CheckedSub
+                            | Builtin::UInt8BitAnd
+                            | Builtin::UInt8BitOr
+                            | Builtin::UInt8BitXor
+                            | Builtin::UInt8BitNot
+                            | Builtin::UInt8ShiftLeft
+                            | Builtin::UInt8ShiftRight
+                            | Builtin::UIntToInt64
+                            | Builtin::UIntFromInt64
+                            | Builtin::UIntFromIntBits
+                            | Builtin::UIntToIntBits
+                            | Builtin::UIntToString
+                            | Builtin::UIntParse
+                            | Builtin::UIntCheckedAdd
+                            | Builtin::UIntCheckedSub
+                            | Builtin::UIntBitAnd
+                            | Builtin::UIntBitOr
+                            | Builtin::UIntBitXor
+                            | Builtin::UIntBitNot
+                            | Builtin::UIntShiftLeft
+                            | Builtin::UIntShiftRight
+                            | Builtin::UInt64FromUInt
+                            | Builtin::UInt64ToUInt
+                            | Builtin::UInt64FromInt64
+                            | Builtin::UInt64ToInt64
+                            | Builtin::UInt64FromInt64Bits
+                            | Builtin::UInt64ToInt64Bits
+                            | Builtin::UInt64ToString
+                            | Builtin::UInt64Parse
+                            | Builtin::UInt64CheckedAdd
+                            | Builtin::UInt64CheckedSub
+                            | Builtin::UInt64BitAnd
+                            | Builtin::UInt64BitOr
+                            | Builtin::UInt64BitXor
+                            | Builtin::UInt64BitNot
+                            | Builtin::UInt64ShiftLeft
+                            | Builtin::UInt64ShiftRight
+                            | Builtin::FloatToString
+                            | Builtin::FloatFromInt
+                            | Builtin::FloatFloor
+                            | Builtin::FloatCeil
+                            | Builtin::FloatRound
+                            | Builtin::FloatTruncate
+                            | Builtin::FloatParse
+                            | Builtin::Panic
+                            | Builtin::Todo
+                            | Builtin::AssertFail
+                            | Builtin::Dbg
+                            | Builtin::Inspect
+                            | Builtin::CellNew
+                            | Builtin::CellGet
+                            | Builtin::CellSet
+                            | Builtin::ShowNested
+                            | Builtin::ShowString
+                            | Builtin::DebugPrint => {}
+                        }
+                    }
+                    if let Some(d_seq) = on_defect {
+                        walk_seq(f, *d_seq, needs);
+                    }
+                    if let Value::Call {
+                        on_fail: Some(emela_lir::OnFail::Handle { body, .. }),
+                        ..
+                    }
+                    | Value::Fiber {
+                        on_fail: Some(emela_lir::OnFail::Handle { body, .. }),
+                        ..
+                    } = value
+                    {
+                        walk_seq(f, *body, needs);
+                    }
+                }
+                Stmt::If { then, else_, .. } => {
+                    walk_seq(f, *then, needs);
+                    walk_seq(f, *else_, needs);
+                }
+                Stmt::Switch { cases, default, .. } => {
+                    for c in cases {
+                        walk_seq(f, c.body, needs);
+                    }
+                    if let Some(d) = default {
+                        walk_seq(f, *d, needs);
+                    }
+                }
+                Stmt::Loop { body, .. } | Stmt::Block { body, .. } => walk_seq(f, *body, needs),
+                Stmt::Protect { body, cleanup, .. } => {
+                    walk_seq(f, *body, needs);
+                    walk_seq(f, *cleanup, needs);
+                }
+                Stmt::Dup(_) | Stmt::Drop(_) => {}
+            }
+        }
+    }
+    let mut needs = BytesRuntimeNeeds::default();
+    for (_, f) in m.functions.iter() {
+        if let Some(body) = f.body {
+            walk_seq(f, body, &mut needs);
+        }
+    }
+    needs
+}
+
+pub(super) fn collect_effect_runtime_needs(m: &Module) -> EffectRuntimeNeeds {
+    fn walk_seq(f: &Function, seq_id: SeqId, needs: &mut EffectRuntimeNeeds) {
+        let seq = &f.seqs[seq_id];
+        if matches!(seq.term, Term::Fail(_) | Term::Unwind) {
+            needs.needs_rt_state = true;
+        }
+        for &sid in &seq.stmts {
+            match &f.stmts[sid] {
+                Stmt::Let {
+                    value,
+                    on_defect,
+                    on_suspend,
+                    ..
+                } => {
+                    if on_defect.is_some() {
+                        needs.needs_rt_state = true;
+                    }
+                    if on_suspend.is_some() {
+                        needs.needs_rt_state = true;
+                        needs.needs_effects_runtime = true;
+                    }
+                    match value {
+                        Value::Call {
+                            callee, on_fail, ..
+                        } => {
+                            if on_fail.is_some() {
+                                needs.needs_rt_state = true;
+                            }
+                            if matches!(callee, Callee::Op { .. }) {
+                                needs.needs_rt_state = true;
+                                needs.needs_effects_runtime = true;
+                            }
+                            if let Some(emela_lir::OnFail::Handle { body, .. }) = on_fail {
+                                walk_seq(f, *body, needs);
+                            }
+                        }
+                        Value::Fiber { on_fail, .. } => {
+                            needs.needs_rt_state = true;
+                            needs.needs_effects_runtime = true;
+                            needs.needs_fiber_runtime = true;
+                            if let Some(emela_lir::OnFail::Handle { body, .. }) = on_fail {
+                                walk_seq(f, *body, needs);
+                            }
+                        }
+                        Value::Handler { .. } => {
+                            needs.needs_rt_state = true;
+                            needs.needs_effects_runtime = true;
+                        }
+                        Value::EvExtend { base, bindings } => {
+                            if base.is_some() || !bindings.is_empty() {
+                                needs.needs_rt_state = true;
+                                needs.needs_ev_helpers = true;
+                            }
+                        }
+                        Value::EvLookup { .. } => {
+                            needs.needs_rt_state = true;
+                            needs.needs_ev_helpers = true;
+                        }
+                        Value::IsError { .. } | Value::AsError { .. } => {
+                            needs.needs_rt_state = true;
+                        }
+                        Value::Runtime { op, .. } => match op {
+                            RuntimeOp::Defect
+                            | RuntimeOp::DefectAt
+                            | RuntimeOp::DefectTake
+                            | RuntimeOp::Retire => needs.needs_rt_state = true,
+                            RuntimeOp::DefectResume => {
+                                needs.needs_rt_state = true;
+                                needs.needs_defect_resume = true;
+                            }
+                            RuntimeOp::Hold
+                            | RuntimeOp::Unhold
+                            | RuntimeOp::Yield
+                            | RuntimeOp::YieldPerform => {
+                                needs.needs_rt_state = true;
+                                needs.needs_effects_runtime = true;
+                            }
+                            RuntimeOp::ShowString | RuntimeOp::Concat | RuntimeOp::DebugPrint => {}
+                        },
+                        Value::Builtin { op, .. } => match op {
+                            Builtin::Panic
+                            | Builtin::Todo
+                            | Builtin::AssertFail
+                            | Builtin::ArraySet
+                            | Builtin::FloatFloor
+                            | Builtin::FloatCeil
+                            | Builtin::FloatRound
+                            | Builtin::FloatTruncate
+                            | Builtin::IntShiftLeft
+                            | Builtin::IntShiftRight
+                            | Builtin::IntShiftRightUnsigned
+                            | Builtin::Int64ShiftLeft
+                            | Builtin::Int64ShiftRight
+                            | Builtin::Int64ShiftRightUnsigned
+                            | Builtin::UInt8ShiftLeft
+                            | Builtin::UInt8ShiftRight
+                            | Builtin::UIntShiftLeft
+                            | Builtin::UIntShiftRight
+                            | Builtin::UInt64ShiftLeft
+                            | Builtin::UInt64ShiftRight => needs.needs_rt_state = true,
+                            Builtin::StringLength
+                            | Builtin::StringByteSize
+                            | Builtin::StringAppend
+                            | Builtin::StringContains
+                            | Builtin::StringStartsWith
+                            | Builtin::StringEndsWith
+                            | Builtin::StringChars
+                            | Builtin::StringSplit
+                            | Builtin::StringJoin
+                            | Builtin::StringTrim
+                            | Builtin::StringCodePoints
+                            | Builtin::StringFromCodePoint
+                            | Builtin::StringAsciiLower
+                            | Builtin::StringAsciiUpper
+                            | Builtin::ArrayFromList
+                            | Builtin::ArrayToList
+                            | Builtin::ArraySize
+                            | Builtin::ArrayGet
+                            | Builtin::ArrayGetOr
+                            | Builtin::ArrayLoadUnchecked
+                            | Builtin::ArraySlice
+                            | Builtin::ArrayConcat
+                            | Builtin::ArrayMapRange
+                            | Builtin::BytesFromList
+                            | Builtin::BytesToList
+                            | Builtin::BytesSize
+                            | Builtin::BytesGet
+                            | Builtin::BytesSlice
+                            | Builtin::BytesConcat
+                            | Builtin::BytesEncodeUtf8
+                            | Builtin::BytesDecodeValidUtf8
+                            | Builtin::IntToString
+                            | Builtin::IntParse
+                            | Builtin::IntCheckedAdd
+                            | Builtin::IntCheckedSub
+                            | Builtin::IntBitAnd
+                            | Builtin::IntBitOr
+                            | Builtin::IntBitXor
+                            | Builtin::IntBitNot
+                            | Builtin::Int64FromInt
+                            | Builtin::Int64ToInt
+                            | Builtin::Int64ToString
+                            | Builtin::Int64CheckedAdd
+                            | Builtin::Int64CheckedSub
+                            | Builtin::Int64BitAnd
+                            | Builtin::Int64BitOr
+                            | Builtin::Int64BitXor
+                            | Builtin::Int64BitNot
+                            | Builtin::UInt8ToInt
+                            | Builtin::UInt8FromInt
+                            | Builtin::UInt8FromIntBits
+                            | Builtin::UInt8ToString
+                            | Builtin::UInt8Parse
+                            | Builtin::UInt8CheckedAdd
+                            | Builtin::UInt8CheckedSub
+                            | Builtin::UInt8BitAnd
+                            | Builtin::UInt8BitOr
+                            | Builtin::UInt8BitXor
+                            | Builtin::UInt8BitNot
+                            | Builtin::UIntToInt64
+                            | Builtin::UIntFromInt64
+                            | Builtin::UIntFromIntBits
+                            | Builtin::UIntToIntBits
+                            | Builtin::UIntToString
+                            | Builtin::UIntParse
+                            | Builtin::UIntCheckedAdd
+                            | Builtin::UIntCheckedSub
+                            | Builtin::UIntBitAnd
+                            | Builtin::UIntBitOr
+                            | Builtin::UIntBitXor
+                            | Builtin::UIntBitNot
+                            | Builtin::UInt64FromUInt
+                            | Builtin::UInt64ToUInt
+                            | Builtin::UInt64FromInt64
+                            | Builtin::UInt64ToInt64
+                            | Builtin::UInt64FromInt64Bits
+                            | Builtin::UInt64ToInt64Bits
+                            | Builtin::UInt64ToString
+                            | Builtin::UInt64Parse
+                            | Builtin::UInt64CheckedAdd
+                            | Builtin::UInt64CheckedSub
+                            | Builtin::UInt64BitAnd
+                            | Builtin::UInt64BitOr
+                            | Builtin::UInt64BitXor
+                            | Builtin::UInt64BitNot
+                            | Builtin::FloatToString
+                            | Builtin::FloatFromInt
+                            | Builtin::FloatParse
+                            | Builtin::Dbg
+                            | Builtin::Inspect
+                            | Builtin::CellNew
+                            | Builtin::CellGet
+                            | Builtin::CellSet
+                            | Builtin::ShowNested
+                            | Builtin::ShowString
+                            | Builtin::DebugPrint => {}
+                        },
+                        Value::Const(_)
+                        | Value::Prim { .. }
+                        | Value::Make { .. }
+                        | Value::Field { .. }
+                        | Value::Tag(_)
+                        | Value::Tuple(_)
+                        | Value::TupleGet { .. }
+                        | Value::List { .. }
+                        | Value::ListIsEmpty(_)
+                        | Value::ListHead(_)
+                        | Value::ListTail(_)
+                        | Value::FnRef(_)
+                        | Value::Closure(_)
+                        | Value::MakeClosure { .. }
+                        | Value::EnvGet { .. }
+                        | Value::Coerce(_) => {}
+                    }
+                    if let Some(d_seq) = on_defect {
+                        walk_seq(f, *d_seq, needs);
+                    }
+                }
+                Stmt::If { then, else_, .. } => {
+                    walk_seq(f, *then, needs);
+                    walk_seq(f, *else_, needs);
+                }
+                Stmt::Switch { cases, default, .. } => {
+                    for c in cases {
+                        walk_seq(f, c.body, needs);
+                    }
+                    if let Some(d) = default {
+                        walk_seq(f, *d, needs);
+                    }
+                }
+                Stmt::Loop { body, .. } | Stmt::Block { body, .. } => walk_seq(f, *body, needs),
+                Stmt::Protect { body, cleanup, .. } => {
+                    walk_seq(f, *body, needs);
+                    walk_seq(f, *cleanup, needs);
+                }
+                Stmt::Dup(_) | Stmt::Drop(_) => {}
+            }
+        }
+    }
+    let mut needs = EffectRuntimeNeeds::default();
+    for (_, f) in m.functions.iter() {
+        if f.suspends {
+            needs.needs_rt_state = true;
+            needs.needs_effects_runtime = true;
+        }
+        if f.fails || f.constant {
+            needs.needs_rt_state = true;
+        }
+        if f.external.is_some()
+            && matches!(
+                f.name.as_str(),
+                "Std.Process.set_exit_code"
+                    | "Std.Process.arg_count"
+                    | "Std.Process.arg_at"
+                    | "Std.Process.write_stdout"
+                    | "Std.Process.write_stderr"
+                    | "Std.Console.console_log"
+                    | "Std.Console.console_error"
+            )
+        {
+            needs.needs_rt_state = true;
+        }
+        if let Some(body) = f.body {
+            walk_seq(f, body, &mut needs);
+        }
+    }
+    needs
+}
+
+/// Returns true if any reachable function contains `PrimOp::Rem` on `PrimTy::F64`.
+pub(super) fn module_uses_fmod(m: &Module) -> bool {
+    fn walk_seq(f: &Function, seq_id: SeqId) -> bool {
+        let seq = &f.seqs[seq_id];
+        for &sid in &seq.stmts {
+            match &f.stmts[sid] {
+                Stmt::Let {
+                    value, on_defect, ..
+                } => {
                     if matches!(
-                        list_drop_mode(core, deep_plans, ty),
-                        ListDropMode::DeepElem(_)
+                        value,
+                        Value::Prim {
+                            op: PrimOp::Rem,
+                            ty: PrimTy::F64,
+                            ..
+                        }
                     ) {
                         return true;
                     }
-                } else if array_deep_elem(core, deep_plans, ty).is_some()
-                    || (shallow_rc_fields(core, deep_plans, ty).is_none()
-                        && deep_plans.contains_key(&ty))
+                    if let Value::Call {
+                        on_fail: Some(emela_lir::OnFail::Handle { body, .. }),
+                        ..
+                    }
+                    | Value::Fiber {
+                        on_fail: Some(emela_lir::OnFail::Handle { body, .. }),
+                        ..
+                    } = value
+                        && walk_seq(f, *body)
+                    {
+                        return true;
+                    }
+                    if let Some(d) = on_defect
+                        && walk_seq(f, *d)
+                    {
+                        return true;
+                    }
+                }
+                Stmt::If { then, else_, .. } => {
+                    if walk_seq(f, *then) || walk_seq(f, *else_) {
+                        return true;
+                    }
+                }
+                Stmt::Switch { cases, default, .. } => {
+                    if cases.iter().any(|c| walk_seq(f, c.body))
+                        || default.is_some_and(|d| walk_seq(f, d))
+                    {
+                        return true;
+                    }
+                }
+                Stmt::Loop { body, .. } | Stmt::Block { body, .. } => {
+                    if walk_seq(f, *body) {
+                        return true;
+                    }
+                }
+                Stmt::Protect { body, cleanup, .. } => {
+                    if walk_seq(f, *body) || walk_seq(f, *cleanup) {
+                        return true;
+                    }
+                }
+                Stmt::Dup(_) | Stmt::Drop(_) => {}
+            }
+        }
+        false
+    }
+    m.functions
+        .iter()
+        .any(|(_, f)| f.body.is_some_and(|body| walk_seq(f, body)))
+}
+
+pub(super) fn fn_has_calls(f: &Function, seq_id: SeqId) -> bool {
+    let seq = &f.seqs[seq_id];
+    for &stmt_id in &seq.stmts {
+        match &f.stmts[stmt_id] {
+            Stmt::Let {
+                dst,
+                value,
+                on_defect,
+                on_suspend,
+            } => {
+                if on_defect.is_some() || on_suspend.is_some() {
+                    return true;
+                }
+                match value {
+                    Value::Call { .. }
+                    | Value::Runtime { .. }
+                    | Value::Tuple(_)
+                    | Value::List { .. }
+                    | Value::MakeClosure { .. }
+                    | Value::Handler { .. }
+                    | Value::EvLookup { .. }
+                    | Value::Fiber { .. } => return true,
+                    Value::EvExtend { base, bindings }
+                        if base.is_some() || !bindings.is_empty() =>
+                    {
+                        return true;
+                    }
+                    Value::Make { .. } => {
+                        if dst.is_some_and(|d| f.vars[d].repr == Repr::Ref) {
+                            return true;
+                        }
+                    }
+                    Value::Builtin { op, .. } => match op {
+                        Builtin::Int64FromInt
+                        | Builtin::Int64ToInt
+                        | Builtin::UIntFromIntBits
+                        | Builtin::UIntToIntBits
+                        | Builtin::UInt8ToInt
+                        | Builtin::UInt8FromIntBits
+                        | Builtin::UIntToInt64
+                        | Builtin::UInt64FromUInt
+                        | Builtin::UInt64FromInt64Bits
+                        | Builtin::UInt64ToInt64Bits
+                        | Builtin::IntBitAnd
+                        | Builtin::UIntBitAnd
+                        | Builtin::UInt8BitAnd
+                        | Builtin::IntBitOr
+                        | Builtin::UIntBitOr
+                        | Builtin::UInt8BitOr
+                        | Builtin::IntBitXor
+                        | Builtin::UIntBitXor
+                        | Builtin::UInt8BitXor
+                        | Builtin::IntBitNot
+                        | Builtin::UIntBitNot
+                        | Builtin::UInt8BitNot
+                        | Builtin::Int64BitAnd
+                        | Builtin::UInt64BitAnd
+                        | Builtin::Int64BitOr
+                        | Builtin::UInt64BitOr
+                        | Builtin::Int64BitXor
+                        | Builtin::UInt64BitXor
+                        | Builtin::Int64BitNot
+                        | Builtin::UInt64BitNot
+                        | Builtin::IntShiftLeft
+                        | Builtin::IntShiftRight
+                        | Builtin::IntShiftRightUnsigned
+                        | Builtin::Int64ShiftLeft
+                        | Builtin::Int64ShiftRight
+                        | Builtin::Int64ShiftRightUnsigned
+                        | Builtin::UInt8ShiftLeft
+                        | Builtin::UInt8ShiftRight
+                        | Builtin::UIntShiftLeft
+                        | Builtin::UIntShiftRight
+                        | Builtin::UInt64ShiftLeft
+                        | Builtin::UInt64ShiftRight
+                        | Builtin::FloatFromInt
+                        | Builtin::FloatFloor
+                        | Builtin::FloatCeil
+                        | Builtin::FloatRound
+                        | Builtin::FloatTruncate
+                        | Builtin::StringByteSize
+                        | Builtin::ArraySize
+                        | Builtin::ArrayGetOr
+                        | Builtin::ArrayLoadUnchecked
+                        | Builtin::BytesSize
+                        | Builtin::BytesEncodeUtf8
+                        | Builtin::BytesDecodeValidUtf8
+                        | Builtin::CellGet => {}
+                        Builtin::StringAppend
+                        | Builtin::StringJoin
+                        | Builtin::IntToString
+                        | Builtin::Int64ToString
+                        | Builtin::UInt8ToString
+                        | Builtin::UIntToString
+                        | Builtin::UInt64ToString
+                        | Builtin::ArrayFromList
+                        | Builtin::ArrayToList
+                        | Builtin::ArrayGet
+                        | Builtin::ArraySet
+                        | Builtin::ArraySlice
+                        | Builtin::ArrayConcat
+                        | Builtin::ArrayMapRange
+                        | Builtin::StringLength
+                        | Builtin::StringContains
+                        | Builtin::StringStartsWith
+                        | Builtin::StringEndsWith
+                        | Builtin::StringSplit
+                        | Builtin::StringChars
+                        | Builtin::StringTrim
+                        | Builtin::StringCodePoints
+                        | Builtin::StringFromCodePoint
+                        | Builtin::StringAsciiLower
+                        | Builtin::StringAsciiUpper
+                        | Builtin::ShowNested
+                        | Builtin::IntParse
+                        | Builtin::IntCheckedAdd
+                        | Builtin::IntCheckedSub
+                        | Builtin::Int64CheckedAdd
+                        | Builtin::Int64CheckedSub
+                        | Builtin::UInt8FromInt
+                        | Builtin::UInt8Parse
+                        | Builtin::UInt8CheckedAdd
+                        | Builtin::UInt8CheckedSub
+                        | Builtin::UIntFromInt64
+                        | Builtin::UIntParse
+                        | Builtin::UIntCheckedAdd
+                        | Builtin::UIntCheckedSub
+                        | Builtin::UInt64ToUInt
+                        | Builtin::UInt64FromInt64
+                        | Builtin::UInt64ToInt64
+                        | Builtin::UInt64Parse
+                        | Builtin::UInt64CheckedAdd
+                        | Builtin::UInt64CheckedSub
+                        | Builtin::FloatToString
+                        | Builtin::FloatParse
+                        | Builtin::BytesFromList
+                        | Builtin::BytesToList
+                        | Builtin::BytesGet
+                        | Builtin::BytesSlice
+                        | Builtin::BytesConcat
+                        | Builtin::Panic
+                        | Builtin::Todo
+                        | Builtin::Dbg
+                        | Builtin::Inspect
+                        | Builtin::CellNew
+                        | Builtin::CellSet
+                        | Builtin::ShowString
+                        | Builtin::DebugPrint
+                        | Builtin::AssertFail => return true,
+                    },
+                    Value::Prim { op, ty, .. }
+                        if *ty == PrimTy::String || (*ty == PrimTy::F64 && *op == PrimOp::Rem) =>
+                    {
+                        return true;
+                    }
+                    Value::Const(_)
+                    | Value::Prim { .. }
+                    | Value::Field { .. }
+                    | Value::TupleGet { .. }
+                    | Value::Tag(_)
+                    | Value::Coerce(_)
+                    | Value::ListIsEmpty(_)
+                    | Value::ListHead(_)
+                    | Value::ListTail(_)
+                    | Value::EnvGet { .. }
+                    | Value::EvExtend { .. }
+                    | Value::FnRef(_)
+                    | Value::Closure(_)
+                    | Value::IsError { .. }
+                    | Value::AsError { .. } => {}
+                }
+            }
+            Stmt::If { then, else_, .. } => {
+                if fn_has_calls(f, *then) || fn_has_calls(f, *else_) {
+                    return true;
+                }
+            }
+            Stmt::Switch { cases, default, .. } => {
+                if cases.iter().any(|c| fn_has_calls(f, c.body))
+                    || default.is_some_and(|d| fn_has_calls(f, d))
                 {
                     return true;
                 }
             }
+            Stmt::Loop { body, .. } | Stmt::Block { body, .. } => {
+                if fn_has_calls(f, *body) {
+                    return true;
+                }
+            }
             Stmt::Dup(_) | Stmt::Protect { .. } => {}
+            Stmt::Drop(_) => return true,
         }
     }
-    false
+    matches!(seq.term, Term::Fail(_))
 }
 
 fn seq_contains_recur(f: &Function, seq_id: SeqId) -> bool {
@@ -680,7 +2278,7 @@ fn is_flat_recur_seq(f: &Function, seq_id: SeqId, use_counts: &FxHashMap<VarId, 
                 }
                 i += 1;
             }
-            Stmt::Dup(_) | Stmt::Drop(_) => i += 1,
+            Stmt::Dup(_) | Stmt::Drop(_) => return false,
             Stmt::Let {
                 on_suspend: Some(_),
                 ..
@@ -770,20 +2368,70 @@ pub(super) fn match_canonical_loop(
 
 pub(super) struct DynamicReusePlan {
     pub(super) old_v: VarId,
-    pub(super) class: usize,
+    pub(super) new_bin: u64,
+    pub(super) bytes: u32,
     pub(super) make_idx: usize,
     pub(super) dst: VarId,
     pub(super) variant: u32,
     pub(super) args: Vec<Operand>,
 }
 
-/// Matches Perceus dynamic FBIP reuse: `Stmt::Drop(old_v)` (`DropKind::Block` with size `class`)
-/// followed by zero or more pure non-allocating scalar/field statements (that do not read `old_v`)
-/// and a `Value::Make` of the EXACT same `block_rc_size_class`.
-///
-/// At runtime, if `[old_v - 8] == 1` (uniquely owned), the block is reused directly in-place with
-/// ZERO free-list push/pop and ZERO `rc = 1` rewrite! Otherwise `rc` is decremented (skipping
-/// `rc == 0`) and a fresh block is popped from the free-list or bump-allocated.
+/// Returns `(bin_idx, payload_bytes)` for reference-free, finalizer-free, non-error heap
+/// `Make`/`Tuple` types eligible for dynamic Perceus FBIP reuse on the 16-byte RC header.
+pub(super) fn block_rc_reuse_info(
+    core: &emela_core::Module,
+    ty: emela_core::TypeId,
+) -> Option<(u64, u32)> {
+    if emela_lir::repr_of(core, ty) != Repr::Ref
+        || emela_lir::opt::drop_spec::classify(core, ty)
+            != emela_lir::opt::drop_spec::DropKind::Block
+    {
+        return None;
+    }
+    let words = match core.ty(ty) {
+        emela_core::Type::Tuple(fields) => fields.len(),
+        emela_core::Type::Enum(id, _) => {
+            let def = &core.enums[*id];
+            if def.external || def.error {
+                return None;
+            }
+            1 + def.variants.iter().map(|v| v.tys.len()).max().unwrap_or(0)
+        }
+        emela_core::Type::Int
+        | emela_core::Type::Int64
+        | emela_core::Type::UInt8
+        | emela_core::Type::UInt
+        | emela_core::Type::UInt64
+        | emela_core::Type::Float
+        | emela_core::Type::Bool
+        | emela_core::Type::Unit
+        | emela_core::Type::Never
+        | emela_core::Type::String
+        | emela_core::Type::Bytes
+        | emela_core::Type::Array(_)
+        | emela_core::Type::List(_)
+        | emela_core::Type::Fn(_)
+        | emela_core::Type::Handler(_)
+        | emela_core::Type::Evidence
+        | emela_core::Type::Cell(_)
+        | emela_core::Type::FiberScope
+        | emela_core::Type::Any
+        | emela_core::Type::Param(_)
+        | emela_core::Type::Set(_) => return None,
+    };
+    if (1..=8).contains(&words) {
+        let bytes = (words * 8) as u32;
+        let (bin_idx, _) = rc_size_class(bytes as usize)?;
+        Some((bin_idx, bytes))
+    } else {
+        None
+    }
+}
+
+/// Matches Perceus dynamic FBIP reuse on the universal 16-byte RC header:
+/// `Stmt::Drop(old_v)` (`DropKind::Block`) followed by zero or more pure non-allocating
+/// scalar/field statements (not reading `old_v`) and a non-error `Value::Make` of matching
+/// bin class and no `Repr::Ref` fields.
 pub(super) fn match_dynamic_perceus_reuse(
     core: &emela_core::Module,
     f: &Function,
@@ -796,7 +2444,7 @@ pub(super) fn match_dynamic_perceus_reuse(
     if f.drop_kinds.get(&stmts[idx]) != Some(&emela_lir::DropKind::Block) {
         return None;
     }
-    let class = block_rc_size_class(core, f.vars[old_v].ty)?;
+    let (old_bin, _) = block_rc_reuse_info(core, f.vars[old_v].ty)?;
     let limit = stmts.len().min(idx + 14);
     for (j, &sid) in stmts.iter().enumerate().take(limit).skip(idx + 1) {
         match &f.stmts[sid] {
@@ -807,17 +2455,24 @@ pub(super) fn match_dynamic_perceus_reuse(
                 on_suspend: None,
             } => {
                 if !f.reuse.contains_key(&sid)
-                    && block_rc_size_class(core, f.vars[*d].ty) == Some(class)
+                    && !core.enums[ctor.enum_id].error
+                    && block_rc_reuse_info(core, f.vars[*d].ty).map(|x| x.0) == Some(old_bin)
+                    && args.iter().all(|a| operand_repr(f, a) != Repr::Ref)
                     && !args.contains(&Operand::Var(old_v))
                 {
-                    return Some(DynamicReusePlan {
-                        old_v,
-                        class,
-                        make_idx: j,
-                        dst: *d,
-                        variant: ctor.variant as u32,
-                        args: args.clone(),
-                    });
+                    let bytes = (((1 + args.len()) * 8) as u32).max(16);
+                    let (new_bin, _) = rc_size_class(bytes as usize)?;
+                    if new_bin == old_bin {
+                        return Some(DynamicReusePlan {
+                            old_v,
+                            new_bin,
+                            bytes,
+                            make_idx: j,
+                            dst: *d,
+                            variant: ctor.variant as u32,
+                            args: args.clone(),
+                        });
+                    }
                 }
                 return None;
             }
@@ -860,9 +2515,8 @@ pub(super) struct BranchingTailLoop {
 }
 
 /// Matches any `Stmt::Loop` whose body is `if exit_cmp { exit_seq } else { cont_seq }` (or vice
-/// versa) where `exit_seq` has no `Recur` and `cont_seq` terminates every path in `Recur` /
-/// non-yielding exit (`Term::Unreachable | Term::Unwind`), allowing bottom-tested loop emission
-/// with a single back-edge branch instead of 2–3 taken branches per iteration!
+/// versa) where `exit_seq` has no `Recur` and `cont_seq` has no control edges and terminates in
+/// `Recur` / non-yielding exit (`Term::Unreachable | Term::Unwind`).
 pub(super) fn match_branching_tail_loop(
     f: &Function,
     body: SeqId,
@@ -875,8 +2529,8 @@ pub(super) fn match_branching_tail_loop(
     let Stmt::Let {
         dst: Some(cond_var),
         value: Value::Prim { op, ty, args },
+        on_defect: None,
         on_suspend: None,
-        ..
     } = &f.stmts[seq.stmts[0]]
     else {
         return None;
@@ -903,6 +2557,7 @@ pub(super) fn match_branching_tail_loop(
     }
     if !seq_contains_recur(f, *then)
         && seq_contains_recur(f, *else_)
+        && !seq_has_control_edges(f, *else_)
         && matches!(f.seqs[*else_].term, Term::Unreachable | Term::Unwind)
     {
         Some(BranchingTailLoop {
@@ -916,6 +2571,7 @@ pub(super) fn match_branching_tail_loop(
         })
     } else if !seq_contains_recur(f, *else_)
         && seq_contains_recur(f, *then)
+        && !seq_has_control_edges(f, *then)
         && matches!(f.seqs[*then].term, Term::Unreachable | Term::Unwind)
     {
         Some(BranchingTailLoop {
@@ -935,103 +2591,122 @@ pub(super) fn match_branching_tail_loop(
 fn stmt_reads_var(stmt: &Stmt, target: VarId) -> bool {
     let op_is = |o: &Operand| *o == Operand::Var(target);
     match stmt {
-        Stmt::Let { value, .. } => match value {
-            Value::Const(_) | Value::FnRef(_) | Value::Closure(_) => false,
-            Value::Prim { args, .. }
-            | Value::Builtin { args, .. }
-            | Value::Runtime { args, .. }
-            | Value::Make { args, .. }
-            | Value::Tuple(args)
-            | Value::Fiber { args, .. } => args.iter().any(op_is),
-            Value::Call { callee, args, .. } => {
-                let c_hit = match callee {
-                    Callee::Direct(_) => false,
-                    Callee::Indirect(v) => *v == target,
-                    Callee::Op { handler, .. } => *handler == target,
-                };
-                c_hit || args.iter().any(op_is)
+        Stmt::Let {
+            value, on_suspend, ..
+        } => {
+            if on_suspend
+                .as_ref()
+                .is_some_and(|edge| edge.saved.contains(&target))
+            {
+                return true;
             }
-            Value::Field { base, .. }
-            | Value::TupleGet { base, .. }
-            | Value::EnvGet { env: base, .. }
-            | Value::EvLookup { ev: base, .. }
-            | Value::Tag(base)
-            | Value::Coerce(base)
-            | Value::ListIsEmpty(base)
-            | Value::ListHead(base)
-            | Value::ListTail(base)
-            | Value::IsError { error: base, .. }
-            | Value::AsError { error: base, .. } => *base == target,
-            Value::List { elems, tail } => {
-                elems.iter().any(op_is) || tail.as_ref().is_some_and(op_is)
+            match value {
+                Value::Const(_) | Value::FnRef(_) | Value::Closure(_) => false,
+                Value::Prim { args, .. }
+                | Value::Builtin { args, .. }
+                | Value::Runtime { args, .. }
+                | Value::Make { args, .. }
+                | Value::Tuple(args)
+                | Value::Fiber { args, .. } => args.iter().any(op_is),
+                Value::Call { callee, args, .. } => {
+                    let c_hit = match callee {
+                        Callee::Direct(_) => false,
+                        Callee::Indirect(v) => *v == target,
+                        Callee::Op { handler, .. } => *handler == target,
+                    };
+                    c_hit || args.iter().any(op_is)
+                }
+                Value::Field { base, .. }
+                | Value::TupleGet { base, .. }
+                | Value::EnvGet { env: base, .. }
+                | Value::EvLookup { ev: base, .. }
+                | Value::Tag(base)
+                | Value::Coerce(base)
+                | Value::ListIsEmpty(base)
+                | Value::ListHead(base)
+                | Value::ListTail(base)
+                | Value::IsError { error: base, .. }
+                | Value::AsError { error: base, .. } => *base == target,
+                Value::List { elems, tail } => {
+                    elems.iter().any(op_is) || tail.as_ref().is_some_and(op_is)
+                }
+                Value::MakeClosure { captures, .. } => captures.contains(&target),
+                Value::EvExtend { base, bindings } => {
+                    *base == Some(target) || bindings.iter().any(|&(_, h)| h == target)
+                }
+                Value::Handler { ops, .. } => ops.contains(&target),
             }
-            Value::MakeClosure { captures, .. } => captures.contains(&target),
-            Value::EvExtend { base, bindings } => {
-                *base == Some(target) || bindings.iter().any(|&(_, h)| h == target)
-            }
-            Value::Handler { ops, .. } => ops.contains(&target),
-        },
+        }
         Stmt::If { cond, .. } => op_is(cond),
         Stmt::Switch { on, .. } => match *on {
             SwitchOn::Tag(v) | SwitchOn::Lit(v) => v == target,
         },
         Stmt::Loop { inits, .. } => inits.iter().any(op_is),
-        Stmt::Block { .. } | Stmt::Dup(_) | Stmt::Drop(_) | Stmt::Protect { .. } => false,
+        Stmt::Dup(v) | Stmt::Drop(v) => *v == target,
+        Stmt::Block { .. } | Stmt::Protect { .. } => false,
     }
 }
 
 fn count_stmt_var_reads(stmt: &Stmt, target: VarId) -> u32 {
     let op_cnt = |o: &Operand| u32::from(*o == Operand::Var(target));
     match stmt {
-        Stmt::Let { value, .. } => match value {
-            Value::Const(_) | Value::FnRef(_) | Value::Closure(_) => 0,
-            Value::Prim { args, .. }
-            | Value::Builtin { args, .. }
-            | Value::Runtime { args, .. }
-            | Value::Make { args, .. }
-            | Value::Tuple(args)
-            | Value::Fiber { args, .. } => args.iter().map(op_cnt).sum(),
-            Value::Call { callee, args, .. } => {
-                let c = match callee {
-                    Callee::Direct(_) => 0,
-                    Callee::Indirect(v) => u32::from(*v == target),
-                    Callee::Op { handler, .. } => u32::from(*handler == target),
-                };
-                c + args.iter().map(op_cnt).sum::<u32>()
-            }
-            Value::Field { base, .. }
-            | Value::TupleGet { base, .. }
-            | Value::EnvGet { env: base, .. }
-            | Value::EvLookup { ev: base, .. }
-            | Value::Tag(base)
-            | Value::Coerce(base)
-            | Value::ListIsEmpty(base)
-            | Value::ListHead(base)
-            | Value::ListTail(base)
-            | Value::IsError { error: base, .. }
-            | Value::AsError { error: base, .. } => u32::from(*base == target),
-            Value::List { elems, tail } => {
-                elems.iter().map(op_cnt).sum::<u32>() + tail.as_ref().map_or(0, op_cnt)
-            }
-            Value::MakeClosure { captures, .. } => {
-                captures.iter().map(|&c| u32::from(c == target)).sum()
-            }
-            Value::EvExtend { base, bindings } => {
-                u32::from(*base == Some(target))
-                    + bindings
-                        .iter()
-                        .map(|&(_, h)| u32::from(h == target))
-                        .sum::<u32>()
-            }
-            Value::Handler { ops, .. } => ops.iter().map(|&o| u32::from(o == target)).sum(),
-        },
+        Stmt::Let {
+            value, on_suspend, ..
+        } => {
+            let susp_cnt = on_suspend.as_ref().map_or(0, |edge| {
+                edge.saved.iter().map(|&v| u32::from(v == target)).sum()
+            });
+            susp_cnt
+                + match value {
+                    Value::Const(_) | Value::FnRef(_) | Value::Closure(_) => 0,
+                    Value::Prim { args, .. }
+                    | Value::Builtin { args, .. }
+                    | Value::Runtime { args, .. }
+                    | Value::Make { args, .. }
+                    | Value::Tuple(args)
+                    | Value::Fiber { args, .. } => args.iter().map(op_cnt).sum(),
+                    Value::Call { callee, args, .. } => {
+                        let c = match callee {
+                            Callee::Direct(_) => 0,
+                            Callee::Indirect(v) => u32::from(*v == target),
+                            Callee::Op { handler, .. } => u32::from(*handler == target),
+                        };
+                        c + args.iter().map(op_cnt).sum::<u32>()
+                    }
+                    Value::Field { base, .. }
+                    | Value::TupleGet { base, .. }
+                    | Value::EnvGet { env: base, .. }
+                    | Value::EvLookup { ev: base, .. }
+                    | Value::Tag(base)
+                    | Value::Coerce(base)
+                    | Value::ListIsEmpty(base)
+                    | Value::ListHead(base)
+                    | Value::ListTail(base)
+                    | Value::IsError { error: base, .. }
+                    | Value::AsError { error: base, .. } => u32::from(*base == target),
+                    Value::List { elems, tail } => {
+                        elems.iter().map(op_cnt).sum::<u32>() + tail.as_ref().map_or(0, op_cnt)
+                    }
+                    Value::MakeClosure { captures, .. } => {
+                        captures.iter().map(|&c| u32::from(c == target)).sum()
+                    }
+                    Value::EvExtend { base, bindings } => {
+                        u32::from(*base == Some(target))
+                            + bindings
+                                .iter()
+                                .map(|&(_, h)| u32::from(h == target))
+                                .sum::<u32>()
+                    }
+                    Value::Handler { ops, .. } => ops.iter().map(|&o| u32::from(o == target)).sum(),
+                }
+        }
         Stmt::If { cond, .. } => op_cnt(cond),
         Stmt::Switch { on, .. } => match *on {
             SwitchOn::Tag(v) | SwitchOn::Lit(v) => u32::from(v == target),
         },
         Stmt::Loop { inits, .. } => inits.iter().map(op_cnt).sum(),
-        Stmt::Block { .. } | Stmt::Protect { .. } => 0,
         Stmt::Dup(v) | Stmt::Drop(v) => u32::from(*v == target),
+        Stmt::Block { .. } | Stmt::Protect { .. } => 0,
     }
 }
 
@@ -1208,62 +2883,129 @@ fn value_is_pure_fast_step(f: &Function, dst: Option<VarId>, value: &Value) -> b
         | Value::Handler { .. }
         | Value::Fiber { .. } => false,
         Value::Make { .. } => dst.is_none_or(|d| f.vars[d].repr != Repr::Ref),
-        Value::Builtin { op, .. } => matches!(
-            op,
+        Value::Builtin { op, .. } => match op {
             Builtin::Int64FromInt
-                | Builtin::Int64ToInt
-                | Builtin::UIntFromIntBits
-                | Builtin::UIntToIntBits
-                | Builtin::UInt8ToInt
-                | Builtin::UInt8FromIntBits
-                | Builtin::UIntToInt64
-                | Builtin::UInt64FromUInt
-                | Builtin::UInt64FromInt64Bits
-                | Builtin::UInt64ToInt64Bits
-                | Builtin::IntBitAnd
-                | Builtin::UIntBitAnd
-                | Builtin::UInt8BitAnd
-                | Builtin::IntBitOr
-                | Builtin::UIntBitOr
-                | Builtin::UInt8BitOr
-                | Builtin::IntBitXor
-                | Builtin::UIntBitXor
-                | Builtin::UInt8BitXor
-                | Builtin::IntBitNot
-                | Builtin::UIntBitNot
-                | Builtin::UInt8BitNot
-                | Builtin::Int64BitAnd
-                | Builtin::UInt64BitAnd
-                | Builtin::Int64BitOr
-                | Builtin::UInt64BitOr
-                | Builtin::Int64BitXor
-                | Builtin::UInt64BitXor
-                | Builtin::Int64BitNot
-                | Builtin::UInt64BitNot
-                | Builtin::IntShiftLeft
-                | Builtin::IntShiftRight
-                | Builtin::IntShiftRightUnsigned
-                | Builtin::Int64ShiftLeft
-                | Builtin::Int64ShiftRight
-                | Builtin::Int64ShiftRightUnsigned
-                | Builtin::UInt8ShiftLeft
-                | Builtin::UInt8ShiftRight
-                | Builtin::UIntShiftLeft
-                | Builtin::UIntShiftRight
-                | Builtin::UInt64ShiftLeft
-                | Builtin::UInt64ShiftRight
-                | Builtin::FloatFromInt
-                | Builtin::FloatFloor
-                | Builtin::FloatCeil
-                | Builtin::FloatRound
-                | Builtin::FloatTruncate
-                | Builtin::StringByteSize
-                | Builtin::ArraySize
-                | Builtin::ArrayGetOr
-                | Builtin::ArrayLoadUnchecked
-        ),
+            | Builtin::Int64ToInt
+            | Builtin::UIntFromIntBits
+            | Builtin::UIntToIntBits
+            | Builtin::UInt8ToInt
+            | Builtin::UInt8FromIntBits
+            | Builtin::UIntToInt64
+            | Builtin::UInt64FromUInt
+            | Builtin::UInt64FromInt64Bits
+            | Builtin::UInt64ToInt64Bits
+            | Builtin::IntBitAnd
+            | Builtin::UIntBitAnd
+            | Builtin::UInt8BitAnd
+            | Builtin::IntBitOr
+            | Builtin::UIntBitOr
+            | Builtin::UInt8BitOr
+            | Builtin::IntBitXor
+            | Builtin::UIntBitXor
+            | Builtin::UInt8BitXor
+            | Builtin::IntBitNot
+            | Builtin::UIntBitNot
+            | Builtin::UInt8BitNot
+            | Builtin::Int64BitAnd
+            | Builtin::UInt64BitAnd
+            | Builtin::Int64BitOr
+            | Builtin::UInt64BitOr
+            | Builtin::Int64BitXor
+            | Builtin::UInt64BitXor
+            | Builtin::Int64BitNot
+            | Builtin::UInt64BitNot
+            | Builtin::IntShiftLeft
+            | Builtin::IntShiftRight
+            | Builtin::IntShiftRightUnsigned
+            | Builtin::Int64ShiftLeft
+            | Builtin::Int64ShiftRight
+            | Builtin::Int64ShiftRightUnsigned
+            | Builtin::UInt8ShiftLeft
+            | Builtin::UInt8ShiftRight
+            | Builtin::UIntShiftLeft
+            | Builtin::UIntShiftRight
+            | Builtin::UInt64ShiftLeft
+            | Builtin::UInt64ShiftRight
+            | Builtin::FloatFromInt
+            | Builtin::FloatFloor
+            | Builtin::FloatCeil
+            | Builtin::FloatRound
+            | Builtin::FloatTruncate
+            | Builtin::StringByteSize
+            | Builtin::ArraySize => true,
+            Builtin::ArrayGetOr | Builtin::ArrayLoadUnchecked => {
+                dst.is_none_or(|d| f.vars[d].repr != Repr::Ref)
+            }
+            Builtin::StringLength
+            | Builtin::StringAppend
+            | Builtin::StringContains
+            | Builtin::StringStartsWith
+            | Builtin::StringEndsWith
+            | Builtin::StringSplit
+            | Builtin::StringChars
+            | Builtin::StringJoin
+            | Builtin::StringTrim
+            | Builtin::StringCodePoints
+            | Builtin::StringFromCodePoint
+            | Builtin::StringAsciiLower
+            | Builtin::StringAsciiUpper
+            | Builtin::ShowNested
+            | Builtin::ShowString
+            | Builtin::IntToString
+            | Builtin::IntParse
+            | Builtin::IntCheckedAdd
+            | Builtin::IntCheckedSub
+            | Builtin::Int64ToString
+            | Builtin::Int64CheckedAdd
+            | Builtin::Int64CheckedSub
+            | Builtin::UInt8FromInt
+            | Builtin::UInt8ToString
+            | Builtin::UInt8Parse
+            | Builtin::UInt8CheckedAdd
+            | Builtin::UInt8CheckedSub
+            | Builtin::UIntFromInt64
+            | Builtin::UIntToString
+            | Builtin::UIntParse
+            | Builtin::UIntCheckedAdd
+            | Builtin::UIntCheckedSub
+            | Builtin::UInt64ToUInt
+            | Builtin::UInt64FromInt64
+            | Builtin::UInt64ToInt64
+            | Builtin::UInt64ToString
+            | Builtin::UInt64Parse
+            | Builtin::UInt64CheckedAdd
+            | Builtin::UInt64CheckedSub
+            | Builtin::FloatToString
+            | Builtin::FloatParse
+            | Builtin::ArrayFromList
+            | Builtin::ArrayToList
+            | Builtin::ArrayGet
+            | Builtin::ArraySet
+            | Builtin::ArraySlice
+            | Builtin::ArrayConcat
+            | Builtin::ArrayMapRange
+            | Builtin::BytesFromList
+            | Builtin::BytesToList
+            | Builtin::BytesSize
+            | Builtin::BytesGet
+            | Builtin::BytesSlice
+            | Builtin::BytesConcat
+            | Builtin::BytesEncodeUtf8
+            | Builtin::BytesDecodeValidUtf8
+            | Builtin::Panic
+            | Builtin::Todo
+            | Builtin::Dbg
+            | Builtin::Inspect
+            | Builtin::DebugPrint
+            | Builtin::AssertFail
+            | Builtin::CellNew
+            | Builtin::CellGet
+            | Builtin::CellSet => false,
+        },
+        Value::Prim { op, ty, .. } => {
+            *ty != PrimTy::String && !(*ty == PrimTy::F64 && *op == PrimOp::Rem)
+        }
         Value::Const(_)
-        | Value::Prim { .. }
         | Value::Field { .. }
         | Value::TupleGet { .. }
         | Value::Tag(_)
@@ -1328,21 +3070,20 @@ fn match_array_bounds_guard_triple(
         return None;
     }
     let else_seq = &f.seqs[*chk_else];
-    if !else_seq
-        .stmts
-        .iter()
-        .all(|&s| matches!(f.stmts[s], Stmt::Dup(_) | Stmt::Drop(_)))
+    if !else_seq.stmts.is_empty()
         || else_seq.term != Term::Yield(Some(Operand::Const(Const::Bool(false))))
     {
         return None;
     }
     let then_seq = &f.seqs[*chk_then];
-    let then_eff: Vec<emela_lir::StmtId> = then_seq
+    if then_seq
         .stmts
         .iter()
-        .copied()
-        .filter(|&s| !matches!(f.stmts[s], Stmt::Dup(_) | Stmt::Drop(_)))
-        .collect();
+        .any(|&s| matches!(f.stmts[s], Stmt::Dup(_) | Stmt::Drop(_)))
+    {
+        return None;
+    }
+    let then_eff: Vec<emela_lir::StmtId> = then_seq.stmts.clone();
     if then_eff.len() != 2 {
         return None;
     }
@@ -1453,6 +3194,7 @@ fn peel_guarded_array_chain(
                     op: Builtin::ArrayGetOr,
                     args,
                 } = value
+                    && dst.is_none_or(|d| f.vars[d].repr != Repr::Ref)
                     && let (Operand::Var(arr), Operand::Var(idx)) = (&args[0], &args[1])
                     && *idx == iv
                     && !vars.contains(arr)
@@ -1462,9 +3204,7 @@ fn peel_guarded_array_chain(
                 }
                 acc.fast_stmts.push(sid);
             }
-            Stmt::Dup(_) | Stmt::Drop(_) => {
-                acc.fast_stmts.push(sid);
-            }
+            Stmt::Dup(_) | Stmt::Drop(_) => return None,
             Stmt::Let {
                 on_suspend: Some(_),
                 ..
@@ -1635,711 +3375,6 @@ fn match_f64_dot_loop(
         }
     }
     Some((xs, ys, acc))
-}
-
-/// How `Drop` on a `Type::List(elem_ty)` releases its cons cells and elements.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum ListDropMode {
-    /// Recycle cons cells only (elements are scalars or sticky-pinned on `Value::List`).
-    Plain,
-    /// `List[T]` where `T` is a `DropKind::Block` with free-list slot `class`:
-    /// `Value::List` does NOT pin `T`; dropping the list drops each `T` onto slot `class`!
-    BlockElem(usize),
-    /// `List[List[T]]` where inner list is `Plain` (`None`) or `BlockElem(c)` (`Some(c)`):
-    /// `Value::List` does NOT pin the inner `List[T]`; dropping the outer list drops every inner list!
-    ListOfList(Option<usize>),
-    /// `List[T]` where `T` has a generated `_em_drop_ty_<T>` helper (e.g. `List[VNode]`, `List[Tree]`):
-    /// `Value::List` does NOT pin `T`; dropping calls `_em_drop_list_fn(list, _em_drop_ty_<T>)`!
-    DeepElem(emela_core::TypeId),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum DropFieldAction {
-    Array(Option<emela_core::TypeId>),
-    Block(usize),
-    List(ListDropMode),
-    DeepType(emela_core::TypeId),
-}
-
-pub(super) fn array_deep_elem(
-    core: &emela_core::Module,
-    deep_plans: &FxHashMap<emela_core::TypeId, DeepDropPlan>,
-    arr_ty: emela_core::TypeId,
-) -> Option<emela_core::TypeId> {
-    let emela_core::Type::Array(elem_ty) = core.ty(arr_ty) else {
-        return None;
-    };
-    deep_plans.contains_key(elem_ty).then_some(*elem_ty)
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct DeepDropPlan {
-    pub(super) class: usize,
-    pub(super) is_enum: bool,
-    pub(super) variants: Vec<Vec<(u32, DropFieldAction)>>,
-}
-
-fn type_contains_param(core: &emela_core::Module, ty: emela_core::TypeId) -> bool {
-    match core.ty(ty) {
-        emela_core::Type::Param(_) => true,
-        emela_core::Type::Array(inner)
-        | emela_core::Type::List(inner)
-        | emela_core::Type::Cell(inner) => type_contains_param(core, *inner),
-        emela_core::Type::Tuple(fields) => fields.iter().any(|&f| type_contains_param(core, f)),
-        emela_core::Type::Enum(_, args) => args.iter().any(|&a| type_contains_param(core, a)),
-        emela_core::Type::Int
-        | emela_core::Type::Int64
-        | emela_core::Type::UInt8
-        | emela_core::Type::UInt
-        | emela_core::Type::UInt64
-        | emela_core::Type::Float
-        | emela_core::Type::Bool
-        | emela_core::Type::Unit
-        | emela_core::Type::Never
-        | emela_core::Type::String
-        | emela_core::Type::Bytes
-        | emela_core::Type::Fn(_)
-        | emela_core::Type::Handler(_)
-        | emela_core::Type::Evidence
-        | emela_core::Type::FiberScope
-        | emela_core::Type::Any
-        | emela_core::Type::Set(_) => false,
-    }
-}
-
-fn list_drop_mode_for_elem(
-    core: &emela_core::Module,
-    deep_eligible: &FxHashSet<emela_core::TypeId>,
-    elem_ty: emela_core::TypeId,
-) -> ListDropMode {
-    if let Some(c) = block_rc_size_class(core, elem_ty) {
-        return ListDropMode::BlockElem(c);
-    }
-    if deep_eligible.contains(&elem_ty) {
-        return ListDropMode::DeepElem(elem_ty);
-    }
-    if let emela_core::Type::List(inner_ty) = core.ty(elem_ty) {
-        if let Some(c) = block_rc_size_class(core, *inner_ty) {
-            return ListDropMode::ListOfList(Some(c));
-        }
-        if !matches!(core.ty(*inner_ty), emela_core::Type::List(_))
-            && !deep_eligible.contains(inner_ty)
-        {
-            return ListDropMode::ListOfList(None);
-        }
-    }
-    ListDropMode::Plain
-}
-
-pub(super) fn list_drop_mode(
-    core: &emela_core::Module,
-    deep_plans: &FxHashMap<emela_core::TypeId, DeepDropPlan>,
-    list_ty: emela_core::TypeId,
-) -> ListDropMode {
-    let emela_core::Type::List(elem_ty) = core.ty(list_ty) else {
-        return ListDropMode::Plain;
-    };
-    if let Some(c) = block_rc_size_class(core, *elem_ty) {
-        return ListDropMode::BlockElem(c);
-    }
-    if deep_plans.contains_key(elem_ty) {
-        return ListDropMode::DeepElem(*elem_ty);
-    }
-    if let emela_core::Type::List(inner_ty) = core.ty(*elem_ty) {
-        if let Some(c) = block_rc_size_class(core, *inner_ty) {
-            return ListDropMode::ListOfList(Some(c));
-        }
-        if !matches!(core.ty(*inner_ty), emela_core::Type::List(_))
-            && !deep_plans.contains_key(inner_ty)
-        {
-            return ListDropMode::ListOfList(None);
-        }
-    }
-    ListDropMode::Plain
-}
-
-fn subst_field_action(
-    core: &emela_core::Module,
-    deep_eligible: &FxHashSet<emela_core::TypeId>,
-    ft: emela_core::TypeId,
-    type_args: &[emela_core::TypeId],
-) -> Result<Option<DropFieldAction>, ()> {
-    let resolved = match core.ty(ft) {
-        emela_core::Type::Param(p) => {
-            let Some(&arg) = type_args.get(*p) else {
-                return Err(());
-            };
-            arg
-        }
-        emela_core::Type::List(inner) => {
-            if let emela_core::Type::Param(p) = core.ty(*inner) {
-                let Some(&arg) = type_args.get(*p) else {
-                    return Err(());
-                };
-                if type_contains_param(core, arg) {
-                    return Err(());
-                }
-                return Ok(Some(DropFieldAction::List(list_drop_mode_for_elem(
-                    core,
-                    deep_eligible,
-                    arg,
-                ))));
-            }
-            if type_contains_param(core, *inner) {
-                return Err(());
-            }
-            return Ok(Some(DropFieldAction::List(list_drop_mode_for_elem(
-                core,
-                deep_eligible,
-                *inner,
-            ))));
-        }
-        emela_core::Type::Array(inner) => {
-            if let emela_core::Type::Param(p) = core.ty(*inner) {
-                let Some(&arg) = type_args.get(*p) else {
-                    return Err(());
-                };
-                if type_contains_param(core, arg) {
-                    return Err(());
-                }
-                let deep = deep_eligible.contains(&arg).then_some(arg);
-                return Ok(Some(DropFieldAction::Array(deep)));
-            }
-            if type_contains_param(core, *inner) {
-                return Err(());
-            }
-            let deep = deep_eligible.contains(inner).then_some(*inner);
-            return Ok(Some(DropFieldAction::Array(deep)));
-        }
-        emela_core::Type::Int
-        | emela_core::Type::Int64
-        | emela_core::Type::UInt8
-        | emela_core::Type::UInt
-        | emela_core::Type::UInt64
-        | emela_core::Type::Float
-        | emela_core::Type::Bool
-        | emela_core::Type::Unit
-        | emela_core::Type::Never
-        | emela_core::Type::String
-        | emela_core::Type::Bytes
-        | emela_core::Type::Tuple(_)
-        | emela_core::Type::Enum(_, _)
-        | emela_core::Type::Fn(_)
-        | emela_core::Type::Handler(_)
-        | emela_core::Type::Evidence
-        | emela_core::Type::Cell(_)
-        | emela_core::Type::FiberScope
-        | emela_core::Type::Any
-        | emela_core::Type::Set(_) => {
-            if type_contains_param(core, ft) {
-                return Err(());
-            }
-            ft
-        }
-    };
-    if type_contains_param(core, resolved) {
-        return Err(());
-    }
-    match core.ty(resolved) {
-        emela_core::Type::Array(inner) => {
-            let deep = deep_eligible.contains(inner).then_some(*inner);
-            Ok(Some(DropFieldAction::Array(deep)))
-        }
-        emela_core::Type::List(inner) => Ok(Some(DropFieldAction::List(list_drop_mode_for_elem(
-            core,
-            deep_eligible,
-            *inner,
-        )))),
-        emela_core::Type::Tuple(_) | emela_core::Type::Enum(_, _) => {
-            if let Some(c) = block_rc_size_class(core, resolved) {
-                Ok(Some(DropFieldAction::Block(c)))
-            } else if deep_eligible.contains(&resolved) {
-                Ok(Some(DropFieldAction::DeepType(resolved)))
-            } else if rc_block_size_class(core, resolved).is_some() {
-                Err(())
-            } else {
-                Ok(None)
-            }
-        }
-        emela_core::Type::Int
-        | emela_core::Type::Int64
-        | emela_core::Type::UInt8
-        | emela_core::Type::UInt
-        | emela_core::Type::UInt64
-        | emela_core::Type::Float
-        | emela_core::Type::Bool
-        | emela_core::Type::Unit
-        | emela_core::Type::Never
-        | emela_core::Type::String
-        | emela_core::Type::Bytes
-        | emela_core::Type::Fn(_)
-        | emela_core::Type::Handler(_)
-        | emela_core::Type::Evidence
-        | emela_core::Type::Cell(_)
-        | emela_core::Type::FiberScope
-        | emela_core::Type::Any
-        | emela_core::Type::Param(_)
-        | emela_core::Type::Set(_) => Ok(None),
-    }
-}
-
-/// Computes co-inductive recursive RC drop plans for every eligible non-`Block` `Enum`/`Tuple`
-/// type reachable in `m` (e.g. multi-variant recursive `VNode`, `Tree`, `Option[T]`, `Result[T, E]`).
-pub(super) fn build_deep_drop_plans(m: &Module) -> FxHashMap<emela_core::TypeId, DeepDropPlan> {
-    let core = &m.core;
-    let mut visited: FxHashSet<emela_core::TypeId> = FxHashSet::default();
-    let mut work: Vec<emela_core::TypeId> = Vec::new();
-    for (_, f) in m.functions.iter() {
-        for (_, v) in f.vars.iter() {
-            if visited.insert(v.ty) {
-                work.push(v.ty);
-            }
-        }
-    }
-    while let Some(ty) = work.pop() {
-        match core.ty(ty) {
-            emela_core::Type::List(inner) | emela_core::Type::Array(inner) => {
-                if visited.insert(*inner) {
-                    work.push(*inner);
-                }
-            }
-            emela_core::Type::Tuple(fields) => {
-                for &ft in fields {
-                    if visited.insert(ft) {
-                        work.push(ft);
-                    }
-                }
-            }
-            emela_core::Type::Enum(id, args) => {
-                for &a in args {
-                    if visited.insert(a) {
-                        work.push(a);
-                    }
-                }
-                let def = &core.enums[*id];
-                if !def.external && !def.error {
-                    for v in &def.variants {
-                        for &ft in &v.tys {
-                            if let emela_core::Type::Param(p) = core.ty(ft) {
-                                if let Some(&a) = args.get(*p)
-                                    && visited.insert(a)
-                                {
-                                    work.push(a);
-                                }
-                            } else if !type_contains_param(core, ft) && visited.insert(ft) {
-                                work.push(ft);
-                            }
-                        }
-                    }
-                }
-            }
-            emela_core::Type::Int
-            | emela_core::Type::Int64
-            | emela_core::Type::UInt8
-            | emela_core::Type::UInt
-            | emela_core::Type::UInt64
-            | emela_core::Type::Float
-            | emela_core::Type::Bool
-            | emela_core::Type::Unit
-            | emela_core::Type::Never
-            | emela_core::Type::String
-            | emela_core::Type::Bytes
-            | emela_core::Type::Fn(_)
-            | emela_core::Type::Handler(_)
-            | emela_core::Type::Evidence
-            | emela_core::Type::Cell(_)
-            | emela_core::Type::FiberScope
-            | emela_core::Type::Any
-            | emela_core::Type::Param(_)
-            | emela_core::Type::Set(_) => {}
-        }
-    }
-
-    // Seed co-inductive candidate set with all non-Block `rc_block_size_class` concrete types.
-    let mut eligible: FxHashSet<emela_core::TypeId> = FxHashSet::default();
-    for &ty in &visited {
-        if !type_contains_param(core, ty)
-            && rc_block_size_class(core, ty).is_some()
-            && block_rc_size_class(core, ty).is_none()
-        {
-            eligible.insert(ty);
-        }
-    }
-
-    // Greatest fixed point: remove any candidate whose fields contain an unsupported RC type.
-    loop {
-        let mut to_remove = Vec::new();
-        for &ty in &eligible {
-            let ok = match core.ty(ty) {
-                emela_core::Type::Tuple(fields) => fields
-                    .iter()
-                    .all(|&ft| subst_field_action(core, &eligible, ft, &[]).is_ok()),
-                emela_core::Type::Enum(id, args) => {
-                    let def = &core.enums[*id];
-                    !def.external
-                        && !def.error
-                        && def.variants.iter().all(|v| {
-                            v.tys
-                                .iter()
-                                .all(|&ft| subst_field_action(core, &eligible, ft, args).is_ok())
-                        })
-                }
-                emela_core::Type::Int
-                | emela_core::Type::Int64
-                | emela_core::Type::UInt8
-                | emela_core::Type::UInt
-                | emela_core::Type::UInt64
-                | emela_core::Type::Float
-                | emela_core::Type::Bool
-                | emela_core::Type::Unit
-                | emela_core::Type::Never
-                | emela_core::Type::String
-                | emela_core::Type::Bytes
-                | emela_core::Type::Array(_)
-                | emela_core::Type::List(_)
-                | emela_core::Type::Fn(_)
-                | emela_core::Type::Handler(_)
-                | emela_core::Type::Evidence
-                | emela_core::Type::Cell(_)
-                | emela_core::Type::FiberScope
-                | emela_core::Type::Any
-                | emela_core::Type::Param(_)
-                | emela_core::Type::Set(_) => false,
-            };
-            if !ok {
-                to_remove.push(ty);
-            }
-        }
-        if to_remove.is_empty() {
-            break;
-        }
-        for ty in to_remove {
-            eligible.remove(&ty);
-        }
-    }
-
-    let mut plans = FxHashMap::default();
-    for &ty in &eligible {
-        let Some(class) = rc_block_size_class(core, ty) else {
-            continue;
-        };
-        let (is_enum, variants) = match core.ty(ty) {
-            emela_core::Type::Tuple(fields) => {
-                let mut v = Vec::new();
-                for (i, &ft) in fields.iter().enumerate() {
-                    if let Ok(Some(act)) = subst_field_action(core, &eligible, ft, &[]) {
-                        v.push(((i as u32) * 8, act));
-                    }
-                }
-                (false, vec![v])
-            }
-            emela_core::Type::Enum(id, args) => {
-                let def = &core.enums[*id];
-                let mut vs = Vec::with_capacity(def.variants.len());
-                for var in &def.variants {
-                    let mut v = Vec::new();
-                    for (i, &ft) in var.tys.iter().enumerate() {
-                        if let Ok(Some(act)) = subst_field_action(core, &eligible, ft, args) {
-                            v.push((((i + 1) as u32) * 8, act));
-                        }
-                    }
-                    vs.push(v);
-                }
-                (true, vs)
-            }
-            emela_core::Type::Int
-            | emela_core::Type::Int64
-            | emela_core::Type::UInt8
-            | emela_core::Type::UInt
-            | emela_core::Type::UInt64
-            | emela_core::Type::Float
-            | emela_core::Type::Bool
-            | emela_core::Type::Unit
-            | emela_core::Type::Never
-            | emela_core::Type::String
-            | emela_core::Type::Bytes
-            | emela_core::Type::Array(_)
-            | emela_core::Type::List(_)
-            | emela_core::Type::Fn(_)
-            | emela_core::Type::Handler(_)
-            | emela_core::Type::Evidence
-            | emela_core::Type::Cell(_)
-            | emela_core::Type::FiberScope
-            | emela_core::Type::Any
-            | emela_core::Type::Param(_)
-            | emela_core::Type::Set(_) => continue,
-        };
-        plans.insert(
-            ty,
-            DeepDropPlan {
-                class,
-                is_enum,
-                variants,
-            },
-        );
-    }
-    plans
-}
-
-/// Returns the deterministic sorted list of `TypeId`s whose `_em_drop_ty_<TypeId>` helpers are
-/// actually needed by `Stmt::Drop` (or transitively by another needed deep drop helper).
-pub(super) fn collect_needed_deep_drop_types(
-    m: &Module,
-    plans: &FxHashMap<emela_core::TypeId, DeepDropPlan>,
-) -> Vec<emela_core::TypeId> {
-    let mut needed: FxHashSet<emela_core::TypeId> = FxHashSet::default();
-    let mut work: Vec<emela_core::TypeId> = Vec::new();
-    let mark = |ty: emela_core::TypeId, needed: &mut FxHashSet<_>, work: &mut Vec<_>| {
-        if plans.contains_key(&ty) && needed.insert(ty) {
-            work.push(ty);
-        }
-    };
-    for (_, f) in m.functions.iter() {
-        for (_, stmt) in f.stmts.iter() {
-            match stmt {
-                Stmt::Drop(v) => {
-                    let ty = f.vars[*v].ty;
-                    if matches!(m.core.ty(ty), emela_core::Type::List(_)) {
-                        if let ListDropMode::DeepElem(elem_ty) = list_drop_mode(&m.core, plans, ty)
-                        {
-                            mark(elem_ty, &mut needed, &mut work);
-                        }
-                    } else if let Some(elem_ty) = array_deep_elem(&m.core, plans, ty) {
-                        mark(elem_ty, &mut needed, &mut work);
-                    } else if shallow_rc_fields(&m.core, plans, ty).is_none() {
-                        mark(ty, &mut needed, &mut work);
-                    }
-                }
-                Stmt::Let {
-                    value:
-                        Value::Builtin {
-                            op: Builtin::ArraySet,
-                            args,
-                        },
-                    ..
-                } => {
-                    if let Some(Operand::Var(arr_v)) = args.first()
-                        && let Some(elem_ty) = array_deep_elem(&m.core, plans, f.vars[*arr_v].ty)
-                    {
-                        mark(elem_ty, &mut needed, &mut work);
-                    }
-                }
-                Stmt::Let { .. }
-                | Stmt::If { .. }
-                | Stmt::Switch { .. }
-                | Stmt::Loop { .. }
-                | Stmt::Block { .. }
-                | Stmt::Dup(_)
-                | Stmt::Protect { .. } => {}
-            }
-        }
-        // Also seed types referenced by `f.reuse` if they use a deep drop plan.
-        for (&make_sid, &old_v) in &f.reuse {
-            let _ = make_sid;
-            let ty = f.vars[old_v].ty;
-            if shallow_rc_fields(&m.core, plans, ty).is_none()
-                && let Some(plan) = plans.get(&ty)
-            {
-                for var in &plan.variants {
-                    for &(_, act) in var {
-                        match act {
-                            DropFieldAction::DeepType(t)
-                            | DropFieldAction::List(ListDropMode::DeepElem(t))
-                            | DropFieldAction::Array(Some(t)) => {
-                                mark(t, &mut needed, &mut work);
-                            }
-                            DropFieldAction::Array(None)
-                            | DropFieldAction::Block(_)
-                            | DropFieldAction::List(
-                                ListDropMode::Plain
-                                | ListDropMode::BlockElem(_)
-                                | ListDropMode::ListOfList(_),
-                            ) => {}
-                        }
-                    }
-                }
-            }
-        }
-    }
-    while let Some(ty) = work.pop() {
-        if let Some(plan) = plans.get(&ty) {
-            for var in &plan.variants {
-                for &(_, act) in var {
-                    match act {
-                        DropFieldAction::DeepType(t)
-                        | DropFieldAction::List(ListDropMode::DeepElem(t))
-                        | DropFieldAction::Array(Some(t)) => {
-                            mark(t, &mut needed, &mut work);
-                        }
-                        DropFieldAction::Array(None)
-                        | DropFieldAction::Block(_)
-                        | DropFieldAction::List(
-                            ListDropMode::Plain
-                            | ListDropMode::BlockElem(_)
-                            | ListDropMode::ListOfList(_),
-                        ) => {}
-                    }
-                }
-            }
-        }
-    }
-    let mut sorted: Vec<emela_core::TypeId> = needed.into_iter().collect();
-    sorted.sort_unstable();
-    sorted
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum ShallowDropField {
-    List(ListDropMode),
-    Array,
-    Block(usize),
-}
-
-/// For a `Type::Tuple` or non-generic single-variant non-error non-external `Type::Enum` with
-/// `rc_block_size_class == Some(_)`, returns `Some(fields)` if every RC-tracked field can be
-/// dropped directly inline (leaf-safe 1-level: `List(Plain/BlockElem/ListOfList)`, `Array`, or `Block`)!
-pub(super) fn shallow_rc_fields(
-    core: &emela_core::Module,
-    deep_plans: &FxHashMap<emela_core::TypeId, DeepDropPlan>,
-    ty: emela_core::TypeId,
-) -> Option<Vec<(u32, ShallowDropField)>> {
-    rc_block_size_class(core, ty)?;
-    let (field_tys, base_word_offset): (&[emela_core::TypeId], u32) = match core.ty(ty) {
-        emela_core::Type::Tuple(fields) => (fields.as_slice(), 0),
-        emela_core::Type::Enum(id, _) => {
-            let def = &core.enums[*id];
-            if def.external || def.error || def.params != 0 || def.variants.len() != 1 {
-                return None;
-            }
-            (def.variants[0].tys.as_slice(), 1)
-        }
-        emela_core::Type::Int
-        | emela_core::Type::Int64
-        | emela_core::Type::UInt8
-        | emela_core::Type::UInt
-        | emela_core::Type::UInt64
-        | emela_core::Type::Float
-        | emela_core::Type::Bool
-        | emela_core::Type::Unit
-        | emela_core::Type::Never
-        | emela_core::Type::String
-        | emela_core::Type::Bytes
-        | emela_core::Type::Array(_)
-        | emela_core::Type::List(_)
-        | emela_core::Type::Fn(_)
-        | emela_core::Type::Handler(_)
-        | emela_core::Type::Evidence
-        | emela_core::Type::Cell(_)
-        | emela_core::Type::FiberScope
-        | emela_core::Type::Any
-        | emela_core::Type::Param(_)
-        | emela_core::Type::Set(_) => return None,
-    };
-    let mut out = Vec::new();
-    for (i, &ft) in field_tys.iter().enumerate() {
-        let off = (base_word_offset + i as u32) * 8;
-        match core.ty(ft) {
-            emela_core::Type::Array(_) => {
-                if array_deep_elem(core, deep_plans, ft).is_some() {
-                    return None; // Needs non-leaf `_em_drop_array_fn` -> handled by `deep_drop_plans`!
-                }
-                out.push((off, ShallowDropField::Array));
-            }
-            emela_core::Type::List(_) => {
-                let mode = list_drop_mode(core, deep_plans, ft);
-                if matches!(mode, ListDropMode::DeepElem(_)) {
-                    return None; // Needs non-leaf `_em_drop_list_fn` -> handled by `deep_drop_plans`!
-                }
-                out.push((off, ShallowDropField::List(mode)));
-            }
-            emela_core::Type::Tuple(_) | emela_core::Type::Enum(_, _) => {
-                if let Some(c) = block_rc_size_class(core, ft) {
-                    out.push((off, ShallowDropField::Block(c)));
-                } else if rc_block_size_class(core, ft).is_some() {
-                    return None;
-                }
-            }
-            emela_core::Type::Int
-            | emela_core::Type::Int64
-            | emela_core::Type::UInt8
-            | emela_core::Type::UInt
-            | emela_core::Type::UInt64
-            | emela_core::Type::Float
-            | emela_core::Type::Bool
-            | emela_core::Type::Unit
-            | emela_core::Type::Never
-            | emela_core::Type::String
-            | emela_core::Type::Bytes
-            | emela_core::Type::Fn(_)
-            | emela_core::Type::Handler(_)
-            | emela_core::Type::Evidence
-            | emela_core::Type::Cell(_)
-            | emela_core::Type::FiberScope
-            | emela_core::Type::Any
-            | emela_core::Type::Param(_)
-            | emela_core::Type::Set(_) => {}
-        }
-    }
-    Some(out)
-}
-
-/// Returns the `0..12` free-list size class (`words - 1`, covering 8B..=96B payloads) for ALL
-/// non-external, non-error heap `Make` enums and `Tuple`s (both scalar-only and ref-bearing).
-pub(super) fn rc_block_size_class(
-    core: &emela_core::Module,
-    ty: emela_core::TypeId,
-) -> Option<usize> {
-    if emela_lir::repr_of(core, ty) != Repr::Ref {
-        return None;
-    }
-    let words = match core.ty(ty) {
-        emela_core::Type::Tuple(fields) => fields.len(),
-        emela_core::Type::Enum(id, _) => {
-            let def = &core.enums[*id];
-            if def.external || def.error {
-                return None;
-            }
-            1 + def.variants.iter().map(|v| v.tys.len()).max().unwrap_or(0)
-        }
-        emela_core::Type::Int
-        | emela_core::Type::Int64
-        | emela_core::Type::UInt8
-        | emela_core::Type::UInt
-        | emela_core::Type::UInt64
-        | emela_core::Type::Float
-        | emela_core::Type::Bool
-        | emela_core::Type::Unit
-        | emela_core::Type::Never
-        | emela_core::Type::String
-        | emela_core::Type::Bytes
-        | emela_core::Type::Array(_)
-        | emela_core::Type::List(_)
-        | emela_core::Type::Fn(_)
-        | emela_core::Type::Handler(_)
-        | emela_core::Type::Evidence
-        | emela_core::Type::Cell(_)
-        | emela_core::Type::FiberScope
-        | emela_core::Type::Any
-        | emela_core::Type::Param(_)
-        | emela_core::Type::Set(_) => return None,
-    };
-    if (1..=12).contains(&words) {
-        Some(words - 1)
-    } else {
-        None
-    }
-}
-
-/// Returns the `0..12` free-list size class for heap `Make`/`Tuple` types statically proven
-/// reference-free and finalizer-free by `drop_spec` (safe for dynamic Perceus in-place reuse).
-pub(super) fn block_rc_size_class(
-    core: &emela_core::Module,
-    ty: emela_core::TypeId,
-) -> Option<usize> {
-    if emela_lir::opt::drop_spec::classify(core, ty) != emela_lir::opt::drop_spec::DropKind::Block {
-        return None;
-    }
-    rc_block_size_class(core, ty)
 }
 
 /// Checks if a loop is a counted `0 <= iv < limit` (+1) loop accessing loop-invariant arrays via
@@ -2521,14 +3556,11 @@ pub(super) fn match_unrollable_counted_loop(
         Stmt::Let {
             dst,
             value,
+            on_defect: None,
             on_suspend: None,
-            ..
         } => value_is_pure_fast_step(f, *dst, value),
-        Stmt::Dup(_) | Stmt::Drop(_) => true,
-        Stmt::Let {
-            on_suspend: Some(_),
-            ..
-        }
+        Stmt::Dup(_) | Stmt::Drop(_) => false,
+        Stmt::Let { .. }
         | Stmt::If { .. }
         | Stmt::Switch { .. }
         | Stmt::Loop { .. }
@@ -2639,6 +3671,7 @@ fn verify_branching_array_seq(f: &Function, seq_id: SeqId, bctx: &mut BranchVeri
                     op: Builtin::ArrayGetOr,
                     args,
                 } = value
+                    && dst.is_none_or(|d| f.vars[d].repr != Repr::Ref)
                     && let (Operand::Var(arr), Operand::Var(idx)) = (&args[0], &args[1])
                     && *idx == bctx.iv
                     && !bctx.vars.contains(arr)
@@ -2773,6 +3806,9 @@ pub(super) fn match_branching_array_loop(
         } else {
             return None;
         };
+    if seq_has_rc_ops(f, cont_seq) {
+        return None;
+    }
     let Operand::Var(iv) = args[0] else {
         return None;
     };
@@ -3828,18 +4864,38 @@ pub(super) fn match_cons_list_builder(f: &Function) -> Option<ConsListBuilder> {
     if use_counts.get(&acc_next).copied().unwrap_or(0) != 1 {
         return None;
     }
-    let has_single_cons = rseq.stmts.iter().any(|&s| {
-        matches!(
-            &f.stmts[s],
-            Stmt::Let {
-                dst: Some(d),
-                value: Value::List { elems, tail: Some(t) },
-                on_suspend: None,
-                ..
-            } if *d == acc_next && elems.len() == 1 && *t == Operand::Var(*acc)
-        )
+    let mut elem_is_ref = false;
+    let has_single_cons = rseq.stmts.iter().any(|&s| match &f.stmts[s] {
+        Stmt::Let {
+            dst: Some(d),
+            value: Value::List {
+                elems,
+                tail: Some(t),
+            },
+            on_suspend: None,
+            ..
+        } if *d == acc_next && elems.len() == 1 && *t == Operand::Var(*acc) => {
+            elem_is_ref = operand_repr(f, &elems[0]) == Repr::Ref;
+            true
+        }
+        Stmt::Let { .. }
+        | Stmt::If { .. }
+        | Stmt::Switch { .. }
+        | Stmt::Loop { .. }
+        | Stmt::Block { .. }
+        | Stmt::Protect { .. }
+        | Stmt::Dup(_)
+        | Stmt::Drop(_) => false,
     });
     if !has_single_cons {
+        return None;
+    }
+    if rseq
+        .stmts
+        .iter()
+        .any(|&s| matches!(f.stmts[s], Stmt::Dup(v) | Stmt::Drop(v) if v == *acc || v == acc_next))
+        || seq_has_rc_ops(f, cl.exit_seq)
+    {
         return None;
     }
     Some(ConsListBuilder {
@@ -3850,6 +4906,7 @@ pub(super) fn match_cons_list_builder(f: &Function) -> Option<ConsListBuilder> {
         cons_dst: acc_next,
         iv_init_param,
         acc_init_param,
+        elem_is_ref,
     })
 }
 
@@ -3886,6 +4943,43 @@ pub(super) fn call_args_match_fused_builder(
     true
 }
 
+fn count_var_rc_ops_in_fn(f: &Function, target: VarId) -> (u32, u32) {
+    fn walk(f: &Function, seq_id: SeqId, target: VarId, dups: &mut u32, drops: &mut u32) {
+        for &sid in &f.seqs[seq_id].stmts {
+            match &f.stmts[sid] {
+                Stmt::Dup(v) if *v == target => *dups += 1,
+                Stmt::Drop(v) if *v == target => *drops += 1,
+                Stmt::If { then, else_, .. } => {
+                    walk(f, *then, target, dups, drops);
+                    walk(f, *else_, target, dups, drops);
+                }
+                Stmt::Switch { cases, default, .. } => {
+                    for c in cases {
+                        walk(f, c.body, target, dups, drops);
+                    }
+                    if let Some(d) = default {
+                        walk(f, *d, target, dups, drops);
+                    }
+                }
+                Stmt::Loop { body, .. } | Stmt::Block { body, .. } => {
+                    walk(f, *body, target, dups, drops);
+                }
+                Stmt::Protect { body, cleanup, .. } => {
+                    walk(f, *body, target, dups, drops);
+                    walk(f, *cleanup, target, dups, drops);
+                }
+                Stmt::Let { .. } | Stmt::Dup(_) | Stmt::Drop(_) => {}
+            }
+        }
+    }
+    let Some(body) = f.body else {
+        return (0, 0);
+    };
+    let (mut dups, mut drops) = (0, 0);
+    walk(f, body, target, &mut dups, &mut drops);
+    (dups, drops)
+}
+
 pub(super) fn match_array_from_list_call_fusion(
     f: &Function,
     stmts: &[emela_lir::StmtId],
@@ -3907,10 +5001,13 @@ pub(super) fn match_array_from_list_call_fusion(
     else {
         return None;
     };
+    let (dups, drops) = count_var_rc_ops_in_fn(f, *list_v);
+    if dups != 0 || use_counts.get(list_v).copied().unwrap_or(0) != 1 + drops {
+        return None;
+    }
     let mut j = idx + 1;
     while j < stmts.len() && matches!(f.stmts[stmts[j]], Stmt::Dup(_) | Stmt::Drop(_)) {
-        // Cannot fuse if `list_v` itself is dup'd/dropped before `ArrayFromList`.
-        if matches!(f.stmts[stmts[j]], Stmt::Dup(v) | Stmt::Drop(v) if v == *list_v) {
+        if matches!(f.stmts[stmts[j]], Stmt::Dup(v) if v == *list_v) {
             return None;
         }
         j += 1;
@@ -3934,18 +5031,7 @@ pub(super) fn match_array_from_list_call_fusion(
     if afl_args.first() != Some(&Operand::Var(*list_v)) {
         return None;
     }
-    // Consume any immediately-following `Drop(list_v)` so the fused path never drops an
-    // unallocated list variable, and verify `list_v` has no other uses anywhere.
-    let mut end = j + 1;
-    let mut expected_uses = 1u32;
-    if end < stmts.len() && matches!(f.stmts[stmts[end]], Stmt::Drop(v) if v == *list_v) {
-        end += 1;
-        expected_uses += 1;
-    }
-    if use_counts.get(list_v).copied().unwrap_or(0) != expected_uses {
-        return None;
-    }
-    Some((*cid, args.clone(), *arr_dst, end - idx))
+    Some((*cid, args.clone(), *arr_dst, j + 1 - idx))
 }
 
 fn collect_needed_fused_builders_in_seq(
@@ -3988,6 +5074,9 @@ fn collect_needed_fused_builders_in_seq(
 pub(super) fn collect_fused_array_builders(m: &Module) -> FxHashMap<FnId, ConsListBuilder> {
     let mut candidates = FxHashMap::default();
     for (id, f) in m.functions.iter() {
+        if f.suspends || f.fails || f.body.is_some_and(|b| seq_has_control_edges(f, b)) {
+            continue;
+        }
         if let Some(cb) = match_cons_list_builder(f) {
             candidates.insert(id, cb);
         }
@@ -4030,13 +5119,33 @@ pub(super) fn collect_if_conv_protection(
 }
 
 fn stmt_is_barrier_for_caller_saved(f: &Function, stmt: &Stmt) -> bool {
+    if stmt_has_control_edges(stmt) {
+        return true;
+    }
     match stmt {
-        Stmt::Let { dst, value, .. } => !value_is_pure_fast_step(f, *dst, value),
-        Stmt::If { .. }
-        | Stmt::Switch { .. }
-        | Stmt::Loop { .. }
-        | Stmt::Block { .. }
-        | Stmt::Drop(_) => true,
+        Stmt::Let { dst, value, .. } => {
+            if matches!(value, Value::EvLookup { .. } | Value::Handler { .. })
+                || matches!(value, Value::EvExtend { base, bindings } if base.is_some() || !bindings.is_empty())
+                || matches!(
+                    value,
+                    Value::Builtin {
+                        op: Builtin::BytesFromList
+                            | Builtin::BytesToList
+                            | Builtin::BytesGet
+                            | Builtin::BytesSlice
+                            | Builtin::BytesConcat
+                            | Builtin::CellNew
+                            | Builtin::CellSet,
+                        ..
+                    }
+                )
+            {
+                return true;
+            }
+            !value_is_pure_fast_step(f, *dst, value)
+        }
+        Stmt::If { .. } | Stmt::Switch { .. } | Stmt::Loop { .. } | Stmt::Block { .. } => true,
+        Stmt::Drop(_) => true,
         Stmt::Dup(_) | Stmt::Protect { .. } => false,
     }
 }
@@ -4523,7 +5632,9 @@ pub(super) fn collect_loop_int_consts(
     for &sid in &seq.stmts {
         match &f.stmts[sid] {
             Stmt::Let { value, .. } => match value {
-                Value::Prim { op, ty, args } if in_loop && *ty != PrimTy::F64 => {
+                Value::Prim { op, ty, args }
+                    if in_loop && !matches!(ty, PrimTy::F64 | PrimTy::String) =>
+                {
                     if matches!(op, PrimOp::Div | PrimOp::Rem)
                         && *ty == PrimTy::I32
                         && let Operand::Const(Const::Int(d)) = args[1]
@@ -4822,7 +5933,7 @@ pub(super) fn match_additive_tail_rec(
     use_counts: &FxHashMap<VarId, u32>,
 ) -> Option<AdditiveTailRec> {
     let body = f.body?;
-    if f.suspends || f.params.is_empty() || f.params.len() > 4 {
+    if f.suspends || f.params.is_empty() || f.params.len() > 4 || seq_has_rc_ops(f, body) {
         return None;
     }
     let bseq = &f.seqs[body];
@@ -5044,11 +6155,38 @@ pub(super) fn analyze_seq(
     let seq = &f.seqs[seq_id];
     for &stmt_id in &seq.stmts {
         match &f.stmts[stmt_id] {
-            Stmt::Let { dst, value, .. } => {
+            Stmt::Let {
+                dst,
+                value,
+                on_defect,
+                on_suspend,
+            } => {
                 if let Some(d) = dst {
                     def_depth.entry(*d).or_insert(loop_depth);
                     *scores.entry(*d).or_insert(0) =
                         scores.get(d).copied().unwrap_or(0).saturating_add(w);
+                }
+                if let Some(edge) = on_suspend {
+                    for &sv in &edge.saved {
+                        count_operand(&Operand::Var(sv), w, loop_depth, def_depth, scores, uses);
+                    }
+                }
+                if let Some(d_seq) = on_defect {
+                    analyze_seq(f, *d_seq, loop_depth, def_depth, scores, uses);
+                }
+                if let Value::Call {
+                    on_fail: Some(emela_lir::OnFail::Handle { error, body }),
+                    ..
+                }
+                | Value::Fiber {
+                    on_fail: Some(emela_lir::OnFail::Handle { error, body }),
+                    ..
+                } = value
+                {
+                    def_depth.entry(*error).or_insert(loop_depth);
+                    *scores.entry(*error).or_insert(0) =
+                        scores.get(error).copied().unwrap_or(0).saturating_add(w);
+                    analyze_seq(f, *body, loop_depth, def_depth, scores, uses);
                 }
                 match value {
                     Value::Const(_) => {}
@@ -5061,12 +6199,7 @@ pub(super) fn analyze_seq(
                             count_operand(a, w, loop_depth, def_depth, scores, uses);
                         }
                     }
-                    Value::Call {
-                        callee,
-                        args,
-                        on_fail,
-                        ..
-                    } => {
+                    Value::Call { callee, args, .. } => {
                         match callee {
                             Callee::Direct(_) => {}
                             Callee::Indirect(v) => {
@@ -5092,12 +6225,6 @@ pub(super) fn analyze_seq(
                         }
                         for a in args {
                             count_operand(a, w, loop_depth, def_depth, scores, uses);
-                        }
-                        if let Some(emela_lir::OnFail::Handle { error, body }) = on_fail {
-                            def_depth.entry(*error).or_insert(loop_depth);
-                            *scores.entry(*error).or_insert(0) =
-                                scores.get(error).copied().unwrap_or(0).saturating_add(w);
-                            analyze_seq(f, *body, loop_depth, def_depth, scores, uses);
                         }
                     }
                     Value::Field { base, .. }
@@ -5258,33 +6385,22 @@ pub(crate) fn emit_aarch64(
     m: &Module,
     run: &Run,
     platform: Platform,
+    leak_check: bool,
+    runtime: RuntimeConfig,
 ) -> Result<AsmOutput, Vec<AsmError>> {
-    let mut e = AArch64Emitter::new(m, platform);
+    let mut e = AArch64Emitter::new(m, platform, leak_check, runtime);
     let entry_label = e.buf.new_label();
 
-    // Assign a label to every reachable function (intercepting bundled asm runtime hooks;
-    // any user `@external` or unimplemented host external is E5001).
+    // Assign a label to every function in the module. Frontend reachability (`E5001`)
+    // rejects genuinely reachable unbound externals; dead handler-vtable externals receive
+    // trap stubs from `emit_host_external_fn`.
     for (id, f) in m.functions.iter() {
-        if f.external.is_some() {
-            if f.name == "Std.Process.set_exit_code" || f.name.starts_with(crate::ASM_RT_PREFIX) {
-                let lbl = e.buf.new_label();
-                e.fn_labels.insert(id, lbl);
-                continue;
-            }
-            let name = f.name.split(['$', '[']).next().unwrap_or(&f.name);
-            e.errors.push(AsmError::new(
-                AsmErrorKind::ExternalUnsupported,
-                format!(
-                    "external function `{name}` has no binding for target `asm` (user `@external` is not supported on `asm` yet)"
-                ),
-            ));
-            continue;
-        }
         let lbl = e.buf.new_label();
         e.fn_labels.insert(id, lbl);
-    }
-    if !e.errors.is_empty() {
-        return Err(e.errors);
+        if is_machine(f) {
+            let rlbl = e.buf.new_label();
+            e.fn_resume_labels.insert(id, rlbl);
+        }
     }
 
     let fused_builders = collect_fused_array_builders(m);
@@ -5293,39 +6409,37 @@ pub(crate) fn emit_aarch64(
         e.fused_array_labels.insert(*cid, (lbl, fb.clone()));
     }
 
-    let deep_drop_plans = build_deep_drop_plans(m);
-    let needed_deep_types = collect_needed_deep_drop_types(m, &deep_drop_plans);
-    for &ty in &needed_deep_types {
-        let lbl = e.buf.new_label();
-        e.deep_drop_labels.insert(ty, lbl);
-    }
-    e.deep_drop_plans = deep_drop_plans;
-
     // 1. Entrypoint `_start` / `LC_MAIN` at offset 0.
     let entry_offset = e.buf.cur_offset();
     e.buf.bind(entry_label);
     e.emit_entry(run);
 
     // 2. Runtime helpers (write_stdout, write_stderr, exit, defects, int_to_string).
+    let rt_start = e.buf.cur_offset();
     e.emit_runtime_helpers();
-
-    // 2b. Per-type recursive enum/tuple RC drop helpers (`_em_drop_ty_<TypeId>`).
-    e.emit_deep_drop_helpers(&needed_deep_types);
+    let runtime_bytes = e.buf.cur_offset() - rt_start;
+    let footprint_needs_heap = e.runtime.core.allocator != AllocatorPolicy::NoHeap;
+    let footprint_needs_strings = e.string_needs.any();
+    let footprint_uses_effects = e.effect_needs.needs_effects_runtime;
 
     // 3. Emit every function body (and bundled runtime shims).
     for (id, f) in m.functions.iter() {
         let lbl = e.fn_labels[&id];
         e.buf.bind(lbl);
+        if let Some(sym) = f.name.strip_prefix(crate::ASM_RT_PREFIX) {
+            e.emit_asm_rt_intrinsic(sym);
+            continue;
+        }
         if f.external.is_some() {
-            if f.name == "Std.Process.set_exit_code" {
-                // x0 holds the exit code (0..255); exit immediately via OS syscall.
-                e.buf.b(e.exit_helper);
-                continue;
-            }
-            if let Some(rt_name) = f.name.strip_prefix(crate::ASM_RT_PREFIX) {
-                e.emit_asm_rt_intrinsic(rt_name);
-                continue;
-            }
+            e.emit_host_external_fn(id, f);
+            continue;
+        }
+        if f.constant {
+            let body_lbl = e.buf.new_label();
+            e.emit_const_wrapper(id, f, body_lbl);
+            e.buf.bind(body_lbl);
+            e.emit_function(id, f, None);
+            continue;
         }
         e.emit_function(id, f, None);
         if let Some(fb) = fused_builders.get(&id) {
@@ -5353,7 +6467,11 @@ pub(crate) fn emit_aarch64(
         Platform::LinuxAarch64 => {
             elf64::emit_static_executable(elf64::EM_AARCH64, &code, entry_offset)
         }
-        Platform::LinuxX86_64 | Platform::WindowsX86_64 => {
+        Platform::LinuxX86_64
+        | Platform::WindowsX86_64
+        | Platform::Stm32G473Rc
+        | Platform::CortexM4Qemu
+        | Platform::Stm32G473RcObj => {
             return Err(vec![AsmError::new(
                 AsmErrorKind::Unsupported,
                 format!("AArch64 emitter cannot target {}", platform.name()),
@@ -5365,11 +6483,22 @@ pub(crate) fn emit_aarch64(
         executable,
         executable_name: platform.abi().executable_name,
         platform,
+        footprint: RuntimeFootprint {
+            needs_heap: footprint_needs_heap,
+            needs_defects: true,
+            needs_strings: footprint_needs_strings,
+            needs_arrays: true,
+            needs_semihosting_io: false,
+            uses_dynamic_effects: footprint_uses_effects,
+            uses_suspension: footprint_uses_effects,
+            runtime_bytes,
+            code_bytes: code_len,
+        },
     })
 }
 
 impl<'a> AArch64Emitter<'a> {
-    fn new(m: &'a Module, platform: Platform) -> Self {
+    fn new(m: &'a Module, platform: Platform, leak_check: bool, runtime: RuntimeConfig) -> Self {
         let mut buf = AArch64Buf::new();
         let defect_div0 = buf.new_label();
         let defect_shift = buf.new_label();
@@ -5380,19 +6509,76 @@ impl<'a> AArch64Emitter<'a> {
         let write_stdout_helper = buf.new_label();
         let exit_helper = buf.new_label();
         let alloc_helper = buf.new_label();
-        let alloc_array_helper = buf.new_label();
-        let recycle_array_helper = buf.new_label();
-        let drop_list_helper = buf.new_label();
-        let drop_list_block_helper = buf.new_label();
-        let drop_list_of_list_helper = buf.new_label();
-        let drop_list_fn_helper = buf.new_label();
-        let drop_array_fn_helper = buf.new_label();
-        let array_set_rc_helper = buf.new_label();
+        let alloc_rc_helper = buf.new_label();
+        let free_helper = buf.new_label();
         let int_to_str_helper = buf.new_label();
         let uint_to_str_helper = buf.new_label();
         let concat2_helper = buf.new_label();
         let concat_n_helper = buf.new_label();
         let string_join_helper = buf.new_label();
+        let string_length_helper = buf.new_label();
+        let string_chars_helper = buf.new_label();
+        let string_split_helper = buf.new_label();
+        let string_contains_helper = buf.new_label();
+        let string_starts_with_helper = buf.new_label();
+        let string_ends_with_helper = buf.new_label();
+        let string_trim_helper = buf.new_label();
+        let ascii_case_helper = buf.new_label();
+        let string_code_points_helper = buf.new_label();
+        let string_from_code_point_helper = buf.new_label();
+        let str_eq_helper = buf.new_label();
+        let str_cmp_helper = buf.new_label();
+        let float_to_str_helper = buf.new_label();
+        let show_string_helper = buf.new_label();
+        let string_needs = collect_string_runtime_needs(m);
+        let numeric_needs = collect_numeric_runtime_needs(m);
+        let host_needs = collect_host_runtime_needs(m);
+        let bytes_needs = collect_bytes_runtime_needs(m);
+        let effect_needs = collect_effect_runtime_needs(m);
+        let uses_fmod = module_uses_fmod(m);
+        let fmod_helper = buf.new_label();
+        let int_parse_helper = buf.new_label();
+        let uint_parse_helper = buf.new_label();
+        let float_parse_helper = buf.new_label();
+        let const_enter_helper = buf.new_label();
+        let const_leave_helper = buf.new_label();
+        let const_cleanup_helper = buf.new_label();
+        let defect_neg_shift_val_helper = buf.new_label();
+        let defect_float_range_val_helper = buf.new_label();
+        let write_stdout_checked_helper = buf.new_label();
+        let write_stderr_checked_helper = buf.new_label();
+        let bytes_from_list_helper = buf.new_label();
+        let bytes_to_list_helper = buf.new_label();
+        let bytes_get_helper = buf.new_label();
+        let bytes_slice_helper = buf.new_label();
+        let bytes_concat_helper = buf.new_label();
+        let ensure_rt_state_helper = buf.new_label();
+        let frame_free_helper = buf.new_label();
+        let raise_helper = buf.new_label();
+        let defect_take_helper = buf.new_label();
+        let defect_resume_helper = buf.new_label();
+        let retire_helper = buf.new_label();
+        let show_error_helper = buf.new_label();
+        let ev_new_helper = buf.new_label();
+        let ev_lookup_helper = buf.new_label();
+        let frame_push_helper = buf.new_label();
+        let suspend_on_helper = buf.new_label();
+        let wait_link_helper = buf.new_label();
+        let wait_unlink_helper = buf.new_label();
+        let queue_push_helper = buf.new_label();
+        let queue_pop_helper = buf.new_label();
+        let resume_new_helper = buf.new_label();
+        let resume_entry_helper = buf.new_label();
+        let pass_helper = buf.new_label();
+        let cont_helper = buf.new_label();
+        let settled_helper = buf.new_label();
+        let run_fails_helper = buf.new_label();
+        let perform_end_helper = buf.new_label();
+        let sync_leave_helper = buf.new_label();
+        let step_helper = buf.new_label();
+        let run_helper = buf.new_label();
+        let root_finish_helper = buf.new_label();
+        let fiber_labels = std::array::from_fn(|_| buf.new_label());
         let array_from_list_helper = buf.new_label();
         let array_to_list_helper = buf.new_label();
         let array_get_helper = buf.new_label();
@@ -5403,11 +6589,16 @@ impl<'a> AArch64Emitter<'a> {
         Self {
             m,
             platform,
+            runtime,
             buf,
             fn_labels: FxHashMap::default(),
+            fn_resume_labels: FxHashMap::default(),
             fused_array_labels: FxHashMap::default(),
             strings: FxHashMap::default(),
-            ucd_tables: None,
+            static_ctors: FxHashMap::default(),
+            static_error_ctors: FxHashMap::default(),
+            interrupted_obj: None,
+            leak_check,
             defect_div0,
             defect_shift,
             defect_float_range,
@@ -5417,21 +6608,76 @@ impl<'a> AArch64Emitter<'a> {
             write_stdout_helper,
             exit_helper,
             alloc_helper,
-            alloc_array_helper,
-            recycle_array_helper,
-            drop_list_helper,
-            drop_list_block_helper,
-            drop_list_of_list_helper,
-            drop_list_fn_helper,
-            drop_array_fn_helper,
-            array_set_rc_helper,
-            deep_drop_plans: FxHashMap::default(),
-            deep_drop_labels: FxHashMap::default(),
+            alloc_rc_helper,
+            free_helper,
             int_to_str_helper,
             uint_to_str_helper,
             concat2_helper,
             concat_n_helper,
             string_join_helper,
+            string_length_helper,
+            string_chars_helper,
+            string_split_helper,
+            string_contains_helper,
+            string_starts_with_helper,
+            string_ends_with_helper,
+            string_trim_helper,
+            ascii_case_helper,
+            string_code_points_helper,
+            string_from_code_point_helper,
+            str_eq_helper,
+            str_cmp_helper,
+            float_to_str_helper,
+            show_string_helper,
+            string_needs,
+            numeric_needs,
+            host_needs,
+            bytes_needs,
+            effect_needs,
+            uses_fmod,
+            fmod_helper,
+            int_parse_helper,
+            uint_parse_helper,
+            float_parse_helper,
+            const_enter_helper,
+            const_leave_helper,
+            const_cleanup_helper,
+            defect_neg_shift_val_helper,
+            defect_float_range_val_helper,
+            write_stdout_checked_helper,
+            write_stderr_checked_helper,
+            bytes_from_list_helper,
+            bytes_to_list_helper,
+            bytes_get_helper,
+            bytes_slice_helper,
+            bytes_concat_helper,
+            ensure_rt_state_helper,
+            frame_free_helper,
+            raise_helper,
+            defect_take_helper,
+            defect_resume_helper,
+            retire_helper,
+            show_error_helper,
+            ev_new_helper,
+            ev_lookup_helper,
+            frame_push_helper,
+            suspend_on_helper,
+            wait_link_helper,
+            wait_unlink_helper,
+            queue_push_helper,
+            queue_pop_helper,
+            resume_new_helper,
+            resume_entry_helper,
+            pass_helper,
+            cont_helper,
+            settled_helper,
+            run_fails_helper,
+            perform_end_helper,
+            sync_leave_helper,
+            step_helper,
+            run_helper,
+            root_finish_helper,
+            fiber_labels,
             array_from_list_helper,
             array_to_list_helper,
             array_get_helper,
@@ -5443,8 +6689,8 @@ impl<'a> AArch64Emitter<'a> {
         }
     }
 
-    /// Interns a UTF-8 string as `[u64 byte_len, bytes..., 0]` in `.rodata`.
-    fn intern_string(&mut self, s: &str) -> Label {
+    /// Interns a static immortal UTF-8 string as `[rc=0, aux=0, desc=0] | [u64 byte_len, bytes..., 0]`.
+    pub(super) fn intern_string(&mut self, s: &str) -> Label {
         if let Some(&lbl) = self.strings.get(s) {
             return lbl;
         }
@@ -5452,376 +6698,149 @@ impl<'a> AArch64Emitter<'a> {
         blob.extend_from_slice(&(s.len() as u64).to_le_bytes());
         blob.extend_from_slice(s.as_bytes());
         blob.push(0);
-        let lbl = self.buf.add_rodata(blob);
+        let lbl = self.buf.add_static_obj(blob);
         self.strings.insert(s.to_owned(), lbl);
         lbl
     }
 
-    fn emit_bsd_or_linux_syscall(&mut self, macos_nr: u16, linux_nr: u16) {
+    /// Interns a static immortal nullary constructor `[rc=0, aux=0, desc=0] | [u64 variant]`.
+    pub(super) fn intern_static_ctor(&mut self, variant: u32) -> Label {
+        if let Some(&lbl) = self.static_ctors.get(&variant) {
+            return lbl;
+        }
+        let lbl = self
+            .buf
+            .add_static_obj((variant as u64).to_le_bytes().to_vec());
+        self.static_ctors.insert(variant, lbl);
+        lbl
+    }
+
+    /// Emits `rc += 1` inline for a non-null, non-static object pointer in `reg`.
+    pub(super) fn emit_inline_dup(&mut self, reg: u32) {
+        let tmp = if reg == 9 { 10 } else { 9 };
+        let done = self.buf.new_label();
+        self.buf.cbz(true, reg, done);
+        self.buf.ldur32(tmp, reg, -16);
+        self.buf.cbz(false, tmp, done);
+        self.buf.add_imm(false, tmp, tmp, 1);
+        self.buf.stur32(tmp, reg, -16);
+        self.buf.bind(done);
+    }
+
+    /// Emits `rc -= 1; if rc == 0 { _em_free(reg) }` inline for a non-null, non-static pointer.
+    pub(super) fn emit_inline_drop(&mut self, reg: u32) {
+        let tmp = if reg == 9 { 10 } else { 9 };
+        let done = self.buf.new_label();
+        self.buf.cbz(true, reg, done);
+        self.buf.ldur32(tmp, reg, -16);
+        self.buf.cbz(false, tmp, done);
+        self.buf.subs_imm(false, tmp, tmp, 1);
+        self.buf.stur32(tmp, reg, -16);
+        self.buf.b_cond(Cond::Ne, done);
+        if reg != 0 {
+            self.buf.mov_reg(0, reg);
+        }
+        self.buf.bl(self.free_helper);
+        self.buf.bind(done);
+    }
+
+    pub(super) fn slab_chunk_bytes(&self) -> u32 {
+        match self.runtime.core.allocator {
+            AllocatorPolicy::NoHeap => 0,
+            AllocatorPolicy::FixedPoolRc { max_bytes } => {
+                (max_bytes.max(FIXED_POOL_MIN_BYTES) + 4095) & !4095
+            }
+            AllocatorPolicy::PerceusRc => match self.runtime.platform {
+                PlatformSubstrate::ServiceHost => SERVER_SLAB_CHUNK_BYTES,
+                PlatformSubstrate::Minimal | PlatformSubstrate::StandardHost => SLAB_CHUNK_BYTES,
+            },
+        }
+    }
+
+    /// Emits optional leak check preserving `status_reg` (0..255) across the check.
+    pub(super) fn emit_leak_check_and_exit(&mut self, status_reg: u32) {
+        if self.leak_check && self.runtime.core.allocator != AllocatorPolicy::NoHeap {
+            let clean = self.buf.new_label();
+            self.buf.cbz(true, 28, clean);
+            self.buf.ldr_uoff64(20, 28, RT_STATE_LIVE_OFF);
+            self.buf.cbz(true, 20, clean);
+            let pfx = self.intern_string("emela-asm: memory leak detected (");
+            let sfx = self.intern_string(" live objects)\n");
+            self.buf.adr(0, pfx);
+            self.buf.bl(self.write_stderr_helper);
+            self.buf.mov_reg(0, 20);
+            self.buf.bl(self.uint_to_str_helper);
+            self.buf.bl(self.write_stderr_helper);
+            self.buf.adr(0, sfx);
+            self.buf.bl(self.write_stderr_helper);
+            self.buf.movz(0, 99, 0);
+            self.buf.bl(self.exit_helper);
+            self.buf.bind(clean);
+        }
+        if status_reg != 0 {
+            self.buf.mov_reg(0, status_reg);
+        }
+        self.buf.bl(self.exit_helper);
+    }
+
+    pub(super) fn emit_os_mmap_imm(&mut self, len_bytes: u32) {
+        self.buf.load_imm64(1, len_bytes as u64);
+        self.emit_os_mmap_reg(1);
+    }
+
+    pub(super) fn emit_os_mmap_reg(&mut self, len_reg: u32) {
+        if len_reg != 1 {
+            self.buf.mov_reg(1, len_reg);
+        }
+        self.buf.movz(0, 0, 0); // addr = NULL
+        self.buf.movz(2, 3, 0); // PROT_READ | PROT_WRITE
         match self.platform {
             Platform::MacOsArm64 => {
-                self.buf.movz(16, macos_nr, 0);
+                self.buf.movz(3, 0x1002, 0); // MAP_PRIVATE | MAP_ANON
+                self.buf.movn(4, 0, 0);
+                self.buf.movz(5, 0, 0);
+                self.buf.movz(16, 197, 0); // SYS_mmap
                 self.buf.svc(0x80);
-                let ok = self.buf.new_label();
-                self.buf.b_cond(Cond::Cc, ok);
-                self.buf.neg_reg(true, 0, 0); // convert BSD +errno (CF=1) to -errno
-                self.buf.bind(ok);
             }
             Platform::LinuxAarch64 => {
-                self.buf.movz(8, linux_nr, 0);
+                self.buf.movz(3, 0x22, 0); // MAP_PRIVATE | MAP_ANONYMOUS
+                self.buf.movn(4, 0, 0);
+                self.buf.movz(5, 0, 0);
+                self.buf.movz(8, 222, 0); // __NR_mmap
                 self.buf.svc(0);
             }
-            Platform::LinuxX86_64 | Platform::WindowsX86_64 => {
-                unreachable!("AArch64 emitter only handles ARM64 platforms")
+            Platform::LinuxX86_64
+            | Platform::WindowsX86_64
+            | Platform::Stm32G473Rc
+            | Platform::CortexM4Qemu
+            | Platform::Stm32G473RcObj => {
+                unreachable!("AArch64 emitter only handles AArch64 platforms")
             }
         }
     }
 
-    fn emit_asm_rt_intrinsic(&mut self, name: &str) {
-        match name {
-            "__asm_rt_float_to_bits" | "__asm_rt_ptr_to_string" | "__asm_rt_string_to_ptr" => {
-                // Internal ABI already passes Float bits / String ptr / Int64 in x0.
-                self.buf.ret();
-            }
-            "__asm_rt_ucd_table" => {
-                let tables = *self.ucd_tables.get_or_insert_with(|| {
-                    let gcb = self.buf.add_rodata(crate::unicode_tables::pack_ucd_table(
-                        crate::unicode_tables::GCB,
-                    ));
-                    let ep = self.buf.add_rodata(crate::unicode_tables::pack_ucd_table(
-                        crate::unicode_tables::EXTENDED_PICTOGRAPHIC,
-                    ));
-                    let incb = self.buf.add_rodata(crate::unicode_tables::pack_ucd_table(
-                        crate::unicode_tables::INCB,
-                    ));
-                    [gcb, ep, incb]
-                });
-                let l_ep = self.buf.new_label();
-                let l_incb = self.buf.new_label();
-                self.buf.cmp_imm(false, 0, 1);
-                self.buf.b_cond(Cond::Eq, l_ep);
-                self.buf.cmp_imm(false, 0, 2);
-                self.buf.b_cond(Cond::Eq, l_incb);
-                self.buf.adr(0, tables[0]);
-                self.buf.ret();
-                self.buf.bind(l_ep);
-                self.buf.adr(0, tables[1]);
-                self.buf.ret();
-                self.buf.bind(l_incb);
-                self.buf.adr(0, tables[2]);
-                self.buf.ret();
-            }
-            "__asm_rt_os_read" | "__asm_rt_tcp_read" => {
-                // (x0 = i32 fd, x1 = buf_ptr, x2 = i32 len) -> i32 bytes_read or -errno
-                self.buf.sxtw(0, 0);
-                self.buf.sxtw(2, 2);
-                self.emit_bsd_or_linux_syscall(3, 63);
-                self.buf.ret();
-            }
-            "__asm_rt_os_write" => {
-                // (x0 = i32 fd, x1 = buf_ptr, x2 = i32 len) -> i32 bytes_written or -errno
-                self.buf.sxtw(0, 0);
-                self.buf.sxtw(2, 2);
-                self.emit_bsd_or_linux_syscall(4, 64);
-                self.buf.ret();
-            }
-            "__asm_rt_tcp_write" => {
-                // (x0 = i32 fd, x1 = buf_ptr, x2 = i32 len) -> i32 bytes_sent or -errno (no SIGPIPE)
-                self.buf.sxtw(0, 0);
-                self.buf.sxtw(2, 2);
-                match self.platform {
-                    Platform::MacOsArm64 => {
-                        // Accepted sockets have SO_NOSIGPIPE set, so write() returns -EPIPE.
-                        self.emit_bsd_or_linux_syscall(4, 64);
-                    }
-                    Platform::LinuxAarch64 => {
-                        // sendto(fd, buf, len, MSG_NOSIGNAL=0x4000, NULL, 0) -> SYS_sendto(206)
-                        self.buf.movz(3, 0x4000, 0);
-                        self.buf.movz(4, 0, 0);
-                        self.buf.movz(5, 0, 0);
-                        self.emit_bsd_or_linux_syscall(133, 206);
-                    }
-                    Platform::LinuxX86_64 | Platform::WindowsX86_64 => unreachable!(),
-                }
-                self.buf.ret();
-            }
-            "__asm_rt_os_close" | "__asm_rt_tcp_close" => {
-                // (x0 = i32 fd) -> i32 0 or -errno
-                self.buf.sxtw(0, 0);
-                self.emit_bsd_or_linux_syscall(6, 57);
-                self.buf.ret();
-            }
-            "__asm_rt_tcp_accept" => {
-                // (x0 = i32 listen_fd) -> i32 client_fd or -errno
-                match self.platform {
-                    Platform::MacOsArm64 => {
-                        self.buf.stp_pre(29, 30, 31, -16);
-                        self.buf.stp_pre(19, 20, 31, -16);
-                        self.buf.sub_imm64(31, 31, 16);
-                        self.buf.sxtw(0, 0);
-                        self.buf.movz(1, 0, 0);
-                        self.buf.movz(2, 0, 0);
-                        self.emit_bsd_or_linux_syscall(30, 202);
-                        let done = self.buf.new_label();
-                        self.buf.cmp_imm(true, 0, 0);
-                        self.buf.b_cond(Cond::Lt, done);
-                        self.buf.mov_reg(19, 0);
-                        // setsockopt(fd, SOL_SOCKET=0xFFFF, SO_NOSIGPIPE=0x1022, &one, 4)
-                        self.buf.movz(9, 1, 0);
-                        self.buf.str_uoff64(9, 31, 0);
-                        self.buf.mov_reg(0, 19);
-                        self.buf.movz(1, 0xFFFF, 0);
-                        self.buf.movz(2, 0x1022, 0);
-                        self.buf.mov_sp_to_reg(3);
-                        self.buf.movz(4, 4, 0);
-                        self.emit_bsd_or_linux_syscall(105, 208);
-                        self.buf.mov_reg(0, 19);
-                        self.buf.bind(done);
-                        self.buf.add_imm64(31, 31, 16);
-                        self.buf.ldp_post(19, 20, 31, 16);
-                        self.buf.ldp_post(29, 30, 31, 16);
-                        self.buf.ret();
-                    }
-                    Platform::LinuxAarch64 => {
-                        self.buf.sxtw(0, 0);
-                        self.buf.movz(1, 0, 0);
-                        self.buf.movz(2, 0, 0);
-                        self.emit_bsd_or_linux_syscall(30, 202);
-                        self.buf.ret();
-                    }
-                    Platform::LinuxX86_64 | Platform::WindowsX86_64 => unreachable!(),
-                }
-            }
-            "__asm_rt_tcp_listen" => {
-                // (x0 = i32 port) -> i32 listen_fd or -errno (binds 127.0.0.1:port)
-                // Stack (32B): [sp+0..16] = sockaddr_in, [sp+16..24] = int32(1) for SO_REUSEADDR.
-                self.buf.stp_pre(29, 30, 31, -16);
-                self.buf.stp_pre(19, 20, 31, -16);
-                self.buf.sub_imm64(31, 31, 32);
-                self.buf.sxtw(20, 0); // port
-                let fail_no_close = self.buf.new_label();
-                let fail_close = self.buf.new_label();
-                let bad_port = self.buf.new_label();
-                // Validate 0 <= port <= 65535; return -EINVAL (-22) if out of range.
-                self.buf.cmp_imm(true, 20, 0);
-                self.buf.b_cond(Cond::Lt, bad_port);
-                self.buf.movz(9, 65535, 0);
-                self.buf.cmp_reg(true, 20, 9);
-                self.buf.b_cond(Cond::Gt, bad_port);
-                // 1. socket(AF_INET=2, SOCK_STREAM=1, 0)
-                self.buf.movz(0, 2, 0);
-                self.buf.movz(1, 1, 0);
-                self.buf.movz(2, 0, 0);
-                self.emit_bsd_or_linux_syscall(97, 198);
-                self.buf.cmp_imm(true, 0, 0);
-                self.buf.b_cond(Cond::Lt, fail_no_close);
-                self.buf.mov_reg(19, 0); // fd
-                // 2. setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, 4)
-                self.buf.movz(9, 1, 0);
-                self.buf.str_uoff64(9, 31, 16);
-                self.buf.mov_reg(0, 19);
-                match self.platform {
-                    Platform::MacOsArm64 => {
-                        self.buf.movz(1, 0xFFFF, 0); // SOL_SOCKET
-                        self.buf.movz(2, 0x0004, 0); // SO_REUSEADDR
-                    }
-                    Platform::LinuxAarch64 => {
-                        self.buf.movz(1, 1, 0); // SOL_SOCKET
-                        self.buf.movz(2, 2, 0); // SO_REUSEADDR
-                    }
-                    Platform::LinuxX86_64 | Platform::WindowsX86_64 => unreachable!(),
-                }
-                self.buf.mov_sp_to_reg(3);
-                self.buf.add_imm64(3, 3, 16);
-                self.buf.movz(4, 4, 0);
-                self.emit_bsd_or_linux_syscall(105, 208);
-                // 3. Build sockaddr_in at [sp+0..16]: family_u16 | (htons(port) << 16) | (127.0.0.1 << 32)
-                self.buf.and_u8_mask(9, 20); // port & 0xFF
-                self.buf.lsl_imm64(9, 9, 8);
-                self.buf.lsr_imm64(10, 20, 8);
-                self.buf.and_u8_mask(10, 10);
-                self.buf.orr_reg(true, 9, 9, 10); // htons(port)
-                self.buf.lsl_imm64(9, 9, 16);
-                let fam_word: u16 = match self.platform {
-                    Platform::MacOsArm64 => 0x0210,   // sin_len=16, sin_family=AF_INET(2)
-                    Platform::LinuxAarch64 => 0x0002, // sin_family=AF_INET(2)
-                    Platform::LinuxX86_64 | Platform::WindowsX86_64 => unreachable!(),
-                };
-                self.buf.movz(10, fam_word, 0);
-                self.buf.orr_reg(true, 9, 9, 10);
-                self.buf.movz(10, 0x007F, 2); // 127.0.0.1 in network byte order (0x0100_007F << 32)
-                self.buf.movk(10, 0x0100, 3);
-                self.buf.orr_reg(true, 9, 9, 10);
-                self.buf.str_uoff64(9, 31, 0);
-                self.buf.str_uoff64(31, 31, 8); // zero padding
-                // 4. bind(fd, &addr, 16)
-                self.buf.mov_reg(0, 19);
-                self.buf.mov_sp_to_reg(1);
-                self.buf.movz(2, 16, 0);
-                self.emit_bsd_or_linux_syscall(104, 200);
-                self.buf.cmp_imm(true, 0, 0);
-                self.buf.b_cond(Cond::Lt, fail_close);
-                // 5. listen(fd, 128)
-                self.buf.mov_reg(0, 19);
-                self.buf.movz(1, 128, 0);
-                self.emit_bsd_or_linux_syscall(106, 201);
-                self.buf.cmp_imm(true, 0, 0);
-                self.buf.b_cond(Cond::Lt, fail_close);
-                self.buf.mov_reg(0, 19);
-                self.buf.add_imm64(31, 31, 32);
-                self.buf.ldp_post(19, 20, 31, 16);
-                self.buf.ldp_post(29, 30, 31, 16);
-                self.buf.ret();
-
-                self.buf.bind(bad_port);
-                self.buf.movn(0, 21, 0); // -22 (-EINVAL)
-                self.buf.b(fail_no_close);
-
-                self.buf.bind(fail_close);
-                self.buf.mov_reg(20, 0); // save -errno
-                self.buf.mov_reg(0, 19);
-                self.emit_bsd_or_linux_syscall(6, 57); // close(fd)
-                self.buf.mov_reg(0, 20);
-                self.buf.bind(fail_no_close);
-                self.buf.add_imm64(31, 31, 32);
-                self.buf.ldp_post(19, 20, 31, 16);
-                self.buf.ldp_post(29, 30, 31, 16);
-                self.buf.ret();
-            }
-            "__asm_rt_tcp_connect" => {
-                // (x0 = i32 ipv4_be, x1 = i32 port) -> i32 client_fd or -errno
-                self.buf.stp_pre(29, 30, 31, -16);
-                self.buf.stp_pre(19, 20, 31, -16);
-                self.buf.stp_pre(21, 22, 31, -16);
-                self.buf.sub_imm64(31, 31, 16);
-                self.buf.and_low_bits_mask(true, 21, 0, 32); // ipv4_be (zero-extended)
-                self.buf.mov_reg(20, 1); // port
-                let fail_no_close = self.buf.new_label();
-                let fail_close = self.buf.new_label();
-                self.buf.movz(0, 2, 0);
-                self.buf.movz(1, 1, 0);
-                self.buf.movz(2, 0, 0);
-                self.emit_bsd_or_linux_syscall(97, 198);
-                self.buf.cmp_imm(true, 0, 0);
-                self.buf.b_cond(Cond::Lt, fail_no_close);
-                self.buf.mov_reg(19, 0);
-                // Build sockaddr_in: family_u16 | (htons(port) << 16) | (ipv4_be << 32)
-                self.buf.and_u8_mask(9, 20);
-                self.buf.lsl_imm64(9, 9, 8);
-                self.buf.lsr_imm64(10, 20, 8);
-                self.buf.and_u8_mask(10, 10);
-                self.buf.orr_reg(true, 9, 9, 10);
-                self.buf.lsl_imm64(9, 9, 16);
-                let fam_word: u16 = match self.platform {
-                    Platform::MacOsArm64 => 0x0210,
-                    Platform::LinuxAarch64 => 0x0002,
-                    Platform::LinuxX86_64 | Platform::WindowsX86_64 => unreachable!(),
-                };
-                self.buf.movz(10, fam_word, 0);
-                self.buf.orr_reg(true, 9, 9, 10);
-                self.buf.lsl_imm64(10, 21, 32);
-                self.buf.orr_reg(true, 9, 9, 10);
-                self.buf.str_uoff64(9, 31, 0);
-                self.buf.str_uoff64(31, 31, 8);
-                self.buf.mov_reg(0, 19);
-                self.buf.mov_sp_to_reg(1);
-                self.buf.movz(2, 16, 0);
-                self.emit_bsd_or_linux_syscall(98, 203);
-                self.buf.cmp_imm(true, 0, 0);
-                self.buf.b_cond(Cond::Lt, fail_close);
-                self.buf.mov_reg(0, 19);
-                self.buf.add_imm64(31, 31, 16);
-                self.buf.ldp_post(21, 22, 31, 16);
-                self.buf.ldp_post(19, 20, 31, 16);
-                self.buf.ldp_post(29, 30, 31, 16);
-                self.buf.ret();
-
-                self.buf.bind(fail_close);
-                self.buf.mov_reg(20, 0);
-                self.buf.mov_reg(0, 19);
-                self.emit_bsd_or_linux_syscall(6, 57);
-                self.buf.mov_reg(0, 20);
-                self.buf.bind(fail_no_close);
-                self.buf.add_imm64(31, 31, 16);
-                self.buf.ldp_post(21, 22, 31, 16);
-                self.buf.ldp_post(19, 20, 31, 16);
-                self.buf.ldp_post(29, 30, 31, 16);
-                self.buf.ret();
-            }
-            "__asm_rt_mem_load64" => {
-                self.buf.sxtw(1, 1);
-                self.buf.add_reg(true, 9, 0, 1);
-                self.buf.ldr_uoff64(0, 9, 0);
-                self.buf.ret();
-            }
-            "__asm_rt_mem_store64" => {
-                self.buf.sxtw(1, 1);
-                self.buf.add_reg(true, 9, 0, 1);
-                self.buf.str_uoff64(2, 9, 0);
-                self.buf.ret();
-            }
-            "__asm_rt_mem_load8" => {
-                self.buf.sxtw(1, 1);
-                self.buf.ldrb_reg(0, 0, 1);
-                self.buf.ret();
-            }
-            "__asm_rt_mem_store8" => {
-                self.buf.sxtw(1, 1);
-                self.buf.strb_reg(2, 0, 1);
-                self.buf.ret();
-            }
-            "__asm_rt_alloc_string" => {
-                // Allocates `[len: u64, bytes[len], 0]` via `_em_alloc`.
-                self.buf.stp_pre(29, 30, 31, -16);
-                self.buf.stp_pre(19, 20, 31, -16);
-                self.buf.sxtw(19, 0);
-                self.buf.add_imm64(0, 19, 16);
-                self.buf.bl(self.alloc_helper);
-                self.buf.str_uoff64(19, 0, 0);
-                self.buf.add_reg(true, 9, 0, 19);
-                self.buf.strb_uoff(31, 9, 8);
-                self.buf.ldp_post(19, 20, 31, 16);
-                self.buf.ldp_post(29, 30, 31, 16);
-                self.buf.ret();
-            }
-            "__asm_rt_alloc_scratch" => {
-                // Pops a 2048-byte slab from slot 19 (`[x28 + 152]`), or bumps 2056B (`[rc=1, 256 words]`).
-                let bump = self.buf.new_label();
-                self.buf.cbz(true, 28, bump);
-                self.buf.ldr_uoff64(0, 28, 19 * 8);
-                self.buf.cbz(true, 0, bump);
-                self.buf.ldr_uoff64(9, 0, 0);
-                self.buf.str_uoff64(9, 28, 19 * 8);
-                self.buf.ret();
-                self.buf.bind(bump);
-                self.buf.stp_pre(29, 30, 31, -16);
-                self.buf.movz(0, 2056, 0);
-                self.buf.bl(self.alloc_helper);
-                self.buf.movz(9, 1, 0);
-                self.buf.str_uoff64(9, 0, 0);
-                self.buf.add_imm64(0, 0, 8);
-                self.buf.ldp_post(29, 30, 31, 16);
-                self.buf.ret();
-            }
-            "__asm_rt_free_scratch" => {
-                let done = self.buf.new_label();
-                self.buf.cbz(true, 28, done);
-                self.buf.ldr_uoff64(9, 28, 19 * 8);
-                self.buf.str_uoff64(9, 0, 0);
-                self.buf.str_uoff64(0, 28, 19 * 8);
-                self.buf.bind(done);
-                self.buf.ret();
-            }
-            _ => {
-                self.errors.push(AsmError::new(
-                    AsmErrorKind::Internal,
-                    format!("unknown internal asm runtime intrinsic `{name}`"),
-                ));
-            }
-        }
+    /// Decrements `child_reg`'s RC (skipping null and static `rc == 0`); if it reaches 0, pushes
+    /// `child_reg` onto the intrusive `worklist_reg` via `[child_reg - 16]`. Clobbers `x11`.
+    pub(super) fn emit_free_push_child(&mut self, child_reg: u32, worklist_reg: u32) {
+        let skip = self.buf.new_label();
+        self.buf.cbz(true, child_reg, skip);
+        self.buf.ldur32(11, child_reg, -16);
+        self.buf.cbz(false, 11, skip);
+        self.buf.subs_imm(false, 11, 11, 1);
+        self.buf.stur32(11, child_reg, -16);
+        self.buf.b_cond(Cond::Ne, skip);
+        self.buf.stur64(worklist_reg, child_reg, -16);
+        self.buf.mov_reg(worklist_reg, child_reg);
+        self.buf.bind(skip);
     }
 
-    fn emit_os_write(&mut self, fd: u16) {
+    /// Interns an extended `.rodata` ref-mask `[u64 n_words, u64 mask_0, ...]` for objects with
+    /// more than 56 payload slots.
+    pub(super) fn intern_ext_desc_blob(&mut self, blob: Vec<u8>) -> Label {
+        self.buf.add_rodata(blob)
+    }
+
+    pub(super) fn emit_os_write(&mut self, fd: u16) {
         // Expects: x1 = buf_ptr, x2 = len. Clobbers x0, x1, x2, x8/x16.
         self.buf.movz(0, fd, 0);
         match self.platform {
@@ -5833,13 +6852,17 @@ impl<'a> AArch64Emitter<'a> {
                 self.buf.movz(8, 64, 0); // __NR_write = 64
                 self.buf.svc(0);
             }
-            Platform::LinuxX86_64 | Platform::WindowsX86_64 => {
+            Platform::LinuxX86_64
+            | Platform::WindowsX86_64
+            | Platform::Stm32G473Rc
+            | Platform::CortexM4Qemu
+            | Platform::Stm32G473RcObj => {
                 unreachable!("AArch64 emitter only handles AArch64 platforms")
             }
         }
     }
 
-    fn emit_os_exit(&mut self) {
+    pub(super) fn emit_os_exit(&mut self) {
         // Expects: x0 = exit status.
         match self.platform {
             Platform::MacOsArm64 => {
@@ -5850,19 +6873,65 @@ impl<'a> AArch64Emitter<'a> {
                 self.buf.movz(8, 94, 0); // __NR_exit_group = 94
                 self.buf.svc(0);
             }
-            Platform::LinuxX86_64 | Platform::WindowsX86_64 => {
+            Platform::LinuxX86_64
+            | Platform::WindowsX86_64
+            | Platform::Stm32G473Rc
+            | Platform::CortexM4Qemu
+            | Platform::Stm32G473RcObj => {
                 unreachable!("AArch64 emitter only handles AArch64 platforms")
             }
         }
     }
 
     fn emit_entry(&mut self, run: &Run) {
+        if self.host_needs.uses_args {
+            // Capture raw `(argc, argv)` before prologue changes `sp` or clobbers `x0`/`x1`.
+            match self.platform {
+                Platform::MacOsArm64 => {
+                    self.buf.mov_reg(19, 0);
+                    self.buf.mov_reg(20, 1);
+                }
+                Platform::LinuxAarch64 => {
+                    self.buf.ldr_uoff64(19, 31, 0);
+                    self.buf.add_imm64(20, 31, 8);
+                }
+                Platform::LinuxX86_64
+                | Platform::WindowsX86_64
+                | Platform::Stm32G473Rc
+                | Platform::CortexM4Qemu
+                | Platform::Stm32G473RcObj => {
+                    unreachable!("AArch64 emitter only handles AArch64 platforms")
+                }
+            }
+        }
         // Save FP/LR in case LC_MAIN expects a normal frame, though we exit via syscall.
         self.buf.stp_pre(29, 30, 31, -16);
         self.buf.mov_sp_to_reg(29);
-        // Initialize global bump-pointer arena registers: x27 = cur, x28 = end (0 = refill on first alloc).
+        // Initialize global allocator registers: x27 = arena_cur, x28 = rt_state (0 until first alloc).
         self.buf.movz(27, 0, 0);
         self.buf.movz(28, 0, 0);
+        if self.runtime.core.allocator == AllocatorPolicy::NoHeap
+            && (self.effect_needs.needs_rt_state
+                || self.host_needs.uses_args
+                || self.host_needs.const_count > 0)
+        {
+            // Reserve a zeroed 512-byte stack-backed `rt_state` so `NoHeap` programs with
+            // `panic`/`assert` or test runners never invoke `mmap` or `VirtualAlloc`.
+            self.buf.sub_imm64(31, 31, 512);
+            self.buf.mov_sp_to_reg(28);
+            self.buf.movz(9, 0, 0);
+            self.buf.movz(10, 0, 0);
+            let zero_loop = self.buf.new_label();
+            self.buf.bind(zero_loop);
+            self.buf.str_reg_lsl3(10, 28, 9);
+            self.buf.add_imm64(9, 9, 1);
+            self.buf.cmp_imm(true, 9, 64);
+            self.buf.b_cond(Cond::Lt, zero_loop);
+        }
+        self.emit_host_entry_init();
+        if self.emit_m7_entry(run) {
+            return;
+        }
         match run {
             Run::Main(None) => {
                 self.buf.movz(0, 0, 0);
@@ -5871,30 +6940,41 @@ impl<'a> AArch64Emitter<'a> {
             Run::Main(Some(main_id)) => {
                 let main_lbl = self.fn_labels[main_id];
                 let ret_ty = self.m.functions[*main_id].ret;
+                let ret_is_ref = emela_lir::repr_of(&self.m.core, ret_ty) == Repr::Ref;
                 self.buf.bl(main_lbl);
-                let ok_lbl = self.buf.new_label();
-                self.buf.cbz(true, 1, ok_lbl);
-                self.emit_uncaught_error_exit();
-                self.buf.bind(ok_lbl);
-                // If main returns Int/ExitCode-scalar (for standalone experiments), keep 0 unless
-                // ExitCode; per Emela spec non-ExitCode return values exit 0.
                 let is_exit_code = matches!(
                     self.m.core.ty(ret_ty),
                     emela_core::Type::Enum(id, _) if self.m.core.enums[*id].name.ends_with("ExitCode")
                 );
-                if !is_exit_code {
-                    self.buf.movz(0, 0, 0);
+                if is_exit_code {
+                    if ret_is_ref {
+                        self.buf.ldr_uoff64(19, 0, 8);
+                        self.emit_inline_drop(0);
+                    } else {
+                        self.buf.mov_reg(19, 0);
+                    }
+                } else {
+                    if ret_is_ref {
+                        self.emit_inline_drop(0);
+                    }
+                    let no_state = self.buf.new_label();
+                    self.buf.movz(19, 0, 0);
+                    self.buf.cbz(true, 28, no_state);
+                    self.buf.ldr_uoff64(19, 28, RT_STATE_EXIT_CODE_OFF);
+                    self.buf.bind(no_state);
                 }
-                self.buf.bl(self.exit_helper);
+                self.emit_const_cleanup();
+                self.emit_leak_check_and_exit(19);
             }
             Run::Tests(tests) => {
                 for (name, fn_id) in tests {
                     let fn_lbl = self.fn_labels[fn_id];
+                    let ret_is_ref =
+                        emela_lir::repr_of(&self.m.core, self.m.functions[*fn_id].ret) == Repr::Ref;
                     self.buf.bl(fn_lbl);
-                    let ok_lbl = self.buf.new_label();
-                    self.buf.cbz(true, 1, ok_lbl);
-                    self.emit_uncaught_error_exit();
-                    self.buf.bind(ok_lbl);
+                    if ret_is_ref {
+                        self.emit_inline_drop(0);
+                    }
                     // Emit standard test protocol line to stdout.
                     let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
                     let line = format!(
@@ -5907,44 +6987,11 @@ impl<'a> AArch64Emitter<'a> {
                 let done = self.intern_string("\u{1e}emela-test {\"event\":\"done\"}\n");
                 self.buf.adr(0, done);
                 self.buf.bl(self.write_stdout_helper);
-                self.buf.movz(0, 0, 0);
-                self.buf.bl(self.exit_helper);
+                self.buf.movz(19, 0, 0);
+                self.emit_const_cleanup();
+                self.emit_leak_check_and_exit(19);
             }
         }
-    }
-
-    /// Formats an uncaught checked error in `x1` via `m.error_shows` ("error: <shown>\n") and exits 1.
-    fn emit_uncaught_error_exit(&mut self) {
-        let prefix = self.intern_string("error: ");
-        let nl = self.intern_string("\n");
-        let fallback = self.intern_string("error");
-        self.buf.mov_reg(19, 1); // save error ref in x19
-        self.buf.ldr_uoff64(20, 19, 0);
-        self.buf.lsr_imm64(20, 20, 32); // x20 = enum_id
-        let print_msg = self.buf.new_label();
-        for &(enum_id, show_fn) in &self.m.error_shows {
-            let next = self.buf.new_label();
-            let raw_id = u32::from(enum_id.into_raw()) as u64;
-            self.buf.load_imm64(9, raw_id);
-            self.buf.cmp_reg(true, 20, 9);
-            self.buf.b_cond(Cond::Ne, next);
-            self.buf.mov_reg(0, 19);
-            let show_lbl = self.fn_labels[&show_fn];
-            self.buf.bl(show_lbl);
-            self.buf.b(print_msg);
-            self.buf.bind(next);
-        }
-        self.buf.adr(0, fallback);
-        self.buf.bind(print_msg);
-        self.buf.mov_reg(19, 0); // save formatted string ptr
-        self.buf.adr(0, prefix);
-        self.buf.bl(self.write_stderr_helper);
-        self.buf.mov_reg(0, 19);
-        self.buf.bl(self.write_stderr_helper);
-        self.buf.adr(0, nl);
-        self.buf.bl(self.write_stderr_helper);
-        self.buf.movz(0, 1, 0);
-        self.buf.bl(self.exit_helper);
     }
 
     fn emit_runtime_helpers(&mut self) {
@@ -6006,72 +7053,341 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.adr(0, arr_msg);
         self.buf.b(self.defect_str_helper);
 
-        // _em_alloc(x0 = byte_size) -> x0 = 8-byte aligned RW memory
-        // Fast path: 8-instruction zero-syscall bump-pointer allocation from 2 MiB mmap chunks
-        // held in global callee-saved registers (x27 = cur, x28 = end).
+        // _em_alloc(x0 = byte_size) -> x0 = 16-byte aligned RW memory (desc_flags = 0).
+        // Falls straight through into `_em_alloc_rc(x0 = byte_size, x1 = desc_flags)`.
         self.buf.bind(self.alloc_helper);
-        self.buf.add_imm64(9, 0, 7);
-        self.buf.and_align8(9, 9); // x9 = aligned_size (multiple of 8)
-        let alloc_non_zero = self.buf.new_label();
-        self.buf.cbnz(true, 9, alloc_non_zero);
-        self.buf.movz(9, 8, 0);
-        self.buf.bind(alloc_non_zero);
-        self.buf.mov_reg(10, 27); // x10 = cur
-        self.buf.add_reg(true, 11, 10, 9); // x11 = next = cur + aligned_size
-        let alloc_slow = self.buf.new_label();
-        self.buf.cmp_reg(true, 11, 28);
-        self.buf.b_cond(Cond::Hi, alloc_slow);
-        self.buf.mov_reg(27, 11);
-        self.buf.mov_reg(0, 10);
-        self.buf.ret();
+        self.buf.movz(1, 0, 0);
 
-        // Slow path: refill 2 MiB (or larger) chunk via OS mmap syscall.
-        // Reserves the final 256 bytes of the chunk at `[x28 + 0..248]` as the 32-slot LIFO
-        // free-list table: slots 0..12 = 1..=12-word objects & List cons (slot 1),
-        // slots 12..32 = 20 power-of-2 Array slab classes (cap = 2^1..2^20 words).
-        self.buf.bind(alloc_slow);
-        self.buf.stp_pre(19, 20, 31, -16);
-        self.buf.mov_reg(19, 9); // x19 = aligned_size
-        self.buf.add_imm64(9, 19, 256); // need room for 256-byte free-list table at chunk tail
-        self.buf.movz(20, 0x0020, 1); // x20 = 0x20_0000 (2 MiB)
-        self.buf.cmp_reg(true, 9, 20);
-        self.buf.csel(true, 20, 9, 20, Cond::Hi); // x20 = max(aligned_size + 256, 2 MiB)
-        // mmap(addr=0, len=x20, prot=3 (R|W), flags=MAP_PRIVATE|MAP_ANON, fd=-1, offset=0)
-        self.buf.mov_reg(1, 20); // x1 = chunk_size
-        self.buf.movz(0, 0, 0); // x0 = NULL
-        self.buf.movz(2, 3, 0); // x2 = PROT_READ | PROT_WRITE
-        match self.platform {
-            Platform::MacOsArm64 => {
-                self.buf.movz(3, 0x1002, 0); // MAP_PRIVATE (0x02) | MAP_ANON (0x1000)
-                self.buf.movn(4, 0, 0); // x4 = -1
-                self.buf.movz(5, 0, 0); // x5 = 0
-                self.buf.movz(16, 197, 0); // SYS_mmap = 197
-                self.buf.svc(0x80);
+        match self.runtime.core.allocator {
+            AllocatorPolicy::NoHeap => {
+                let no_heap_msg = self.intern_string("out of memory: runtime allocator is none");
+                self.buf.bind(self.alloc_rc_helper);
+                self.buf.adr(0, no_heap_msg);
+                self.buf.b(self.defect_str_helper);
+                self.buf.bind(self.free_helper);
+                self.buf.ret();
             }
-            Platform::LinuxAarch64 => {
-                self.buf.movz(3, 0x22, 0); // MAP_PRIVATE (0x02) | MAP_ANONYMOUS (0x20)
-                self.buf.movn(4, 0, 0); // x4 = -1
-                self.buf.movz(5, 0, 0); // x5 = 0
-                self.buf.movz(8, 222, 0); // __NR_mmap = 222
-                self.buf.svc(0);
-            }
-            Platform::LinuxX86_64 | Platform::WindowsX86_64 => {
-                unreachable!("AArch64 emitter only handles AArch64 platforms")
+            AllocatorPolicy::FixedPoolRc { .. } | AllocatorPolicy::PerceusRc => {
+                let is_fixed_pool = matches!(
+                    self.runtime.core.allocator,
+                    AllocatorPolicy::FixedPoolRc { .. }
+                );
+                let slab_bytes = self.slab_chunk_bytes();
+                let oom_fixed_pool = self.buf.new_label();
+
+                // _em_alloc_rc(x0 = byte_size, x1 = desc_flags) -> x0 = 16-byte aligned payload ptr
+                // with initialized negative-offset header `[x0 - 16] = { rc: u32 = 1, aux: u32 = 0, desc: u64 }`.
+                // Preserves x19..=x26, x29, x30; updates x27 (arena_cur) and x28 (rt_state).
+                self.buf.bind(self.alloc_rc_helper);
+                let alloc_min_ok = self.buf.new_label();
+                self.buf.cmp_imm(true, 0, 16);
+                self.buf.b_cond(Cond::Cs, alloc_min_ok);
+                self.buf.movz(0, 16, 0);
+                self.buf.bind(alloc_min_ok);
+                self.buf.add_imm64(9, 0, 31);
+                self.buf.and_align16(9, 9); // x9 = total = align16(16 + max(size, 16))
+
+                let alloc_huge = self.buf.new_label();
+                let alloc_large_bin = self.buf.new_label();
+                let alloc_have_bin = self.buf.new_label();
+                let alloc_bump = self.buf.new_label();
+                let alloc_refill = self.buf.new_label();
+                let alloc_init = self.buf.new_label();
+
+                self.buf.movz(12, 0x0010, 1); // 1 MiB = 0x10_0000
+                self.buf.cmp_reg(true, 9, 12);
+                self.buf.b_cond(Cond::Hi, alloc_huge);
+
+                self.buf.cmp_imm(true, 9, 272);
+                self.buf.b_cond(Cond::Hi, alloc_large_bin);
+                // Small bin 0..=15: exact 16-byte increments 32..=272.
+                self.buf.lsr_imm64(10, 9, 4);
+                self.buf.sub_imm64(10, 10, 2); // x10 = bin_idx
+                self.buf.mov_reg(11, 9); // x11 = block_size
+                self.buf.b(alloc_have_bin);
+
+                // Power-of-2 bin 16..=27: 512 B .. 1 MiB.
+                self.buf.bind(alloc_large_bin);
+                self.buf.sub_imm64(12, 9, 1);
+                self.buf.clz(true, 12, 12);
+                self.buf.movz(13, 64, 0);
+                self.buf.sub_reg(true, 12, 13, 12); // pow = 64 - clz(total - 1) in 9..=20
+                self.buf.add_imm64(10, 12, 7); // bin_idx = 16 + (pow - 9) = pow + 7
+                self.buf.movz(11, 1, 0);
+                self.buf.lslv_reg(true, 11, 11, 12); // block_size = 1 << pow
+
+                self.buf.bind(alloc_have_bin);
+                self.buf.cbz(true, 28, alloc_refill);
+                // Try LIFO free-list bin pop first.
+                self.buf.add_imm64(12, 28, RT_STATE_BINS_OFF);
+                self.buf.add_reg_lsl(true, 12, 12, 10, 3);
+                self.buf.ldr_uoff64(13, 12, 0); // head
+                self.buf.cbz(true, 13, alloc_bump);
+                self.buf.ldr_uoff64(14, 13, 0); // next
+                self.buf.str_uoff64(14, 12, 0);
+                self.buf.mov_reg(12, 13); // raw = head
+                self.buf.b(alloc_init);
+
+                // Try bump from current slab.
+                self.buf.bind(alloc_bump);
+                self.buf.mov_reg(12, 27); // raw = arena_cur
+                self.buf.add_reg(true, 13, 12, 11); // next_cur
+                self.buf.ldr_uoff64(14, 28, 0); // arena_end
+                self.buf.cmp_reg(true, 13, 14);
+                self.buf.b_cond(Cond::Hi, alloc_refill);
+                self.buf.mov_reg(27, 13);
+
+                self.buf.bind(alloc_init);
+                self.buf.movz(13, 1, 0);
+                self.buf.str_uoff64(13, 12, 0); // rc = 1, aux = 0
+                self.buf.lsl_imm64(14, 10, DESC_BIN_SHIFT);
+                self.buf.orr_reg(true, 14, 14, 1); // desc = (bin << 56) | desc_flags
+                self.buf.str_uoff64(14, 12, 8);
+                self.buf.ldr_uoff64(15, 28, RT_STATE_LIVE_OFF);
+                self.buf.add_imm64(15, 15, 1);
+                self.buf.str_uoff64(15, 28, RT_STATE_LIVE_OFF);
+                self.buf.add_imm64(0, 12, 16);
+                self.buf.ret();
+
+                // Slow path: refill OS slab (first chunk reserves initial 4 KiB as zeroed rt_state).
+                self.buf.bind(alloc_refill);
+                if is_fixed_pool {
+                    self.buf.cbnz(true, 28, oom_fixed_pool);
+                }
+                self.buf.stp_pre(29, 30, 31, -16);
+                self.buf.stp_pre(19, 20, 31, -16);
+                self.buf.stp_pre(21, 22, 31, -16);
+                self.buf.mov_reg(19, 10); // bin_idx
+                self.buf.mov_reg(20, 11); // block_size
+                self.buf.mov_reg(21, 1); // desc_flags
+                self.emit_os_mmap_imm(slab_bytes);
+                let refill_has_state = self.buf.new_label();
+                let refill_done_raw = self.buf.new_label();
+                let refill_oom = self.buf.new_label();
+                self.buf.cbnz(true, 28, refill_has_state);
+                self.buf.mov_reg(28, 0); // rt_state = base
+                self.buf.movz(13, RT_STATE_INIT_SKIP as u16, 0);
+                self.buf.add_reg(true, 12, 0, 13); // raw = base + 4096
+                self.buf.b(refill_done_raw);
+                self.buf.bind(refill_has_state);
+                self.buf.mov_reg(12, 0); // raw = base
+                self.buf.bind(refill_done_raw);
+                self.buf.add_reg(true, 27, 12, 20); // arena_cur = raw + block_size
+                self.buf.load_imm64(13, u64::from(slab_bytes));
+                self.buf.add_reg(true, 13, 0, 13);
+                self.buf.str_uoff64(13, 28, 0); // arena_end = base + slab_bytes
+                if is_fixed_pool {
+                    self.buf.cmp_reg(true, 27, 13);
+                    self.buf.b_cond(Cond::Hi, refill_oom);
+                }
+                self.buf.movz(13, 1, 0);
+                self.buf.str_uoff64(13, 12, 0);
+                self.buf.lsl_imm64(14, 19, DESC_BIN_SHIFT);
+                self.buf.orr_reg(true, 14, 14, 21);
+                self.buf.str_uoff64(14, 12, 8);
+                self.buf.ldr_uoff64(15, 28, RT_STATE_LIVE_OFF);
+                self.buf.add_imm64(15, 15, 1);
+                self.buf.str_uoff64(15, 28, RT_STATE_LIVE_OFF);
+                self.buf.add_imm64(0, 12, 16);
+                self.buf.ldp_post(21, 22, 31, 16);
+                self.buf.ldp_post(19, 20, 31, 16);
+                self.buf.ldp_post(29, 30, 31, 16);
+                self.buf.ret();
+                if is_fixed_pool {
+                    self.buf.bind(refill_oom);
+                    self.buf.ldp_post(21, 22, 31, 16);
+                    self.buf.ldp_post(19, 20, 31, 16);
+                    self.buf.ldp_post(29, 30, 31, 16);
+                    self.buf.b(oom_fixed_pool);
+                }
+
+                // Huge OS-mapped path (`total > 1 MiB`, `bin_idx = 63`).
+                self.buf.bind(alloc_huge);
+                if is_fixed_pool {
+                    let fixed_oom_msg =
+                        self.intern_string("out of memory: fixed pool limit exceeded");
+                    self.buf.bind(oom_fixed_pool);
+                    self.buf.adr(0, fixed_oom_msg);
+                    self.buf.b(self.defect_str_helper);
+                } else {
+                    self.buf.stp_pre(29, 30, 31, -16);
+                    self.buf.stp_pre(19, 20, 31, -16);
+                    self.buf.stp_pre(21, 22, 31, -16);
+                    self.buf.mov_reg(19, 0); // payload_bytes
+                    self.buf.mov_reg(20, 1); // desc_flags
+                    let huge_has_state = self.buf.new_label();
+                    self.buf.cbnz(true, 28, huge_has_state);
+                    self.emit_os_mmap_imm(slab_bytes);
+                    self.buf.mov_reg(28, 0);
+                    self.buf.movz(13, RT_STATE_INIT_SKIP as u16, 0);
+                    self.buf.add_reg(true, 27, 0, 13);
+                    self.buf.load_imm64(13, u64::from(slab_bytes));
+                    self.buf.add_reg(true, 13, 0, 13);
+                    self.buf.str_uoff64(13, 28, 0);
+                    self.buf.bind(huge_has_state);
+                    // chunk_size = align_up(32 + payload_bytes, 65536)
+                    self.buf.add_imm64(21, 19, 32);
+                    self.buf.load_imm64(9, 65535);
+                    self.buf.add_reg(true, 21, 21, 9);
+                    self.buf.load_imm64(9, !0xFFFFu64);
+                    self.buf.and_reg(true, 21, 21, 9);
+                    self.emit_os_mmap_reg(21);
+                    self.buf.str_uoff64(21, 0, 0); // chunk_size
+                    self.buf.str_uoff64(31, 0, 8);
+                    self.buf.movz(13, 1, 0);
+                    self.buf.str_uoff64(13, 0, 16); // rc = 1, aux = 0
+                    self.buf.load_imm64(14, DESC_BIN_HUGE << DESC_BIN_SHIFT);
+                    self.buf.orr_reg(true, 14, 14, 20);
+                    self.buf.str_uoff64(14, 0, 24); // desc
+                    self.buf.ldr_uoff64(15, 28, RT_STATE_LIVE_OFF);
+                    self.buf.add_imm64(15, 15, 1);
+                    self.buf.str_uoff64(15, 28, RT_STATE_LIVE_OFF);
+                    self.buf.add_imm64(0, 0, 32);
+                    self.buf.ldp_post(21, 22, 31, 16);
+                    self.buf.ldp_post(19, 20, 31, 16);
+                    self.buf.ldp_post(29, 30, 31, 16);
+                    self.buf.ret();
+                }
+
+                // _em_free(x0 = obj_ptr whose rc just reached 0).
+                // Strictly iterative intrusive worklist using `[cur - 16]` as next pointer.
+                // Preserves x19..=x28, x29, x30 and touches zero FPRs.
+                self.buf.bind(self.free_helper);
+                self.buf.stp_pre(29, 30, 31, -16);
+                self.buf.stp_pre(19, 20, 31, -16);
+                self.buf.stp_pre(21, 22, 31, -16);
+                self.buf.stp_pre(23, 24, 31, -16);
+                self.buf.stp_pre(25, 26, 31, -16);
+                self.buf.mov_reg(19, 0); // worklist = obj
+                self.buf.stur64(31, 19, -16); // next = NULL
+
+                let fr_outer = self.buf.new_label();
+                let fr_done = self.buf.new_label();
+                let fr_not_arr = self.buf.new_label();
+                let fr_arr_lp = self.buf.new_label();
+                let fr_reclaim = self.buf.new_label();
+                let fr_inline = self.buf.new_label();
+                let fr_ext_outer = self.buf.new_label();
+                let fr_ext_inner = self.buf.new_label();
+                let fr_ext_next = self.buf.new_label();
+                let fr_inl_lp = self.buf.new_label();
+                let fr_huge = self.buf.new_label();
+
+                self.buf.bind(fr_outer);
+                self.buf.cbz(true, 19, fr_done);
+                self.buf.mov_reg(20, 19); // cur
+                self.buf.ldur64(19, 20, -16); // worklist = cur->next
+                // live_count--
+                self.buf.ldr_uoff64(9, 28, RT_STATE_LIVE_OFF);
+                self.buf.sub_imm64(9, 9, 1);
+                self.buf.str_uoff64(9, 28, RT_STATE_LIVE_OFF);
+                self.buf.ldur64(21, 20, -8); // desc
+                self.emit_m7_free_evidence_check(20, 19, fr_reclaim);
+
+                // Check bit 63 (is_ref_array).
+                self.buf.lsr_imm64(9, 21, 63);
+                self.buf.cbz(true, 9, fr_not_arr);
+                self.buf.ldr_uoff64(22, 20, 0); // len
+                self.buf.movz(23, 1, 0);
+                self.buf.bind(fr_arr_lp);
+                self.buf.cmp_reg(true, 23, 22);
+                self.buf.b_cond(Cond::Gt, fr_reclaim);
+                self.buf.ldr_reg_lsl3(10, 20, 23); // child
+                self.emit_free_push_child(10, 19);
+                self.buf.add_imm64(23, 23, 1);
+                self.buf.b(fr_arr_lp);
+
+                // Check bit 62 (is_ext_desc).
+                self.buf.bind(fr_not_arr);
+                self.buf.lsr_imm64(9, 21, 62);
+                self.buf.movz(10, 1, 0);
+                self.buf.and_reg(true, 9, 9, 10);
+                self.buf.cbz(true, 9, fr_inline);
+                self.buf.load_imm64(9, DESC_MASK_BITS);
+                self.buf.and_reg(true, 22, 21, 9); // ext_desc_ptr
+                self.buf.ldr_uoff64(23, 22, 0); // n_words
+                self.buf.movz(24, 0, 0); // word_idx
+                self.buf.bind(fr_ext_outer);
+                self.buf.cmp_reg(true, 24, 23);
+                self.buf.b_cond(Cond::Cs, fr_reclaim);
+                self.buf.add_imm64(9, 22, 8);
+                self.buf.ldr_reg_lsl3(25, 9, 24); // mask
+                self.buf.lsl_imm64(26, 24, 6); // base_slot
+                self.buf.bind(fr_ext_inner);
+                self.buf.cbz(true, 25, fr_ext_next);
+                self.buf.rbit(true, 9, 25);
+                self.buf.clz(true, 9, 9); // bit
+                self.buf.sub_imm64(10, 25, 1);
+                self.buf.and_reg(true, 25, 25, 10);
+                self.buf.add_reg(true, 9, 9, 26); // slot
+                self.buf.ldr_reg_lsl3(10, 20, 9);
+                self.emit_free_push_child(10, 19);
+                self.buf.b(fr_ext_inner);
+                self.buf.bind(fr_ext_next);
+                self.buf.add_imm64(24, 24, 1);
+                self.buf.b(fr_ext_outer);
+
+                // Inline 56-bit ref-mask.
+                self.buf.bind(fr_inline);
+                self.buf.load_imm64(9, DESC_MASK_BITS);
+                self.buf.and_reg(true, 25, 21, 9);
+                self.buf.bind(fr_inl_lp);
+                self.buf.cbz(true, 25, fr_reclaim);
+                self.buf.rbit(true, 9, 25);
+                self.buf.clz(true, 9, 9); // slot
+                self.buf.sub_imm64(10, 25, 1);
+                self.buf.and_reg(true, 25, 25, 10);
+                self.buf.ldr_reg_lsl3(10, 20, 9);
+                self.emit_free_push_child(10, 19);
+                self.buf.b(fr_inl_lp);
+
+                // Reclaim block (`bin = (desc >> 56) & 0x3F`).
+                self.buf.bind(fr_reclaim);
+                self.buf.lsr_imm64(9, 21, DESC_BIN_SHIFT);
+                self.buf.movz(10, 0x3F, 0);
+                self.buf.and_reg(true, 9, 9, 10);
+                self.buf.cmp_imm(true, 9, DESC_BIN_HUGE as u32);
+                self.buf.b_cond(Cond::Eq, fr_huge);
+                self.buf.sub_imm64(10, 20, 16); // raw
+                self.buf.add_imm64(11, 28, RT_STATE_BINS_OFF);
+                self.buf.add_reg_lsl(true, 11, 11, 9, 3);
+                self.buf.ldr_uoff64(12, 11, 0); // old head
+                self.buf.str_uoff64(12, 10, 0);
+                self.buf.str_uoff64(10, 11, 0);
+                self.buf.b(fr_outer);
+
+                // Huge allocation: munmap(cur - 32, [cur - 32]).
+                self.buf.bind(fr_huge);
+                self.buf.sub_imm64(0, 20, 32);
+                self.buf.ldr_uoff64(1, 0, 0);
+                match self.platform {
+                    Platform::MacOsArm64 => {
+                        self.buf.movz(16, 73, 0); // SYS_munmap
+                        self.buf.svc(0x80);
+                    }
+                    Platform::LinuxAarch64 => {
+                        self.buf.movz(8, 215, 0); // __NR_munmap
+                        self.buf.svc(0);
+                    }
+                    Platform::LinuxX86_64
+                    | Platform::WindowsX86_64
+                    | Platform::Stm32G473Rc
+                    | Platform::CortexM4Qemu
+                    | Platform::Stm32G473RcObj => {
+                        unreachable!("AArch64 emitter only handles AArch64 platforms")
+                    }
+                }
+                self.buf.b(fr_outer);
+
+                self.buf.bind(fr_done);
+                self.buf.ldp_post(25, 26, 31, 16);
+                self.buf.ldp_post(23, 24, 31, 16);
+                self.buf.ldp_post(21, 22, 31, 16);
+                self.buf.ldp_post(19, 20, 31, 16);
+                self.buf.ldp_post(29, 30, 31, 16);
+                self.buf.ret();
             }
         }
-        self.buf.add_reg(true, 27, 0, 19); // arena_cur = base + aligned_size
-        self.buf.add_reg(true, 9, 0, 20); // raw_end = base + chunk_size
-        self.buf.sub_imm64(9, 9, 256); // new_end = raw_end - 256 (OS-zeroed free-list table!)
-        let fl_copy_done = self.buf.new_label();
-        self.buf.cbz(true, 28, fl_copy_done);
-        for slot in 0..32u32 {
-            self.buf.ldr_uoff64(10, 28, slot * 8);
-            self.buf.str_uoff64(10, 9, slot * 8);
-        }
-        self.buf.bind(fl_copy_done);
-        self.buf.mov_reg(28, 9);
-        self.buf.ldp_post(19, 20, 31, 16);
-        self.buf.ret();
 
         // _em_uint_to_str(x0 = unsigned u64) / _em_int_to_str(x0 = signed i64) -> x0 = string_obj_ptr
         let mut d100 = Vec::with_capacity(200);
@@ -6168,16 +7484,7 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.add_imm64(11, 11, 1);
         self.buf.bind(no_minus);
 
-        // Inline 32-byte bump allocation from global arena x27..x28.
-        self.buf.add_imm64(10, 27, 32);
-        let fmt_alloc_slow = self.buf.new_label();
-        let fmt_alloc_ok = self.buf.new_label();
-        self.buf.cmp_reg(true, 10, 28);
-        self.buf.b_cond(Cond::Hi, fmt_alloc_slow);
-        self.buf.mov_reg(0, 27);
-        self.buf.mov_reg(27, 10);
-        self.buf.b(fmt_alloc_ok);
-        self.buf.bind(fmt_alloc_slow);
+        // Allocate 32-byte RC string object via `_em_alloc` (uses LIFO bin 1 / slab).
         self.buf.str_uoff64(29, 31, 48);
         self.buf.str_uoff64(30, 31, 56);
         self.buf.str_uoff64(9, 31, 64);
@@ -6188,7 +7495,6 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.ldr_uoff64(9, 31, 64);
         self.buf.ldr_uoff64(30, 31, 56);
         self.buf.ldr_uoff64(29, 31, 48);
-        self.buf.bind(fmt_alloc_ok);
 
         // Store len and unrolled 24-byte copy (zero loop, includes trailing NUL!).
         self.buf.str_uoff64(11, 0, 0);
@@ -6295,28 +7601,16 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.b(cn_p1);
         self.buf.bind(cn_p1_done);
 
-        // Inline 8-byte aligned bump alloc: `bytes = (total_bytes + 16 + 7) & !7`.
-        self.buf.add_imm64(11, 4, 23);
-        self.buf.and_align8(11, 11);
-        self.buf.mov_reg(5, 27); // x5 = out_ptr
-        self.buf.add_reg(true, 12, 5, 11);
-        let cn_alloc_slow = self.buf.new_label();
-        let cn_alloc_ok = self.buf.new_label();
-        self.buf.cmp_reg(true, 12, 28);
-        self.buf.b_cond(Cond::Hi, cn_alloc_slow);
-        self.buf.mov_reg(27, 12);
-        self.buf.b(cn_alloc_ok);
-        self.buf.bind(cn_alloc_slow);
+        // Allocate RC string object: `bytes = total_bytes + 16`.
         self.buf.stp_pre(29, 30, 31, -16);
         self.buf.stp_pre(2, 3, 31, -16);
         self.buf.stp_pre(4, 15, 31, -16);
-        self.buf.mov_reg(0, 11);
+        self.buf.add_imm64(0, 4, 16);
         self.buf.bl(self.alloc_helper);
         self.buf.mov_reg(5, 0);
         self.buf.ldp_post(4, 15, 31, 16);
         self.buf.ldp_post(2, 3, 31, 16);
         self.buf.ldp_post(29, 30, 31, 16);
-        self.buf.bind(cn_alloc_ok);
 
         self.buf.str_uoff64(4, 5, 0);
         self.buf.add_imm64(10, 5, 8); // dst byte cursor
@@ -6362,11 +7656,8 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.mov_reg(0, 5);
         self.buf.ret();
 
-        // Static rodata Option::None object ([rc = 0u64 (immortal), tag = 1u64])
-        let mut none_blob = Vec::with_capacity(16);
-        none_blob.extend_from_slice(&0u64.to_le_bytes());
-        none_blob.extend_from_slice(&1u64.to_le_bytes());
-        let option_none = self.buf.add_rodata(none_blob);
+        // Static immortal Option::None object ([rc=0, aux=0, desc=0] | [tag = 1u64])
+        let option_none = self.intern_static_ctor(1);
 
         // _em_string_join(x0 = List[String], x1 = sep_str) -> x0 = String
         self.buf.bind(self.string_join_helper);
@@ -6474,1076 +7765,2585 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.ldp_post(29, 30, 31, 16);
         self.buf.ret();
 
-        // _em_alloc_array(x0 = u64 len) -> x0 = Array[A] ([rc=1@-8, u64 len@0, elem_0@8..])
-        // Pops from power-of-2 slab free-list `[x28 + (12 + k)*8]` when available; else bumps!
-        self.buf.bind(self.alloc_array_helper);
+        if self.runtime.core.allocator != AllocatorPolicy::NoHeap {
+            // _em_array_from_list(x0 = List[A], x1 = is_ref_elem) -> x0 = Array[A] ([u64 len, elem_0..])
+            self.buf.bind(self.array_from_list_helper);
+            self.buf.stp_pre(29, 30, 31, -16);
+            self.buf.stp_pre(19, 20, 31, -16);
+            self.buf.stp_pre(21, 22, 31, -16);
+            self.buf.mov_reg(19, 0); // list
+            self.buf.mov_reg(21, 1); // is_ref
+            self.buf.movz(20, 0, 0); // len
+            self.buf.mov_reg(9, 19);
+            let afl_cnt = self.buf.new_label();
+            let afl_cnt_done = self.buf.new_label();
+            self.buf.bind(afl_cnt);
+            self.buf.cbz(true, 9, afl_cnt_done);
+            self.buf.add_imm64(20, 20, 1);
+            self.buf.ldr_uoff64(9, 9, 8);
+            self.buf.b(afl_cnt);
+            self.buf.bind(afl_cnt_done);
+            self.buf.add_imm64(0, 20, 1);
+            self.buf.lsl_imm64(0, 0, 3);
+            self.buf.lsl_imm64(1, 21, 63); // DESC_REF_ARRAY if is_ref != 0
+            self.buf.bl(self.alloc_rc_helper);
+            self.buf.str_uoff64(20, 0, 0);
+            self.buf.mov_reg(12, 19);
+            self.buf.movz(13, 1, 0);
+            let afl_cp = self.buf.new_label();
+            let afl_no_dup = self.buf.new_label();
+            let afl_cp_done = self.buf.new_label();
+            self.buf.bind(afl_cp);
+            self.buf.cbz(true, 12, afl_cp_done);
+            self.buf.ldr_uoff64(14, 12, 0);
+            self.buf.cbz(true, 21, afl_no_dup);
+            self.emit_inline_dup(14);
+            self.buf.bind(afl_no_dup);
+            self.buf.str_reg_lsl3(14, 0, 13);
+            self.buf.add_imm64(13, 13, 1);
+            self.buf.ldr_uoff64(12, 12, 8);
+            self.buf.b(afl_cp);
+            self.buf.bind(afl_cp_done);
+            self.buf.ldp_post(21, 22, 31, 16);
+            self.buf.ldp_post(19, 20, 31, 16);
+            self.buf.ldp_post(29, 30, 31, 16);
+            self.buf.ret();
+
+            // _em_array_to_list(x0 = Array[A]) -> x0 = List[A]
+            self.buf.bind(self.array_to_list_helper);
+            self.buf.stp_pre(29, 30, 31, -16);
+            self.buf.stp_pre(19, 20, 31, -16);
+            self.buf.stp_pre(21, 22, 31, -16);
+            self.buf.mov_reg(19, 0); // arr
+            self.buf.ldr_uoff64(20, 19, 0); // idx = len
+            self.buf.ldur64(22, 19, -8);
+            self.buf.lsr_imm64(22, 22, 63); // is_ref = (desc >> 63) & 1
+            self.buf.movz(21, 0, 0); // list = NULL
+            let atl_lp = self.buf.new_label();
+            let atl_no_dup = self.buf.new_label();
+            let atl_done = self.buf.new_label();
+            self.buf.bind(atl_lp);
+            self.buf.cbz(true, 20, atl_done);
+            self.buf.movz(0, 16, 0);
+            self.buf.movz(1, 2, 0);
+            self.buf.orr_reg(true, 1, 1, 22); // ref_mask = 0b10 | is_ref
+            self.buf.bl(self.alloc_rc_helper);
+            self.buf.ldr_reg_lsl3(12, 19, 20);
+            self.buf.cbz(true, 22, atl_no_dup);
+            self.emit_inline_dup(12);
+            self.buf.bind(atl_no_dup);
+            self.buf.str_uoff64(12, 0, 0);
+            self.buf.str_uoff64(21, 0, 8);
+            self.buf.mov_reg(21, 0);
+            self.buf.sub_imm64(20, 20, 1);
+            self.buf.b(atl_lp);
+            self.buf.bind(atl_done);
+            self.buf.mov_reg(0, 21);
+            self.buf.ldp_post(21, 22, 31, 16);
+            self.buf.ldp_post(19, 20, 31, 16);
+            self.buf.ldp_post(29, 30, 31, 16);
+            self.buf.ret();
+
+            // _em_array_get(x0 = Array[A], x1 = i32 index) -> x0 = Option[A]
+            self.buf.bind(self.array_get_helper);
+            self.buf.sxtw(1, 1);
+            self.buf.ldr_uoff64(9, 0, 0); // len
+            let ag_oob = self.buf.new_label();
+            let ag_no_dup = self.buf.new_label();
+            self.buf.cmp_reg(true, 1, 9);
+            self.buf.b_cond(Cond::Cs, ag_oob); // unsigned >= covers < 0 and >= len
+            self.buf.stp_pre(29, 30, 31, -16);
+            self.buf.stp_pre(19, 20, 31, -16);
+            self.buf.ldur64(20, 0, -8);
+            self.buf.lsr_imm64(20, 20, 63); // is_ref
+            self.buf.add_imm64(10, 1, 1);
+            self.buf.ldr_reg_lsl3(19, 0, 10);
+            self.buf.cbz(true, 20, ag_no_dup);
+            self.emit_inline_dup(19);
+            self.buf.bind(ag_no_dup);
+            self.buf.movz(0, 16, 0);
+            self.buf.lsl_imm64(1, 20, 1); // ref_mask = is_ref << 1
+            self.buf.bl(self.alloc_rc_helper);
+            self.buf.movz(9, 0, 0); // Some tag = 0
+            self.buf.str_uoff64(9, 0, 0);
+            self.buf.str_uoff64(19, 0, 8);
+            self.buf.ldp_post(19, 20, 31, 16);
+            self.buf.ldp_post(29, 30, 31, 16);
+            self.buf.ret();
+            self.buf.bind(ag_oob);
+            self.buf.adr(0, option_none);
+            self.buf.ret();
+
+            // _em_array_set(x0 = owned Array[A], x1 = i32 index, x2 = borrowed value) -> x0 = Array[A]
+            // Unique fast path (`rc == 1`): writes in place in O(1) without allocating!
+            self.buf.bind(self.array_set_helper);
+            self.buf.stp_pre(29, 30, 31, -16);
+            self.buf.stp_pre(19, 20, 31, -16);
+            self.buf.stp_pre(21, 22, 31, -16);
+            self.buf.stp_pre(23, 24, 31, -16);
+            self.buf.mov_reg(19, 0); // old arr (owned!)
+            self.buf.sxtw(20, 1); // index
+            self.buf.mov_reg(21, 2); // value (borrowed)
+            self.buf.ldr_uoff64(22, 19, 0); // len
+            let aset_in_bounds = self.buf.new_label();
+            self.buf.cmp_reg(true, 20, 22);
+            self.buf.b_cond(Cond::Cc, aset_in_bounds);
+            self.emit_inline_drop(19);
+            self.emit_m7_array_set_oob();
+
+            self.buf.bind(aset_in_bounds);
+            self.buf.ldur64(23, 19, -8);
+            self.buf.lsr_imm64(23, 23, 63); // is_ref
+            self.buf.ldur32(9, 19, -16); // rc
+            let aset_copy = self.buf.new_label();
+            let aset_inplace_val = self.buf.new_label();
+            self.buf.cmp_imm(false, 9, 1);
+            self.buf.b_cond(Cond::Ne, aset_copy);
+
+            // Unique in-place mutation (`rc == 1`).
+            self.buf.add_imm64(24, 20, 1); // slot = idx + 1
+            self.buf.cbz(true, 23, aset_inplace_val);
+            let aset_done = self.buf.new_label();
+            // Dup new value BEFORE dropping old slot so self-aliasing (`a[i] = a[i]`) stays live.
+            self.emit_inline_dup(21);
+            self.buf.ldr_reg_lsl3(23, 19, 24); // old elem
+            self.buf.str_reg_lsl3(21, 19, 24);
+            self.emit_inline_drop(23);
+            self.buf.mov_reg(0, 19);
+            self.buf.b(aset_done);
+
+            self.buf.bind(aset_inplace_val);
+            self.buf.str_reg_lsl3(21, 19, 24);
+            self.buf.mov_reg(0, 19);
+            self.buf.b(aset_done);
+
+            // Shared COW copy (`rc != 1`).
+            self.buf.bind(aset_copy);
+            self.buf.add_imm64(0, 22, 1);
+            self.buf.lsl_imm64(0, 0, 3);
+            self.buf.lsl_imm64(1, 23, 63);
+            self.buf.bl(self.alloc_rc_helper);
+            self.buf.mov_reg(24, 0); // new arr
+            self.buf.str_uoff64(22, 24, 0);
+            self.buf.add_imm64(15, 20, 1); // target slot = idx + 1
+            self.buf.movz(12, 1, 0);
+            let aset_cp = self.buf.new_label();
+            let aset_cp_no_dup = self.buf.new_label();
+            let aset_cp_next = self.buf.new_label();
+            let aset_cp_done = self.buf.new_label();
+            self.buf.bind(aset_cp);
+            self.buf.cmp_reg(true, 12, 22);
+            self.buf.b_cond(Cond::Gt, aset_cp_done);
+            self.buf.cmp_reg(true, 12, 15);
+            self.buf.b_cond(Cond::Eq, aset_cp_next);
+            self.buf.ldr_reg_lsl3(13, 19, 12);
+            self.buf.cbz(true, 23, aset_cp_no_dup);
+            self.emit_inline_dup(13);
+            self.buf.bind(aset_cp_no_dup);
+            self.buf.str_reg_lsl3(13, 24, 12);
+            self.buf.bind(aset_cp_next);
+            self.buf.add_imm64(12, 12, 1);
+            self.buf.b(aset_cp);
+            self.buf.bind(aset_cp_done);
+            let aset_val_store = self.buf.new_label();
+            self.buf.cbz(true, 23, aset_val_store);
+            self.emit_inline_dup(21);
+            self.buf.bind(aset_val_store);
+            self.buf.str_reg_lsl3(21, 24, 15);
+            self.emit_inline_drop(19);
+            self.buf.mov_reg(0, 24);
+            self.buf.bind(aset_done);
+            self.buf.ldp_post(23, 24, 31, 16);
+            self.buf.ldp_post(21, 22, 31, 16);
+            self.buf.ldp_post(19, 20, 31, 16);
+            self.buf.ldp_post(29, 30, 31, 16);
+            self.buf.ret();
+
+            // _em_array_slice(x0 = Array[A], x1 = i32 from, x2 = i32 to) -> x0 = Array[A]
+            self.buf.bind(self.array_slice_helper);
+            self.buf.stp_pre(29, 30, 31, -16);
+            self.buf.stp_pre(19, 20, 31, -16);
+            self.buf.stp_pre(21, 22, 31, -16);
+            self.buf.stp_pre(23, 24, 31, -16);
+            self.buf.mov_reg(19, 0); // arr
+            self.buf.ldur64(23, 19, -8);
+            self.buf.lsr_imm64(23, 23, 63); // is_ref
+            self.buf.ldr_uoff64(9, 19, 0); // n
+            self.buf.sxtw(20, 1); // from
+            self.buf.sxtw(21, 2); // to
+            let f_ge0 = self.buf.new_label();
+            self.buf.cmp_imm(true, 20, 0);
+            self.buf.b_cond(Cond::Ge, f_ge0);
+            self.buf.movz(20, 0, 0);
+            self.buf.bind(f_ge0);
+            let f_len = self.buf.new_label();
+            self.buf.cmp_reg(true, 20, 9);
+            self.buf.b_cond(Cond::Le, f_len);
+            self.buf.mov_reg(20, 9);
+            self.buf.bind(f_len);
+            let t_ge0 = self.buf.new_label();
+            self.buf.cmp_imm(true, 21, 0);
+            self.buf.b_cond(Cond::Ge, t_ge0);
+            self.buf.movz(21, 0, 0);
+            self.buf.bind(t_ge0);
+            let t_len = self.buf.new_label();
+            self.buf.cmp_reg(true, 21, 9);
+            self.buf.b_cond(Cond::Le, t_len);
+            self.buf.mov_reg(21, 9);
+            self.buf.bind(t_len);
+            self.buf.sub_reg(true, 22, 21, 20);
+            let cnt_ok = self.buf.new_label();
+            self.buf.cmp_imm(true, 22, 0);
+            self.buf.b_cond(Cond::Ge, cnt_ok);
+            self.buf.movz(22, 0, 0);
+            self.buf.bind(cnt_ok);
+            self.buf.add_imm64(0, 22, 1);
+            self.buf.lsl_imm64(0, 0, 3);
+            self.buf.lsl_imm64(1, 23, 63);
+            self.buf.bl(self.alloc_rc_helper);
+            self.buf.str_uoff64(22, 0, 0);
+            self.buf.movz(12, 0, 0);
+            let sl_cp = self.buf.new_label();
+            let sl_no_dup = self.buf.new_label();
+            let sl_done = self.buf.new_label();
+            self.buf.bind(sl_cp);
+            self.buf.cmp_reg(true, 12, 22);
+            self.buf.b_cond(Cond::Ge, sl_done);
+            self.buf.add_reg(true, 13, 20, 12);
+            self.buf.add_imm64(13, 13, 1);
+            self.buf.ldr_reg_lsl3(14, 19, 13);
+            self.buf.cbz(true, 23, sl_no_dup);
+            self.emit_inline_dup(14);
+            self.buf.bind(sl_no_dup);
+            self.buf.add_imm64(15, 12, 1);
+            self.buf.str_reg_lsl3(14, 0, 15);
+            self.buf.add_imm64(12, 12, 1);
+            self.buf.b(sl_cp);
+            self.buf.bind(sl_done);
+            self.buf.ldp_post(23, 24, 31, 16);
+            self.buf.ldp_post(21, 22, 31, 16);
+            self.buf.ldp_post(19, 20, 31, 16);
+            self.buf.ldp_post(29, 30, 31, 16);
+            self.buf.ret();
+
+            // _em_array_concat(x0 = List[Array[A]], x1 = is_ref_elem) -> x0 = Array[A]
+            self.buf.bind(self.array_concat_helper);
+            self.buf.stp_pre(29, 30, 31, -16);
+            self.buf.stp_pre(19, 20, 31, -16);
+            self.buf.stp_pre(21, 22, 31, -16);
+            self.buf.mov_reg(19, 0); // parts
+            self.buf.mov_reg(21, 1); // is_ref
+            self.buf.movz(20, 0, 0); // total
+            self.buf.mov_reg(9, 19);
+            let ac_p1 = self.buf.new_label();
+            let ac_p1_done = self.buf.new_label();
+            self.buf.bind(ac_p1);
+            self.buf.cbz(true, 9, ac_p1_done);
+            self.buf.ldr_uoff64(10, 9, 0); // part arr
+            self.buf.ldr_uoff64(11, 10, 0); // part len
+            self.buf.add_reg(true, 20, 20, 11);
+            self.buf.ldr_uoff64(9, 9, 8);
+            self.buf.b(ac_p1);
+            self.buf.bind(ac_p1_done);
+            self.buf.add_imm64(0, 20, 1);
+            self.buf.lsl_imm64(0, 0, 3);
+            self.buf.lsl_imm64(1, 21, 63);
+            self.buf.bl(self.alloc_rc_helper);
+            self.buf.str_uoff64(20, 0, 0);
+            self.buf.mov_reg(12, 19);
+            self.buf.movz(13, 1, 0); // dst word idx
+            let ac_outer = self.buf.new_label();
+            let ac_done = self.buf.new_label();
+            self.buf.bind(ac_outer);
+            self.buf.cbz(true, 12, ac_done);
+            self.buf.ldr_uoff64(14, 12, 0); // part arr
+            self.buf.ldr_uoff64(15, 14, 0); // part len
+            self.buf.movz(16, 1, 0);
+            let ac_inner = self.buf.new_label();
+            let ac_no_dup = self.buf.new_label();
+            let ac_inner_done = self.buf.new_label();
+            self.buf.bind(ac_inner);
+            self.buf.cmp_reg(true, 16, 15);
+            self.buf.b_cond(Cond::Gt, ac_inner_done);
+            self.buf.ldr_reg_lsl3(11, 14, 16);
+            self.buf.cbz(true, 21, ac_no_dup);
+            self.emit_inline_dup(11);
+            self.buf.bind(ac_no_dup);
+            self.buf.str_reg_lsl3(11, 0, 13);
+            self.buf.add_imm64(13, 13, 1);
+            self.buf.add_imm64(16, 16, 1);
+            self.buf.b(ac_inner);
+            self.buf.bind(ac_inner_done);
+            self.buf.ldr_uoff64(12, 12, 8);
+            self.buf.b(ac_outer);
+            self.buf.bind(ac_done);
+            self.buf.ldp_post(21, 22, 31, 16);
+            self.buf.ldp_post(19, 20, 31, 16);
+            self.buf.ldp_post(29, 30, 31, 16);
+            self.buf.ret();
+
+            // _em_array_map_range(x0 = i32 lo, x1 = i32 hi, x2 = closure_f, x3 = is_ref_elem) -> x0 = Array[A]
+            self.buf.bind(self.array_map_range_helper);
+            self.buf.stp_pre(29, 30, 31, -16);
+            self.buf.stp_pre(19, 20, 31, -16);
+            self.buf.stp_pre(21, 22, 31, -16);
+            self.buf.stp_pre(23, 24, 31, -16);
+            self.buf.sxtw(19, 0); // lo
+            self.buf.sxtw(9, 1); // hi
+            self.buf.mov_reg(20, 2); // closure_f
+            self.buf.mov_reg(24, 3); // is_ref
+            self.buf.sub_reg(true, 21, 9, 19); // count = hi - lo
+            let mr_ok = self.buf.new_label();
+            self.buf.cmp_imm(true, 21, 0);
+            self.buf.b_cond(Cond::Ge, mr_ok);
+            self.buf.movz(21, 0, 0);
+            self.buf.bind(mr_ok);
+            self.buf.add_imm64(0, 21, 1);
+            self.buf.lsl_imm64(0, 0, 3);
+            self.buf.lsl_imm64(1, 24, 63);
+            self.buf.bl(self.alloc_rc_helper);
+            self.buf.mov_reg(22, 0); // out arr
+            self.buf.str_uoff64(21, 22, 0);
+            self.buf.movz(23, 0, 0); // i = 0
+            let mr_lp = self.buf.new_label();
+            let mr_done = self.buf.new_label();
+            self.buf.bind(mr_lp);
+            self.buf.cmp_reg(true, 23, 21);
+            self.buf.b_cond(Cond::Ge, mr_done);
+            self.buf.mov_reg(0, 20); // env = closure_f
+            self.buf.add_reg(false, 1, 19, 23); // wrapping i32: lo + i
+            self.buf.movz(2, 0, 0); // null ev if closure expects one
+            self.buf.ldr_uoff64(16, 20, 0);
+            self.buf.blr(16);
+            self.buf.add_imm64(10, 23, 1);
+            self.buf.str_reg_lsl3(0, 22, 10);
+            self.buf.add_imm64(23, 23, 1);
+            self.buf.b(mr_lp);
+            self.buf.bind(mr_done);
+            self.buf.mov_reg(0, 22);
+            self.buf.ldp_post(23, 24, 31, 16);
+            self.buf.ldp_post(21, 22, 31, 16);
+            self.buf.ldp_post(19, 20, 31, 16);
+            self.buf.ldp_post(29, 30, 31, 16);
+            self.buf.ret();
+        }
+
+        if self.string_needs.float_to_string {
+            self.emit_float_to_str_helper();
+        }
+        if self.string_needs.any() {
+            self.emit_string_helpers(option_none);
+        }
+        self.emit_bytes_runtime_helpers();
+        self.emit_m7_runtime_helpers();
+        self.emit_numeric_runtime_helpers(option_none);
+        self.emit_host_runtime_helpers();
+        if self.uses_fmod {
+            self.emit_fmod_helper();
+        }
+    }
+
+    /// Emits demand-driven exact bit-level IEEE-754 binary64 `fmod` helper.
+    ///
+    /// Contract: `_em_fmod(d0 = x, d1 = y) -> d0 = fmod(x, y)`.
+    /// Uses only caller-saved scratch registers (`x0..=x7`, `x9`, `x10`, `d0`); no stack frame.
+    fn emit_fmod_helper(&mut self) {
+        let ret_nan = self.buf.new_label();
+        let ret_x = self.buf.new_label();
+        let ret_zero = self.buf.new_label();
+        let x_norm = self.buf.new_label();
+        let x_unpacked = self.buf.new_label();
+        let y_norm = self.buf.new_label();
+        let y_unpacked = self.buf.new_label();
+        let loop_lbl = self.buf.new_label();
+        let skip_sub = self.buf.new_label();
+        let loop_done = self.buf.new_label();
+        let pack_sub = self.buf.new_label();
+
+        self.buf.bind(self.fmod_helper);
+        self.buf.fmov_x_from_d(0, 0);
+        self.buf.fmov_x_from_d(1, 1);
+        self.buf.load_imm64(9, 0x8000_0000_0000_0000);
+        self.buf.and_reg(true, 2, 0, 9); // x2 = sx
+        self.buf.load_imm64(9, 0x7fff_ffff_ffff_ffff);
+        self.buf.and_reg(true, 3, 0, 9); // x3 = ax
+        self.buf.and_reg(true, 4, 1, 9); // x4 = ay
+
+        self.buf.cbz(true, 4, ret_nan);
+        self.buf.load_imm64(9, 0x7ff0_0000_0000_0000);
+        self.buf.cmp_reg(true, 3, 9);
+        self.buf.b_cond(Cond::Cs, ret_nan); // ax >= Inf
+        self.buf.cmp_reg(true, 4, 9);
+        self.buf.b_cond(Cond::Hi, ret_nan); // ay > Inf (NaN)
+
+        self.buf.cmp_reg(true, 3, 4);
+        self.buf.b_cond(Cond::Cc, ret_x); // ax < ay
+        self.buf.b_cond(Cond::Eq, ret_zero); // ax == ay
+
+        self.buf.load_imm64(10, 0x000f_ffff_ffff_ffff);
+        self.buf.load_imm64(9, 1u64 << 52);
+
+        // Unpack x -> (x3 = ex, x5 = mx).
+        self.buf.and_reg(true, 5, 3, 10);
+        self.buf.lsr_imm64(3, 3, 52);
+        self.buf.cbnz(true, 3, x_norm);
+        self.buf.clz(true, 7, 5);
+        self.buf.sub_imm64(7, 7, 11);
+        self.buf.lslv_reg(true, 5, 5, 7);
+        self.buf.movz(3, 1, 0);
+        self.buf.sub_reg(true, 3, 3, 7);
+        self.buf.b(x_unpacked);
+        self.buf.bind(x_norm);
+        self.buf.orr_reg(true, 5, 5, 9);
+        self.buf.bind(x_unpacked);
+
+        // Unpack y -> (x4 = ey, x6 = my).
+        self.buf.and_reg(true, 6, 4, 10);
+        self.buf.lsr_imm64(4, 4, 52);
+        self.buf.cbnz(true, 4, y_norm);
+        self.buf.clz(true, 7, 6);
+        self.buf.sub_imm64(7, 7, 11);
+        self.buf.lslv_reg(true, 6, 6, 7);
+        self.buf.movz(4, 1, 0);
+        self.buf.sub_reg(true, 4, 4, 7);
+        self.buf.b(y_unpacked);
+        self.buf.bind(y_norm);
+        self.buf.orr_reg(true, 6, 6, 9);
+        self.buf.bind(y_unpacked);
+
+        // Reduction loop: n = ex - ey >= 0.
+        self.buf.sub_reg(true, 7, 3, 4);
+        self.buf.bind(loop_lbl);
+        self.buf.cmp_reg(true, 5, 6);
+        self.buf.b_cond(Cond::Cc, skip_sub);
+        self.buf.sub_reg(true, 5, 5, 6);
+        self.buf.cbz(true, 5, ret_zero);
+        self.buf.bind(skip_sub);
+        self.buf.cbz(true, 7, loop_done);
+        self.buf.lsl_imm64(5, 5, 1);
+        self.buf.sub_imm64(7, 7, 1);
+        self.buf.b(loop_lbl);
+        self.buf.bind(loop_done);
+
+        // Re-pack (x2 = sx, x4 = ey, x5 = mx).
+        self.buf.cbz(true, 5, ret_zero);
+        self.buf.clz(true, 7, 5);
+        self.buf.sub_imm64(7, 7, 11);
+        self.buf.lslv_reg(true, 5, 5, 7);
+        self.buf.sub_reg(true, 4, 4, 7);
+        self.buf.cmp_imm(true, 4, 0);
+        self.buf.b_cond(Cond::Le, pack_sub);
+
+        self.buf.and_reg(true, 5, 5, 10);
+        self.buf.lsl_imm64(4, 4, 52);
+        self.buf.orr_reg(true, 0, 2, 4);
+        self.buf.orr_reg(true, 0, 0, 5);
+        self.buf.fmov_d_from_x(0, 0);
+        self.buf.ret();
+
+        self.buf.bind(pack_sub);
+        self.buf.movz(7, 1, 0);
+        self.buf.sub_reg(true, 7, 7, 4);
+        self.buf.lsrv_reg(true, 5, 5, 7);
+        self.buf.orr_reg(true, 0, 2, 5);
+        self.buf.fmov_d_from_x(0, 0);
+        self.buf.ret();
+
+        self.buf.bind(ret_x);
+        self.buf.ret();
+
+        self.buf.bind(ret_zero);
+        self.buf.fmov_d_from_x(0, 2);
+        self.buf.ret();
+
+        self.buf.bind(ret_nan);
+        self.buf.load_imm64(0, 0x7ff8_0000_0000_0000);
+        self.buf.fmov_d_from_x(0, 0);
+        self.buf.ret();
+    }
+
+    /// Emits demand-driven Ryu `d2s` shortest round-trip `Float.to_string` helper (`[float_fmt]`).
+    /// Only emitted when `Builtin::FloatToString` is reachable, keeping non-float binaries free
+    /// of the ~9.9 KiB `pow5` lookup tables.
+    ///
+    /// Contract: `_em_float_to_str(x0 = f64_bits) -> x0 = String`.
+    /// Preserves `x19..=x28`, `x29`, `x30`; maintains 16-byte stack alignment.
+    fn emit_float_to_str_helper(&mut self) {
+        let nan_str = self.intern_string("NaN");
+        let inf_str = self.intern_string("Infinity");
+        let ninf_str = self.intern_string("-Infinity");
+        let zero_str = self.intern_string("0.0");
+        let inv_tbl = self
+            .buf
+            .add_rodata(crate::float_fmt::pow5_inv_split_bytes());
+        let fwd_tbl = self.buf.add_rodata(crate::float_fmt::pow5_split_bytes());
+
+        // Leaf sub-helper: `_em_ryu_mul_shift(x0 = m, x1 = entry_ptr, x2 = j) -> x0`.
+        // Clobbers only x0, x9..x15.
+        let mul_shift_lbl = self.buf.new_label();
+        self.buf.bind(mul_shift_lbl);
+        self.buf.ldr_uoff64(9, 1, 0); // lo
+        self.buf.ldr_uoff64(10, 1, 8); // hi
+        self.buf.umulh(11, 0, 9); // b0_hi
+        self.buf.mul_reg(true, 12, 0, 10); // b2_lo
+        self.buf.umulh(13, 0, 10); // b2_hi
+        self.buf.adds_reg(true, 12, 12, 11); // sum_lo
+        self.buf.adc_reg(true, 13, 13, 31); // sum_hi
+        self.buf.sub_imm64(14, 2, 64); // shift = j - 64
+        let ms_ge64 = self.buf.new_label();
+        let ms_zero = self.buf.new_label();
+        self.buf.cmp_imm(true, 14, 64);
+        self.buf.b_cond(Cond::Cs, ms_ge64);
+        self.buf.cbz(true, 14, ms_zero);
+        self.buf.lsrv_reg(true, 12, 12, 14);
+        self.buf.movz(15, 64, 0);
+        self.buf.sub_reg(true, 15, 15, 14);
+        self.buf.lslv_reg(true, 13, 13, 15);
+        self.buf.orr_reg(true, 0, 12, 13);
+        self.buf.ret();
+        self.buf.bind(ms_zero);
+        self.buf.mov_reg(0, 12);
+        self.buf.ret();
+        self.buf.bind(ms_ge64);
+        self.buf.sub_imm64(14, 14, 64);
+        self.buf.lsrv_reg(true, 0, 13, 14);
+        self.buf.ret();
+
+        // Leaf sub-helper: `_em_ryu_mult5(x0 = val, x1 = q) -> x0 = 0|1`.
+        // Returns 1 iff `val` is divisible by `5^q`. Clobbers x0, x1, x9, x10, x11.
+        let mult5_lbl = self.buf.new_label();
+        self.buf.bind(mult5_lbl);
+        self.buf.movz(9, 5, 0);
+        let m5_lp = self.buf.new_label();
+        let m5_yes = self.buf.new_label();
+        let m5_no = self.buf.new_label();
+        self.buf.bind(m5_lp);
+        self.buf.cbz(true, 1, m5_yes);
+        self.buf.udiv_reg(true, 10, 0, 9);
+        self.buf.msub_reg(true, 11, 10, 9, 0);
+        self.buf.cbnz(true, 11, m5_no);
+        self.buf.mov_reg(0, 10);
+        self.buf.sub_imm64(1, 1, 1);
+        self.buf.b(m5_lp);
+        self.buf.bind(m5_yes);
+        self.buf.movz(0, 1, 0);
+        self.buf.ret();
+        self.buf.bind(m5_no);
+        self.buf.movz(0, 0, 0);
+        self.buf.ret();
+
+        self.buf.bind(self.float_to_str_helper);
+        // Fast frameless special-value checks (NaN, +/-Infinity, +/-0.0).
+        self.buf.lsr_imm64(9, 0, 63); // sign
+        self.buf.lsr_imm64(10, 0, 52);
+        self.buf.movz(11, 0x7FF, 0);
+        self.buf.and_reg(true, 10, 10, 11); // ieee_exp
+        self.buf.load_imm64(12, (1u64 << 52) - 1);
+        self.buf.and_reg(true, 12, 0, 12); // ieee_mant
+
+        let fts_not_spec = self.buf.new_label();
+        let fts_nan = self.buf.new_label();
+        let fts_ninf = self.buf.new_label();
+        let fts_zero = self.buf.new_label();
+        self.buf.cmp_imm(true, 10, 0x7FF);
+        self.buf.b_cond(Cond::Ne, fts_not_spec);
+        self.buf.cbnz(true, 12, fts_nan);
+        self.buf.cbnz(true, 9, fts_ninf);
+        self.buf.adr(0, inf_str);
+        self.buf.ret();
+        self.buf.bind(fts_ninf);
+        self.buf.adr(0, ninf_str);
+        self.buf.ret();
+        self.buf.bind(fts_nan);
+        self.buf.adr(0, nan_str);
+        self.buf.ret();
+
+        self.buf.bind(fts_not_spec);
+        self.buf.orr_reg(true, 13, 10, 12);
+        self.buf.cbz(true, 13, fts_zero);
+
+        // Allocate frame for finite non-zero conversion.
+        // [sp+0..32]=rev, [sp+32..64]=digits, [sp+64..112]=out,
+        // [sp+112]=mv, [sp+120]=mp, [sp+128]=mm, [sp+136]=mm_shift.
         self.buf.stp_pre(29, 30, 31, -16);
-        self.buf.stp_pre(19, 20, 31, -16);
-        self.buf.mov_reg(19, 0); // x19 = len
-        self.buf.add_imm64(9, 19, 1); // x9 = need = len + 1
-        self.buf.movz(10, 2, 0); // x10 = cap = 2 words
-        self.buf.movz(11, 12, 0); // x11 = slot_idx (12..32)
-        let aa_lp = self.buf.new_label();
-        let aa_found = self.buf.new_label();
-        let aa_bump = self.buf.new_label();
-        self.buf.bind(aa_lp);
-        self.buf.cmp_reg(true, 10, 9);
-        self.buf.b_cond(Cond::Cs, aa_found); // cap >= need
-        self.buf.lsl_imm64(10, 10, 1);
-        self.buf.add_imm64(11, 11, 1);
-        self.buf.cmp_imm(true, 11, 32);
-        self.buf.b_cond(Cond::Lt, aa_lp);
-        // Huge array (> 2^20 words): not pooled, allocate exact `(need + 1) * 8`.
-        self.buf.mov_reg(10, 9);
-        self.buf.b(aa_bump);
-
-        self.buf.bind(aa_found);
-        self.buf.cbz(true, 28, aa_bump);
-        self.buf.ldr_reg_lsl3(0, 28, 11);
-        self.buf.cbz(true, 0, aa_bump);
-        self.buf.ldr_uoff64(9, 0, 0); // next_free
-        self.buf.str_reg_lsl3(9, 28, 11);
-        self.buf.movz(9, 1, 0);
-        self.buf.stur64(9, 0, -8); // rc = 1
-        self.buf.str_uoff64(19, 0, 0); // len
-        self.buf.ldp_post(19, 20, 31, 16);
-        self.buf.ldp_post(29, 30, 31, 16);
-        self.buf.ret();
-
-        self.buf.bind(aa_bump);
-        self.buf.add_imm64(0, 10, 1); // [rc, cap words...]
-        self.buf.lsl_imm64(0, 0, 3);
-        self.buf.bl(self.alloc_helper);
-        self.buf.movz(9, 1, 0);
-        self.buf.str_uoff64(9, 0, 0); // rc = 1
-        self.buf.add_imm64(0, 0, 8); // arr_ptr
-        self.buf.str_uoff64(19, 0, 0); // len
-        self.buf.ldp_post(19, 20, 31, 16);
-        self.buf.ldp_post(29, 30, 31, 16);
-        self.buf.ret();
-
-        // _em_recycle_array(x9 = arr_ptr with rc == 1) — SCRATCH-ONLY (x9, x10, x11, x17), leaf-safe!
-        self.buf.bind(self.recycle_array_helper);
-        let ra_done = self.buf.new_label();
-        let ra_lp = self.buf.new_label();
-        let ra_found = self.buf.new_label();
-        self.buf.cbz(true, 28, ra_done);
-        self.buf.ldr_uoff64(10, 9, 0); // len
-        self.buf.add_imm64(10, 10, 1); // need = len + 1
-        self.buf.movz(11, 2, 0); // cap = 2
-        self.buf.movz(17, 12, 0); // slot = 12
-        self.buf.bind(ra_lp);
-        self.buf.cmp_reg(true, 11, 10);
-        self.buf.b_cond(Cond::Cs, ra_found);
-        self.buf.lsl_imm64(11, 11, 1);
-        self.buf.add_imm64(17, 17, 1);
-        self.buf.cmp_imm(true, 17, 32);
-        self.buf.b_cond(Cond::Lt, ra_lp);
-        self.buf.ret();
-        self.buf.bind(ra_found);
-        self.buf.ldr_reg_lsl3(10, 28, 17);
-        self.buf.str_uoff64(10, 9, 0);
-        self.buf.str_reg_lsl3(9, 28, 17);
-        self.buf.bind(ra_done);
-        self.buf.ret();
-
-        // _em_drop_list(x9 = list_ptr) — SCRATCH-ONLY (x9, x10, x11), iterative O(1) stack, leaf-safe!
-        self.buf.bind(self.drop_list_helper);
-        let dl_done = self.buf.new_label();
-        let dl_dec = self.buf.new_label();
-        let dl_next_only = self.buf.new_label();
-        self.buf.cbz(true, 9, dl_done);
-        self.buf.ldur64(10, 9, -8); // rc
-        self.buf.cmp_imm(true, 10, 0);
-        self.buf.b_cond(Cond::Le, dl_done); // rc == 0 (immortal) or rc < 0 (sticky-pinned)
-        self.buf.cmp_imm(true, 10, 1);
-        self.buf.b_cond(Cond::Ne, dl_dec);
-        self.buf.ldr_uoff64(11, 9, 8); // tail
-        self.buf.cbz(true, 28, dl_next_only);
-        self.buf.ldr_uoff64(10, 28, 8); // slot 1 (2-word cons cell)
-        self.buf.str_uoff64(10, 9, 0);
-        self.buf.str_uoff64(9, 28, 8);
-        self.buf.bind(dl_next_only);
-        self.buf.mov_reg(9, 11);
-        self.buf.b(self.drop_list_helper);
-        self.buf.bind(dl_dec);
-        self.buf.sub_imm64(10, 10, 1);
-        self.buf.stur64(10, 9, -8);
-        self.buf.bind(dl_done);
-        self.buf.ret();
-
-        // _em_drop_list_block(x9 = list_ptr, x17 = elem_slot_idx) — leaf-safe (preserves x12/x13)!
-        // Drops each `Block` element onto `[x28 + x17*8]` when rc==1 and recycles every cons cell.
-        self.buf.bind(self.drop_list_block_helper);
-        let dlb_done = self.buf.new_label();
-        let dlb_lp = self.buf.new_label();
-        let dlb_dec = self.buf.new_label();
-        let dlb_ret = self.buf.new_label();
-        let dlb_elem_done = self.buf.new_label();
-        let dlb_elem_dec = self.buf.new_label();
-        let dlb_next_only = self.buf.new_label();
-        self.buf.cbz(true, 9, dlb_done);
-        self.buf.stp_pre(12, 13, 31, -16);
-        self.buf.mov_reg(12, 9);
-        self.buf.bind(dlb_lp);
-        self.buf.cbz(true, 12, dlb_ret);
-        self.buf.ldur64(10, 12, -8);
-        self.buf.cmp_imm(true, 10, 0);
-        self.buf.b_cond(Cond::Le, dlb_ret);
-        self.buf.cmp_imm(true, 10, 1);
-        self.buf.b_cond(Cond::Ne, dlb_dec);
-        self.buf.ldr_uoff64(9, 12, 0); // head = Block elem
-        self.buf.ldr_uoff64(13, 12, 8); // tail
-        // Drop head block onto `[x28 + x17*8]`
-        self.buf.cbz(true, 9, dlb_elem_done);
-        self.buf.ldur64(10, 9, -8);
-        self.buf.cmp_imm(true, 10, 0);
-        self.buf.b_cond(Cond::Le, dlb_elem_done);
-        self.buf.cmp_imm(true, 10, 1);
-        self.buf.b_cond(Cond::Ne, dlb_elem_dec);
-        self.buf.cbz(true, 28, dlb_elem_done);
-        self.buf.ldr_reg_lsl3(11, 28, 17);
-        self.buf.str_uoff64(11, 9, 0);
-        self.buf.str_reg_lsl3(9, 28, 17);
-        self.buf.b(dlb_elem_done);
-        self.buf.bind(dlb_elem_dec);
-        self.buf.sub_imm64(10, 10, 1);
-        self.buf.stur64(10, 9, -8);
-        self.buf.bind(dlb_elem_done);
-        // Recycle cons cell x12 onto slot 1
-        self.buf.cbz(true, 28, dlb_next_only);
-        self.buf.ldr_uoff64(10, 28, 8);
-        self.buf.str_uoff64(10, 12, 0);
-        self.buf.str_uoff64(12, 28, 8);
-        self.buf.bind(dlb_next_only);
-        self.buf.mov_reg(12, 13);
-        self.buf.b(dlb_lp);
-        self.buf.bind(dlb_dec);
-        self.buf.sub_imm64(10, 10, 1);
-        self.buf.stur64(10, 12, -8);
-        self.buf.bind(dlb_ret);
-        self.buf.ldp_post(12, 13, 31, 16);
-        self.buf.bind(dlb_done);
-        self.buf.ret();
-
-        // _em_drop_list_of_list(x9 = outer_list, x17 = inner_block_slot or -1) — leaf-safe!
-        self.buf.bind(self.drop_list_of_list_helper);
-        let dll_done = self.buf.new_label();
-        let dll_lp = self.buf.new_label();
-        let dll_dec = self.buf.new_label();
-        let dll_ret = self.buf.new_label();
-        let dll_plain = self.buf.new_label();
-        let dll_after_inner = self.buf.new_label();
-        let dll_next_only = self.buf.new_label();
-        self.buf.cbz(true, 9, dll_done);
-        self.buf.stp_pre(29, 30, 31, -16);
-        self.buf.stp_pre(12, 13, 31, -16);
-        self.buf.mov_reg(12, 9);
-        self.buf.bind(dll_lp);
-        self.buf.cbz(true, 12, dll_ret);
-        self.buf.ldur64(10, 12, -8);
-        self.buf.cmp_imm(true, 10, 0);
-        self.buf.b_cond(Cond::Le, dll_ret);
-        self.buf.cmp_imm(true, 10, 1);
-        self.buf.b_cond(Cond::Ne, dll_dec);
-        self.buf.ldr_uoff64(9, 12, 0); // head = inner list
-        self.buf.ldr_uoff64(13, 12, 8); // tail
-        self.buf.cmp_imm(true, 17, 32);
-        self.buf.b_cond(Cond::Cs, dll_plain); // unsigned >= 32 (e.g. u64::MAX) -> plain inner list
-        self.buf.bl(self.drop_list_block_helper);
-        self.buf.b(dll_after_inner);
-        self.buf.bind(dll_plain);
-        self.buf.bl(self.drop_list_helper);
-        self.buf.bind(dll_after_inner);
-        self.buf.cbz(true, 28, dll_next_only);
-        self.buf.ldr_uoff64(10, 28, 8);
-        self.buf.str_uoff64(10, 12, 0);
-        self.buf.str_uoff64(12, 28, 8);
-        self.buf.bind(dll_next_only);
-        self.buf.mov_reg(12, 13);
-        self.buf.b(dll_lp);
-        self.buf.bind(dll_dec);
-        self.buf.sub_imm64(10, 10, 1);
-        self.buf.stur64(10, 12, -8);
-        self.buf.bind(dll_ret);
-        self.buf.ldp_post(12, 13, 31, 16);
-        self.buf.ldp_post(29, 30, 31, 16);
-        self.buf.bind(dll_done);
-        self.buf.ret();
-
-        // _em_drop_list_fn(x0 = list_ptr, x1 = elem_drop_fn_ptr) — iterative O(1) stack!
-        // Drops each element via `blr x20` and recycles every cons cell onto slot 1.
-        self.buf.bind(self.drop_list_fn_helper);
-        let dlf_done = self.buf.new_label();
-        let dlf_lp = self.buf.new_label();
-        let dlf_dec = self.buf.new_label();
-        let dlf_ret = self.buf.new_label();
-        let dlf_next_only = self.buf.new_label();
-        self.buf.cbz(true, 0, dlf_done);
-        self.buf.stp_pre(29, 30, 31, -16);
-        self.buf.stp_pre(19, 20, 31, -16);
-        self.buf.stp_pre(21, 22, 31, -16);
-        self.buf.mov_reg(19, 0); // cur
-        self.buf.mov_reg(20, 1); // elem_drop_fn_ptr
-        self.buf.bind(dlf_lp);
-        self.buf.cbz(true, 19, dlf_ret);
-        self.buf.ldur64(9, 19, -8); // rc
-        self.buf.cmp_imm(true, 9, 0);
-        self.buf.b_cond(Cond::Le, dlf_ret);
-        self.buf.cmp_imm(true, 9, 1);
-        self.buf.b_cond(Cond::Ne, dlf_dec);
-        self.buf.ldr_uoff64(0, 19, 0); // head
-        self.buf.ldr_uoff64(21, 19, 8); // tail
-        self.buf.blr(20);
-        self.buf.cbz(true, 28, dlf_next_only);
-        self.buf.ldr_uoff64(9, 28, 8);
-        self.buf.str_uoff64(9, 19, 0);
-        self.buf.str_uoff64(19, 28, 8);
-        self.buf.bind(dlf_next_only);
-        self.buf.mov_reg(19, 21);
-        self.buf.b(dlf_lp);
-        self.buf.bind(dlf_dec);
-        self.buf.sub_imm64(9, 9, 1);
-        self.buf.stur64(9, 19, -8);
-        self.buf.bind(dlf_ret);
-        self.buf.ldp_post(21, 22, 31, 16);
-        self.buf.ldp_post(19, 20, 31, 16);
-        self.buf.ldp_post(29, 30, 31, 16);
-        self.buf.bind(dlf_done);
-        self.buf.ret();
-
-        // _em_drop_array_fn(x0 = arr_ptr, x1 = elem_drop_fn_ptr)
-        // Decrements array RC; when rc == 1, drops every element `1..=len` via `blr x20` and recycles!
-        self.buf.bind(self.drop_array_fn_helper);
-        let daf_done = self.buf.new_label();
-        let daf_dec = self.buf.new_label();
-        let daf_lp = self.buf.new_label();
-        let daf_lp_done = self.buf.new_label();
-        self.buf.cbz(true, 0, daf_done);
-        self.buf.ldur64(9, 0, -8);
-        self.buf.cmp_imm(true, 9, 0);
-        self.buf.b_cond(Cond::Le, daf_done);
-        self.buf.cmp_imm(true, 9, 1);
-        self.buf.b_cond(Cond::Ne, daf_dec);
-        self.buf.stp_pre(29, 30, 31, -16);
-        self.buf.stp_pre(19, 20, 31, -16);
-        self.buf.stp_pre(21, 22, 31, -16);
-        self.buf.mov_reg(19, 0); // arr
-        self.buf.mov_reg(20, 1); // elem_drop_fn
-        self.buf.ldr_uoff64(21, 19, 0); // len
-        self.buf.movz(22, 1, 0); // idx = 1
-        self.buf.bind(daf_lp);
-        self.buf.cmp_reg(true, 22, 21);
-        self.buf.b_cond(Cond::Gt, daf_lp_done);
-        self.buf.ldr_reg_lsl3(0, 19, 22);
-        self.buf.blr(20);
-        self.buf.add_imm64(22, 22, 1);
-        self.buf.b(daf_lp);
-        self.buf.bind(daf_lp_done);
-        self.buf.mov_reg(9, 19);
-        self.buf.bl(self.recycle_array_helper);
-        self.buf.ldp_post(21, 22, 31, 16);
-        self.buf.ldp_post(19, 20, 31, 16);
-        self.buf.ldp_post(29, 30, 31, 16);
-        self.buf.ret();
-        self.buf.bind(daf_dec);
-        self.buf.sub_imm64(9, 9, 1);
-        self.buf.stur64(9, 0, -8);
-        self.buf.bind(daf_done);
-        self.buf.ret();
-
-        // _em_array_set_rc(x0 = arr, x1 = i32 idx, x2 = val, x3 = elem_drop_fn) -> x0 = Array[T]
-        // Dup's `val`; if `arr.rc == 1`, overwrites in-place and drops old `arr[idx]`;
-        // if shared, COW-copies and dup's every unchanged element.
-        self.buf.bind(self.array_set_rc_helper);
-        self.buf.sxtw(1, 1);
-        self.buf.ldr_uoff64(9, 0, 0); // len
-        self.buf.cmp_reg(true, 1, 9);
-        self.buf.b_cond(Cond::Cs, self.defect_array_bounds);
-        // Dup `val` (x2) first (safe even if `val == old arr[idx]`).
-        self.emit_rc_dup_reg(2);
-        self.buf.stp_pre(29, 30, 31, -16);
-        self.buf.stp_pre(19, 20, 31, -16);
-        self.buf.stp_pre(21, 22, 31, -16);
-        self.buf.mov_reg(19, 0); // arr
-        self.buf.add_imm64(20, 1, 1); // word_idx = idx + 1
-        self.buf.mov_reg(21, 2); // val
-        self.buf.mov_reg(22, 3); // elem_drop_fn
-        self.buf.ldur64(9, 19, -8); // arr.rc
-        let asr_cow = self.buf.new_label();
-        self.buf.cmp_imm(true, 9, 1);
-        self.buf.b_cond(Cond::Ne, asr_cow);
-        // Unique (rc == 1): in-place update + drop old element!
-        self.buf.ldr_reg_lsl3(0, 19, 20); // old elem
-        self.buf.str_reg_lsl3(21, 19, 20); // arr[idx+1] = val
-        self.buf.blr(22); // elem_drop_fn(old)
-        self.buf.mov_reg(0, 19);
-        self.buf.ldp_post(21, 22, 31, 16);
-        self.buf.ldp_post(19, 20, 31, 16);
-        self.buf.ldp_post(29, 30, 31, 16);
-        self.buf.ret();
-        // Shared (rc != 1): dec arr.rc (if > 0), allocate copy, dup all elements except word_idx!
-        self.buf.bind(asr_cow);
-        let asr_dec_skip = self.buf.new_label();
-        self.buf.cmp_imm(true, 9, 0);
-        self.buf.b_cond(Cond::Le, asr_dec_skip);
-        self.buf.sub_imm64(9, 9, 1);
-        self.buf.stur64(9, 19, -8);
-        self.buf.bind(asr_dec_skip);
-        self.buf.ldr_uoff64(0, 19, 0); // len
-        self.buf.bl(self.alloc_array_helper); // x0 = new_arr
-        self.buf.ldr_uoff64(11, 19, 0); // len
-        self.buf.movz(12, 1, 0); // j = 1
-        let asr_cp = self.buf.new_label();
-        let asr_cp_done = self.buf.new_label();
-        let asr_store_new = self.buf.new_label();
-        let asr_next = self.buf.new_label();
-        self.buf.bind(asr_cp);
-        self.buf.cmp_reg(true, 12, 11);
-        self.buf.b_cond(Cond::Gt, asr_cp_done);
-        self.buf.cmp_reg(true, 12, 20);
-        self.buf.b_cond(Cond::Eq, asr_store_new);
-        self.buf.ldr_reg_lsl3(13, 19, 12);
-        self.emit_rc_dup_reg(13);
-        self.buf.str_reg_lsl3(13, 0, 12);
-        self.buf.b(asr_next);
-        self.buf.bind(asr_store_new);
-        self.buf.str_reg_lsl3(21, 0, 12);
-        self.buf.bind(asr_next);
-        self.buf.add_imm64(12, 12, 1);
-        self.buf.b(asr_cp);
-        self.buf.bind(asr_cp_done);
-        self.buf.ldp_post(21, 22, 31, 16);
-        self.buf.ldp_post(19, 20, 31, 16);
-        self.buf.ldp_post(29, 30, 31, 16);
-        self.buf.ret();
-
-        // _em_array_from_list(x0 = List[A]) -> x0 = Array[A] ([rc@-8, u64 len@0, elem_0@8..])
-        self.buf.bind(self.array_from_list_helper);
-        self.buf.stp_pre(29, 30, 31, -16);
-        self.buf.stp_pre(19, 20, 31, -16);
-        self.buf.mov_reg(19, 0);
-        self.buf.movz(20, 0, 0); // len
-        self.buf.mov_reg(9, 19);
-        let afl_cnt = self.buf.new_label();
-        let afl_cnt_done = self.buf.new_label();
-        self.buf.bind(afl_cnt);
-        self.buf.cbz(true, 9, afl_cnt_done);
-        self.buf.add_imm64(20, 20, 1);
-        self.buf.ldr_uoff64(9, 9, 8);
-        self.buf.b(afl_cnt);
-        self.buf.bind(afl_cnt_done);
-        self.buf.mov_reg(0, 20);
-        self.buf.bl(self.alloc_array_helper);
-        self.buf.mov_reg(9, 19);
-        self.buf.movz(10, 1, 0);
-        let afl_cp = self.buf.new_label();
-        let afl_cp_done = self.buf.new_label();
-        self.buf.bind(afl_cp);
-        self.buf.cbz(true, 9, afl_cp_done);
-        self.buf.ldr_uoff64(11, 9, 0);
-        self.buf.str_reg_lsl3(11, 0, 10);
-        self.buf.add_imm64(10, 10, 1);
-        self.buf.ldr_uoff64(9, 9, 8);
-        self.buf.b(afl_cp);
-        self.buf.bind(afl_cp_done);
-        self.buf.ldp_post(19, 20, 31, 16);
-        self.buf.ldp_post(29, 30, 31, 16);
-        self.buf.ret();
-
-        // _em_array_to_list(x0 = Array[A]) -> x0 = List[A] (RC-tracked class-1 cons cells!)
-        self.buf.bind(self.array_to_list_helper);
-        self.buf.stp_pre(29, 30, 31, -16);
-        self.buf.stp_pre(19, 20, 31, -16);
-        self.buf.stp_pre(21, 22, 31, -16);
-        self.buf.mov_reg(19, 0); // arr
-        self.buf.ldr_uoff64(20, 19, 0); // idx = len
-        self.buf.movz(21, 0, 0); // list = NULL
-        let atl_lp = self.buf.new_label();
-        let atl_done = self.buf.new_label();
-        self.buf.bind(atl_lp);
-        self.buf.cbz(true, 20, atl_done);
-        self.emit_inline_alloc_block_rc(1, 0);
-        self.buf.ldr_reg_lsl3(9, 19, 20);
-        self.buf.str_uoff64(9, 0, 0);
-        self.buf.str_uoff64(21, 0, 8);
-        self.buf.mov_reg(21, 0);
-        self.buf.sub_imm64(20, 20, 1);
-        self.buf.b(atl_lp);
-        self.buf.bind(atl_done);
-        self.buf.mov_reg(0, 21);
-        self.buf.ldp_post(21, 22, 31, 16);
-        self.buf.ldp_post(19, 20, 31, 16);
-        self.buf.ldp_post(29, 30, 31, 16);
-        self.buf.ret();
-
-        // _em_array_get(x0 = Array[A], x1 = i32 index) -> x0 = Option[A]
-        self.buf.bind(self.array_get_helper);
-        self.buf.sxtw(1, 1);
-        self.buf.ldr_uoff64(9, 0, 0); // len
-        let ag_oob = self.buf.new_label();
-        self.buf.cmp_reg(true, 1, 9);
-        self.buf.b_cond(Cond::Cs, ag_oob); // unsigned >= covers < 0 and >= len
-        self.buf.stp_pre(29, 30, 31, -16);
-        self.buf.stp_pre(19, 20, 31, -16);
-        self.buf.add_imm64(10, 1, 1);
-        self.buf.ldr_reg_lsl3(19, 0, 10);
-        self.emit_inline_alloc_block_rc(1, 0); // [rc=1, tag=0, elem] (recycled via slot 1!)
-        self.buf.str_uoff64(31, 0, 0); // Some tag = 0
-        self.buf.str_uoff64(19, 0, 8);
-        self.buf.ldp_post(19, 20, 31, 16);
-        self.buf.ldp_post(29, 30, 31, 16);
-        self.buf.ret();
-        self.buf.bind(ag_oob);
-        self.buf.adr(0, option_none);
-        self.buf.add_imm64(0, 0, 8); // skip immortal rc=0 header
-        self.buf.ret();
-
-        // _em_array_set(x0 = Array[A], x1 = i32 index, x2 = value) -> x0 = Array[A]
-        // O(1) zero-frame in-place update when rc == 1; copy-on-write when shared (rc != 1).
-        self.buf.bind(self.array_set_helper);
-        self.buf.sxtw(1, 1);
-        self.buf.ldr_uoff64(9, 0, 0);
-        self.buf.cmp_reg(true, 1, 9);
-        self.buf.b_cond(Cond::Cs, self.defect_array_bounds);
-        self.buf.ldur64(10, 0, -8); // rc
-        let aset_slow = self.buf.new_label();
-        self.buf.cmp_imm(true, 10, 1);
-        self.buf.b_cond(Cond::Ne, aset_slow);
-        self.buf.add_imm64(10, 1, 1);
-        self.buf.str_reg_lsl3(2, 0, 10);
-        self.buf.ret();
-
-        self.buf.bind(aset_slow);
-        let aset_dec_skip = self.buf.new_label();
-        self.buf.cmp_imm(true, 10, 0);
-        self.buf.b_cond(Cond::Le, aset_dec_skip);
-        self.buf.sub_imm64(10, 10, 1);
-        self.buf.stur64(10, 0, -8);
-        self.buf.bind(aset_dec_skip);
-        self.buf.stp_pre(29, 30, 31, -16);
-        self.buf.stp_pre(19, 20, 31, -16);
-        self.buf.stp_pre(21, 22, 31, -16);
-        self.buf.mov_reg(19, 0); // old arr
-        self.buf.mov_reg(20, 1); // index
-        self.buf.mov_reg(21, 2); // value
-        self.buf.ldr_uoff64(22, 19, 0); // len
-        self.buf.mov_reg(0, 22);
-        self.buf.bl(self.alloc_array_helper);
-        self.buf.movz(10, 1, 0);
-        let aset_cp = self.buf.new_label();
-        let aset_cp_done = self.buf.new_label();
-        self.buf.bind(aset_cp);
-        self.buf.cmp_reg(true, 10, 22);
-        self.buf.b_cond(Cond::Gt, aset_cp_done);
-        self.buf.ldr_reg_lsl3(11, 19, 10);
-        self.buf.str_reg_lsl3(11, 0, 10);
-        self.buf.add_imm64(10, 10, 1);
-        self.buf.b(aset_cp);
-        self.buf.bind(aset_cp_done);
-        self.buf.add_imm64(10, 20, 1);
-        self.buf.str_reg_lsl3(21, 0, 10);
-        self.buf.ldp_post(21, 22, 31, 16);
-        self.buf.ldp_post(19, 20, 31, 16);
-        self.buf.ldp_post(29, 30, 31, 16);
-        self.buf.ret();
-
-        // _em_array_slice(x0 = Array[A], x1 = i32 from, x2 = i32 to) -> x0 = Array[A]
-        self.buf.bind(self.array_slice_helper);
-        self.buf.stp_pre(29, 30, 31, -16);
-        self.buf.stp_pre(19, 20, 31, -16);
-        self.buf.stp_pre(21, 22, 31, -16);
-        self.buf.mov_reg(19, 0); // arr
-        self.buf.ldr_uoff64(9, 19, 0); // n
-        self.buf.sxtw(20, 1); // from
-        self.buf.sxtw(21, 2); // to
-        let f_ge0 = self.buf.new_label();
-        self.buf.cmp_imm(true, 20, 0);
-        self.buf.b_cond(Cond::Ge, f_ge0);
-        self.buf.movz(20, 0, 0);
-        self.buf.bind(f_ge0);
-        let f_len = self.buf.new_label();
-        self.buf.cmp_reg(true, 20, 9);
-        self.buf.b_cond(Cond::Le, f_len);
-        self.buf.mov_reg(20, 9);
-        self.buf.bind(f_len);
-        let t_ge0 = self.buf.new_label();
-        self.buf.cmp_imm(true, 21, 0);
-        self.buf.b_cond(Cond::Ge, t_ge0);
-        self.buf.movz(21, 0, 0);
-        self.buf.bind(t_ge0);
-        let t_len = self.buf.new_label();
-        self.buf.cmp_reg(true, 21, 9);
-        self.buf.b_cond(Cond::Le, t_len);
-        self.buf.mov_reg(21, 9);
-        self.buf.bind(t_len);
-        self.buf.sub_reg(true, 22, 21, 20);
-        let cnt_ok = self.buf.new_label();
-        self.buf.cmp_imm(true, 22, 0);
-        self.buf.b_cond(Cond::Ge, cnt_ok);
-        self.buf.movz(22, 0, 0);
-        self.buf.bind(cnt_ok);
-        self.buf.mov_reg(0, 22);
-        self.buf.bl(self.alloc_array_helper);
-        self.buf.movz(10, 0, 0);
-        let sl_cp = self.buf.new_label();
-        let sl_done = self.buf.new_label();
-        self.buf.bind(sl_cp);
-        self.buf.cmp_reg(true, 10, 22);
-        self.buf.b_cond(Cond::Ge, sl_done);
-        self.buf.add_reg(true, 11, 20, 10);
-        self.buf.add_imm64(11, 11, 1);
-        self.buf.ldr_reg_lsl3(12, 19, 11);
-        self.buf.add_imm64(13, 10, 1);
-        self.buf.str_reg_lsl3(12, 0, 13);
-        self.buf.add_imm64(10, 10, 1);
-        self.buf.b(sl_cp);
-        self.buf.bind(sl_done);
-        self.buf.ldp_post(21, 22, 31, 16);
-        self.buf.ldp_post(19, 20, 31, 16);
-        self.buf.ldp_post(29, 30, 31, 16);
-        self.buf.ret();
-
-        // _em_array_concat(x0 = List[Array[A]]) -> x0 = Array[A]
-        self.buf.bind(self.array_concat_helper);
-        self.buf.stp_pre(29, 30, 31, -16);
-        self.buf.stp_pre(19, 20, 31, -16);
-        self.buf.mov_reg(19, 0); // parts
-        self.buf.movz(20, 0, 0); // total
-        self.buf.mov_reg(9, 19);
-        let ac_p1 = self.buf.new_label();
-        let ac_p1_done = self.buf.new_label();
-        self.buf.bind(ac_p1);
-        self.buf.cbz(true, 9, ac_p1_done);
-        self.buf.ldr_uoff64(10, 9, 0); // part arr
-        self.buf.ldr_uoff64(11, 10, 0); // part len
-        self.buf.add_reg(true, 20, 20, 11);
-        self.buf.ldr_uoff64(9, 9, 8);
-        self.buf.b(ac_p1);
-        self.buf.bind(ac_p1_done);
-        self.buf.mov_reg(0, 20);
-        self.buf.bl(self.alloc_array_helper);
-        self.buf.mov_reg(9, 19);
-        self.buf.movz(10, 1, 0); // dst word idx
-        let ac_outer = self.buf.new_label();
-        let ac_done = self.buf.new_label();
-        self.buf.bind(ac_outer);
-        self.buf.cbz(true, 9, ac_done);
-        self.buf.ldr_uoff64(11, 9, 0); // part arr
-        self.buf.ldr_uoff64(12, 11, 0); // part len
-        self.buf.movz(13, 1, 0);
-        let ac_inner = self.buf.new_label();
-        let ac_inner_done = self.buf.new_label();
-        self.buf.bind(ac_inner);
-        self.buf.cmp_reg(true, 13, 12);
-        self.buf.b_cond(Cond::Gt, ac_inner_done);
-        self.buf.ldr_reg_lsl3(14, 11, 13);
-        self.buf.str_reg_lsl3(14, 0, 10);
-        self.buf.add_imm64(10, 10, 1);
-        self.buf.add_imm64(13, 13, 1);
-        self.buf.b(ac_inner);
-        self.buf.bind(ac_inner_done);
-        self.buf.ldr_uoff64(9, 9, 8);
-        self.buf.b(ac_outer);
-        self.buf.bind(ac_done);
-        self.buf.ldp_post(19, 20, 31, 16);
-        self.buf.ldp_post(29, 30, 31, 16);
-        self.buf.ret();
-
-        // _em_array_map_range(x0 = i32 lo, x1 = i32 hi, x2 = closure_f) -> x0 = Array[A]
-        self.buf.bind(self.array_map_range_helper);
-        self.buf.stp_pre(29, 30, 31, -16);
+        self.buf.mov_sp_to_reg(29);
         self.buf.stp_pre(19, 20, 31, -16);
         self.buf.stp_pre(21, 22, 31, -16);
         self.buf.stp_pre(23, 24, 31, -16);
-        self.buf.sxtw(19, 0); // lo
-        self.buf.sxtw(9, 1); // hi
-        self.buf.mov_reg(20, 2); // closure_f
-        self.buf.sub_reg(true, 21, 9, 19); // count = hi - lo
-        let mr_ok = self.buf.new_label();
-        self.buf.cmp_imm(true, 21, 0);
-        self.buf.b_cond(Cond::Ge, mr_ok);
-        self.buf.movz(21, 0, 0);
-        self.buf.bind(mr_ok);
-        self.buf.mov_reg(0, 21);
-        self.buf.bl(self.alloc_array_helper);
-        self.buf.mov_reg(22, 0); // out arr
-        self.buf.movz(23, 0, 0); // i = 0
-        let mr_lp = self.buf.new_label();
-        let mr_done = self.buf.new_label();
-        self.buf.bind(mr_lp);
-        self.buf.cmp_reg(true, 23, 21);
-        self.buf.b_cond(Cond::Ge, mr_done);
-        self.buf.mov_reg(0, 20); // env = closure_f
-        self.buf.add_reg(false, 1, 19, 23); // wrapping i32: lo + i
-        self.buf.movz(2, 0, 0); // null ev if closure expects one
-        self.buf.ldr_uoff64(16, 20, 0);
-        self.buf.blr(16);
-        self.buf.add_imm64(10, 23, 1);
-        self.buf.str_reg_lsl3(0, 22, 10);
-        self.buf.add_imm64(23, 23, 1);
-        self.buf.b(mr_lp);
-        self.buf.bind(mr_done);
-        self.buf.mov_reg(0, 22);
+        self.buf.stp_pre(25, 26, 31, -16);
+        self.buf.sub_imm64(31, 31, 144);
+
+        self.buf.mov_reg(19, 9); // x19 = sign
+        // Decode (e2, m2): subnormal vs normal.
+        let fts_normal = self.buf.new_label();
+        let fts_decoded = self.buf.new_label();
+        self.buf.cbnz(true, 10, fts_normal);
+        self.buf.load_imm64(13, (-1076i64) as u64); // e2 = 1 - 1023 - 52 - 2
+        self.buf.mov_reg(14, 12); // m2 = ieee_mant
+        self.buf.b(fts_decoded);
+        self.buf.bind(fts_normal);
+        self.buf.sub_imm64(13, 10, 1077); // e2 = ieee_exp - 1023 - 52 - 2
+        self.buf.load_imm64(14, 1u64 << 52);
+        self.buf.orr_reg(true, 14, 14, 12); // m2 = (1 << 52) | ieee_mant
+        self.buf.bind(fts_decoded);
+
+        // x24 flags: bit 0 = accept_bounds, bit 1 = vr_tz, bit 2 = vm_tz.
+        self.buf.movz(15, 1, 0);
+        self.buf.and_reg(true, 15, 14, 15); // m2 & 1
+        self.buf.cmp_imm(true, 15, 0);
+        self.buf.cset(24, Cond::Eq); // accept_bounds = even
+
+        // mv = 4 * m2, mm_shift = (ieee_mant != 0 || ieee_exp <= 1), mp = mv + 2, mm = mv - 1 - mm_shift.
+        self.buf.lsl_imm64(15, 14, 2); // mv
+        self.buf.str_uoff64(15, 31, 112);
+        self.buf.add_imm64(16, 15, 2); // mp
+        self.buf.str_uoff64(16, 31, 120);
+        let fts_mms1 = self.buf.new_label();
+        let fts_mms_done = self.buf.new_label();
+        self.buf.cbnz(true, 12, fts_mms1);
+        self.buf.cmp_imm(true, 10, 1);
+        self.buf.b_cond(Cond::Ls, fts_mms1);
+        self.buf.movz(16, 0, 0);
+        self.buf.b(fts_mms_done);
+        self.buf.bind(fts_mms1);
+        self.buf.movz(16, 1, 0);
+        self.buf.bind(fts_mms_done);
+        self.buf.str_uoff64(16, 31, 136); // mm_shift
+        self.buf.sub_imm64(15, 15, 1);
+        self.buf.sub_reg(true, 15, 15, 16); // mm
+        self.buf.str_uoff64(15, 31, 128);
+
+        let fts_neg_e2 = self.buf.new_label();
+        let fts_scaled = self.buf.new_label();
+        self.buf.cmp_imm(true, 13, 0);
+        self.buf.b_cond(Cond::Lt, fts_neg_e2);
+
+        // ---- Branch e2 >= 0 ----
+        self.buf.load_imm64(9, 78_913);
+        self.buf.mul_reg(true, 10, 13, 9);
+        self.buf.lsr_imm64(10, 10, 18); // log10_pow2(e2)
+        self.buf.cmp_imm(true, 13, 3);
+        self.buf.cset(11, Cond::Gt);
+        self.buf.sub_reg(true, 25, 10, 11); // x25 = q
+        self.buf.mov_reg(23, 25); // x23 = e10 = q
+        // pow5bits(q)
+        let p5b_pos_done = self.buf.new_label();
+        self.buf.movz(10, 1, 0);
+        self.buf.cbz(true, 25, p5b_pos_done);
+        self.buf.load_imm64(9, 1_217_359);
+        self.buf.mul_reg(true, 10, 25, 9);
+        self.buf.lsr_imm64(10, 10, 19);
+        self.buf.add_imm64(10, 10, 1);
+        self.buf.bind(p5b_pos_done);
+        // i = -e2 + q + 124 + pow5bits(q)
+        self.buf.add_imm64(26, 10, 124);
+        self.buf.add_reg(true, 26, 26, 25);
+        self.buf.sub_reg(true, 26, 26, 13); // x26 = i
+        // entry_ptr = inv_tbl + (q << 4)
+        self.buf.adr(9, inv_tbl);
+        self.buf.lsl_imm64(10, 25, 4);
+        self.buf.add_reg(true, 22, 9, 10); // x22 = entry_ptr (temp)
+
+        self.buf.ldr_uoff64(0, 31, 112); // mv
+        self.buf.mov_reg(1, 22);
+        self.buf.mov_reg(2, 26);
+        self.buf.bl(mul_shift_lbl);
+        self.buf.mov_reg(20, 0); // x20 = vr
+        self.buf.ldr_uoff64(0, 31, 120); // mp
+        self.buf.mov_reg(1, 22);
+        self.buf.mov_reg(2, 26);
+        self.buf.bl(mul_shift_lbl);
+        self.buf.mov_reg(21, 0); // x21 = vp
+        self.buf.ldr_uoff64(0, 31, 128); // mm
+        self.buf.mov_reg(1, 22);
+        self.buf.mov_reg(2, 26);
+        self.buf.bl(mul_shift_lbl);
+        self.buf.mov_reg(22, 0); // x22 = vm
+
+        self.buf.cmp_imm(true, 25, 21);
+        self.buf.b_cond(Cond::Gt, fts_scaled);
+        // if mv % 5 == 0
+        self.buf.ldr_uoff64(9, 31, 112); // mv
+        self.buf.movz(10, 5, 0);
+        self.buf.udiv_reg(true, 11, 9, 10);
+        self.buf.msub_reg(true, 11, 11, 10, 9);
+        let pos_not_div5 = self.buf.new_label();
+        let pos_not_acc = self.buf.new_label();
+        self.buf.cbnz(true, 11, pos_not_div5);
+        self.buf.mov_reg(0, 9);
+        self.buf.mov_reg(1, 25);
+        self.buf.bl(mult5_lbl);
+        self.buf.lsl_imm64(0, 0, 1);
+        self.buf.orr_reg(true, 24, 24, 0); // vr_tz = mult5(mv, q)
+        self.buf.b(fts_scaled);
+        self.buf.bind(pos_not_div5);
+        self.buf.movz(9, 1, 0);
+        self.buf.and_reg(true, 9, 24, 9);
+        self.buf.cbz(true, 9, pos_not_acc);
+        self.buf.ldr_uoff64(0, 31, 128); // mm
+        self.buf.mov_reg(1, 25);
+        self.buf.bl(mult5_lbl);
+        self.buf.lsl_imm64(0, 0, 2);
+        self.buf.orr_reg(true, 24, 24, 0); // vm_tz = mult5(mm, q)
+        self.buf.b(fts_scaled);
+        self.buf.bind(pos_not_acc);
+        self.buf.ldr_uoff64(0, 31, 120); // mp
+        self.buf.mov_reg(1, 25);
+        self.buf.bl(mult5_lbl);
+        self.buf.sub_reg(true, 21, 21, 0); // vp -= mult5(mp, q)
+        self.buf.b(fts_scaled);
+
+        // ---- Branch e2 < 0 ----
+        self.buf.bind(fts_neg_e2);
+        self.buf.neg_reg(true, 13, 13); // -e2 > 0
+        self.buf.load_imm64(9, 732_923);
+        self.buf.mul_reg(true, 10, 13, 9);
+        self.buf.lsr_imm64(10, 10, 20); // log10_pow5(-e2)
+        self.buf.cmp_imm(true, 13, 1);
+        self.buf.cset(11, Cond::Gt);
+        self.buf.sub_reg(true, 25, 10, 11); // x25 = q
+        self.buf.sub_reg(true, 23, 25, 13); // x23 = e10 = q + e2 = q - (-e2)
+        self.buf.sub_reg(true, 14, 13, 25); // i = -e2 - q
+        // pow5bits(i)
+        let p5b_neg_done = self.buf.new_label();
+        self.buf.movz(10, 1, 0);
+        self.buf.cbz(true, 14, p5b_neg_done);
+        self.buf.load_imm64(9, 1_217_359);
+        self.buf.mul_reg(true, 10, 14, 9);
+        self.buf.lsr_imm64(10, 10, 19);
+        self.buf.add_imm64(10, 10, 1);
+        self.buf.bind(p5b_neg_done);
+        // j = q - (pow5bits(i) - 125) = q + 125 - pow5bits(i)
+        self.buf.add_imm64(26, 25, 125);
+        self.buf.sub_reg(true, 26, 26, 10); // x26 = j
+        // entry_ptr = fwd_tbl + (i << 4)
+        self.buf.adr(9, fwd_tbl);
+        self.buf.lsl_imm64(10, 14, 4);
+        self.buf.add_reg(true, 22, 9, 10); // x22 = entry_ptr (temp)
+
+        self.buf.ldr_uoff64(0, 31, 112); // mv
+        self.buf.mov_reg(1, 22);
+        self.buf.mov_reg(2, 26);
+        self.buf.bl(mul_shift_lbl);
+        self.buf.mov_reg(20, 0); // x20 = vr
+        self.buf.ldr_uoff64(0, 31, 120); // mp
+        self.buf.mov_reg(1, 22);
+        self.buf.mov_reg(2, 26);
+        self.buf.bl(mul_shift_lbl);
+        self.buf.mov_reg(21, 0); // x21 = vp
+        self.buf.ldr_uoff64(0, 31, 128); // mm
+        self.buf.mov_reg(1, 22);
+        self.buf.mov_reg(2, 26);
+        self.buf.bl(mul_shift_lbl);
+        self.buf.mov_reg(22, 0); // x22 = vm
+
+        let neg_q_gt1 = self.buf.new_label();
+        let neg_not_acc = self.buf.new_label();
+        self.buf.cmp_imm(true, 25, 1);
+        self.buf.b_cond(Cond::Gt, neg_q_gt1);
+        // q <= 1: vr_tz = true
+        self.buf.movz(9, 2, 0);
+        self.buf.orr_reg(true, 24, 24, 9);
+        self.buf.movz(9, 1, 0);
+        self.buf.and_reg(true, 9, 24, 9);
+        self.buf.cbz(true, 9, neg_not_acc);
+        self.buf.ldr_uoff64(9, 31, 136); // mm_shift
+        self.buf.lsl_imm64(9, 9, 2);
+        self.buf.orr_reg(true, 24, 24, 9); // vm_tz = (mm_shift == 1)
+        self.buf.b(fts_scaled);
+        self.buf.bind(neg_not_acc);
+        self.buf.sub_imm64(21, 21, 1); // vp -= 1
+        self.buf.b(fts_scaled);
+
+        self.buf.bind(neg_q_gt1);
+        self.buf.cmp_imm(true, 25, 63);
+        self.buf.b_cond(Cond::Cs, fts_scaled);
+        // vr_tz = ((mv & ((1 << (q - 1)) - 1)) == 0)
+        self.buf.sub_imm64(9, 25, 1);
+        self.buf.movz(10, 1, 0);
+        self.buf.lslv_reg(true, 10, 10, 9);
+        self.buf.sub_imm64(10, 10, 1);
+        self.buf.ldr_uoff64(11, 31, 112); // mv
+        self.buf.and_reg(true, 11, 11, 10);
+        self.buf.cbnz(true, 11, fts_scaled);
+        self.buf.movz(9, 2, 0);
+        self.buf.orr_reg(true, 24, 24, 9);
+
+        // ---- Step 4: Shortest decimal selection ----
+        self.buf.bind(fts_scaled);
+        self.buf.movz(25, 0, 0); // x25 = last_removed_digit
+        self.buf.movz(26, 0, 0); // x26 = removed
+        self.buf.movz(13, 10, 0); // x13 = 10
+        let fts_fast = self.buf.new_label();
+        let fts_gen_lp = self.buf.new_label();
+        let fts_gen_after = self.buf.new_label();
+        let fts_vm_lp = self.buf.new_label();
+        let fts_vm_after = self.buf.new_label();
+        let fts_gen_even_done = self.buf.new_label();
+        let fts_round_up = self.buf.new_label();
+        let fts_have_out = self.buf.new_label();
+
+        self.buf.movz(9, 6, 0); // vr_tz (2) | vm_tz (4)
+        self.buf.and_reg(true, 9, 24, 9);
+        self.buf.cbz(true, 9, fts_fast);
+
+        // General trailing-zeros loop.
+        self.buf.bind(fts_gen_lp);
+        self.buf.udiv_reg(true, 9, 21, 13); // vp / 10
+        self.buf.udiv_reg(true, 10, 22, 13); // vm / 10
+        self.buf.cmp_reg(true, 9, 10);
+        self.buf.b_cond(Cond::Ls, fts_gen_after);
+        self.buf.msub_reg(true, 11, 10, 13, 22); // vm % 10
+        let g_keep_vmtz = self.buf.new_label();
+        self.buf.cbz(true, 11, g_keep_vmtz);
+        self.buf.movz(12, 3, 0); // keep bits 0..=1, clear bit 2
+        self.buf.and_reg(true, 24, 24, 12);
+        self.buf.bind(g_keep_vmtz);
+        let g_keep_vrtz = self.buf.new_label();
+        self.buf.cbz(true, 25, g_keep_vrtz);
+        self.buf.movz(12, 5, 0); // keep bits 0 & 2, clear bit 1
+        self.buf.and_reg(true, 24, 24, 12);
+        self.buf.bind(g_keep_vrtz);
+        self.buf.udiv_reg(true, 12, 20, 13); // vr / 10
+        self.buf.msub_reg(true, 25, 12, 13, 20); // last_removed_digit = vr % 10
+        self.buf.mov_reg(20, 12);
+        self.buf.mov_reg(21, 9);
+        self.buf.mov_reg(22, 10);
+        self.buf.add_imm64(26, 26, 1);
+        self.buf.b(fts_gen_lp);
+
+        self.buf.bind(fts_gen_after);
+        self.buf.movz(9, 4, 0);
+        self.buf.and_reg(true, 9, 24, 9);
+        self.buf.cbz(true, 9, fts_vm_after);
+        self.buf.bind(fts_vm_lp);
+        self.buf.udiv_reg(true, 10, 22, 13); // vm / 10
+        self.buf.msub_reg(true, 11, 10, 13, 22); // vm % 10
+        self.buf.cbnz(true, 11, fts_vm_after);
+        let v_keep_vrtz = self.buf.new_label();
+        self.buf.cbz(true, 25, v_keep_vrtz);
+        self.buf.movz(12, 5, 0);
+        self.buf.and_reg(true, 24, 24, 12);
+        self.buf.bind(v_keep_vrtz);
+        self.buf.udiv_reg(true, 12, 20, 13);
+        self.buf.msub_reg(true, 25, 12, 13, 20);
+        self.buf.mov_reg(20, 12);
+        self.buf.mov_reg(22, 10);
+        self.buf.add_imm64(26, 26, 1);
+        self.buf.b(fts_vm_lp);
+
+        self.buf.bind(fts_vm_after);
+        // If vr_tz && last_removed_digit == 5 && vr % 2 == 0 -> last_removed_digit = 4
+        self.buf.movz(9, 2, 0);
+        self.buf.and_reg(true, 9, 24, 9);
+        self.buf.cbz(true, 9, fts_gen_even_done);
+        self.buf.cmp_imm(true, 25, 5);
+        self.buf.b_cond(Cond::Ne, fts_gen_even_done);
+        self.buf.movz(9, 1, 0);
+        self.buf.and_reg(true, 9, 20, 9);
+        self.buf.cbnz(true, 9, fts_gen_even_done);
+        self.buf.movz(25, 4, 0);
+        self.buf.bind(fts_gen_even_done);
+        // round_up = (vr == vm && !(accept_bounds && vm_tz)) || last_removed_digit >= 5
+        self.buf.cmp_imm(true, 25, 5);
+        self.buf.b_cond(Cond::Cs, fts_round_up);
+        self.buf.cmp_reg(true, 20, 22);
+        self.buf.b_cond(Cond::Ne, fts_have_out);
+        self.buf.movz(9, 5, 0); // accept_bounds (1) | vm_tz (4)
+        self.buf.and_reg(true, 10, 24, 9);
+        self.buf.cmp_imm(true, 10, 5);
+        self.buf.b_cond(Cond::Ne, fts_round_up);
+        self.buf.b(fts_have_out);
+
+        // Fast non-trailing-zeros loop.
+        self.buf.bind(fts_fast);
+        let fts_fast_lp = self.buf.new_label();
+        let fts_fast_after = self.buf.new_label();
+        self.buf.bind(fts_fast_lp);
+        self.buf.udiv_reg(true, 9, 21, 13);
+        self.buf.udiv_reg(true, 10, 22, 13);
+        self.buf.cmp_reg(true, 9, 10);
+        self.buf.b_cond(Cond::Ls, fts_fast_after);
+        self.buf.udiv_reg(true, 12, 20, 13);
+        self.buf.msub_reg(true, 25, 12, 13, 20);
+        self.buf.mov_reg(20, 12);
+        self.buf.mov_reg(21, 9);
+        self.buf.mov_reg(22, 10);
+        self.buf.add_imm64(26, 26, 1);
+        self.buf.b(fts_fast_lp);
+        self.buf.bind(fts_fast_after);
+        self.buf.cmp_imm(true, 25, 5);
+        self.buf.b_cond(Cond::Cs, fts_round_up);
+        self.buf.cmp_reg(true, 20, 22);
+        self.buf.b_cond(Cond::Ne, fts_have_out);
+
+        self.buf.bind(fts_round_up);
+        self.buf.add_imm64(20, 20, 1);
+        self.buf.bind(fts_have_out);
+        self.buf.add_reg(true, 23, 23, 26); // x23 = exp = e10 + removed
+
+        // ---- Step 5: Convert output -> ASCII digits in [sp+32..64] ----
+        self.buf.mov_sp_to_reg(9); // rev base
+        self.buf.movz(10, 0, 0); // k_orig
+        let d_nz = self.buf.new_label();
+        let d_rev_done = self.buf.new_label();
+        let d_rev_lp = self.buf.new_label();
+        self.buf.cbnz(true, 20, d_nz);
+        self.buf.movz(11, u16::from(b'0'), 0);
+        self.buf.strb_uoff(11, 9, 0);
+        self.buf.movz(10, 1, 0);
+        self.buf.b(d_rev_done);
+        self.buf.bind(d_nz);
+        self.buf.bind(d_rev_lp);
+        self.buf.cbz(true, 20, d_rev_done);
+        self.buf.udiv_reg(true, 11, 20, 13);
+        self.buf.msub_reg(true, 12, 11, 13, 20);
+        self.buf.add_imm(false, 12, 12, u32::from(b'0'));
+        self.buf.strb_reg(12, 9, 10);
+        self.buf.add_imm64(10, 10, 1);
+        self.buf.mov_reg(20, 11);
+        self.buf.b(d_rev_lp);
+        self.buf.bind(d_rev_done);
+
+        // Reverse into digits[0..k_orig] at [sp+32].
+        self.buf.add_imm64(11, 31, 32); // digits base
+        self.buf.movz(12, 0, 0);
+        let d_cp_lp = self.buf.new_label();
+        let d_cp_done = self.buf.new_label();
+        self.buf.bind(d_cp_lp);
+        self.buf.cmp_reg(true, 12, 10);
+        self.buf.b_cond(Cond::Cs, d_cp_done);
+        self.buf.sub_reg(true, 14, 10, 12);
+        self.buf.sub_imm64(14, 14, 1);
+        self.buf.ldrb_reg(15, 9, 14);
+        self.buf.strb_reg(15, 11, 12);
+        self.buf.add_imm64(12, 12, 1);
+        self.buf.b(d_cp_lp);
+        self.buf.bind(d_cp_done);
+
+        // n = exp + k_orig (x23); trim trailing zeros -> x24 = k.
+        self.buf.add_reg(true, 23, 23, 10);
+        self.buf.mov_reg(24, 10);
+        let d_trim_lp = self.buf.new_label();
+        let d_trim_done = self.buf.new_label();
+        self.buf.bind(d_trim_lp);
+        self.buf.cmp_imm(true, 24, 1);
+        self.buf.b_cond(Cond::Ls, d_trim_done);
+        self.buf.sub_imm64(14, 24, 1);
+        self.buf.ldrb_reg(15, 11, 14);
+        self.buf.cmp_imm(false, 15, u32::from(b'0'));
+        self.buf.b_cond(Cond::Ne, d_trim_done);
+        self.buf.sub_imm64(24, 24, 1);
+        self.buf.b(d_trim_lp);
+        self.buf.bind(d_trim_done);
+
+        // Format into out buffer [sp+64..112], x22 = cursor.
+        self.buf.add_imm64(21, 31, 64); // out base
+        self.buf.mov_reg(22, 21); // cursor
+        let fmt_no_sign = self.buf.new_label();
+        self.buf.cbz(true, 19, fmt_no_sign);
+        self.buf.movz(15, u16::from(b'-'), 0);
+        self.buf.strb_uoff(15, 22, 0);
+        self.buf.add_imm64(22, 22, 1);
+        self.buf.bind(fmt_no_sign);
+
+        let fmt_check_frac = self.buf.new_label();
+        let fmt_check_lead = self.buf.new_label();
+        let fmt_sci = self.buf.new_label();
+        let fmt_done = self.buf.new_label();
+
+        // Case 1: k <= n && n <= 21 -> digits[0..k], (n-k) '0's, ".0"
+        self.buf.cmp_reg(true, 24, 23);
+        self.buf.b_cond(Cond::Gt, fmt_check_frac);
+        self.buf.cmp_imm(true, 23, 21);
+        self.buf.b_cond(Cond::Gt, fmt_check_frac);
+        self.buf.movz(12, 0, 0);
+        let c1_d = self.buf.new_label();
+        let c1_z = self.buf.new_label();
+        let c1_zd = self.buf.new_label();
+        self.buf.bind(c1_d);
+        self.buf.cmp_reg(true, 12, 24);
+        self.buf.b_cond(Cond::Cs, c1_z);
+        self.buf.ldrb_reg(15, 11, 12);
+        self.buf.strb_uoff(15, 22, 0);
+        self.buf.add_imm64(22, 22, 1);
+        self.buf.add_imm64(12, 12, 1);
+        self.buf.b(c1_d);
+        self.buf.bind(c1_z);
+        self.buf.cmp_reg(true, 12, 23);
+        self.buf.b_cond(Cond::Ge, c1_zd);
+        self.buf.movz(15, u16::from(b'0'), 0);
+        self.buf.strb_uoff(15, 22, 0);
+        self.buf.add_imm64(22, 22, 1);
+        self.buf.add_imm64(12, 12, 1);
+        self.buf.b(c1_z);
+        self.buf.bind(c1_zd);
+        self.buf.movz(15, u16::from(b'.'), 0);
+        self.buf.strb_uoff(15, 22, 0);
+        self.buf.movz(15, u16::from(b'0'), 0);
+        self.buf.strb_uoff(15, 22, 1);
+        self.buf.add_imm64(22, 22, 2);
+        self.buf.b(fmt_done);
+
+        // Case 2: 0 < n && n <= 21 -> digits[0..n], '.', digits[n..k]
+        self.buf.bind(fmt_check_frac);
+        self.buf.cmp_imm(true, 23, 0);
+        self.buf.b_cond(Cond::Le, fmt_check_lead);
+        self.buf.cmp_imm(true, 23, 21);
+        self.buf.b_cond(Cond::Gt, fmt_sci);
+        self.buf.movz(12, 0, 0);
+        let c2_p1 = self.buf.new_label();
+        let c2_dot = self.buf.new_label();
+        let c2_p2 = self.buf.new_label();
+        self.buf.bind(c2_p1);
+        self.buf.cmp_reg(true, 12, 23);
+        self.buf.b_cond(Cond::Cs, c2_dot);
+        self.buf.ldrb_reg(15, 11, 12);
+        self.buf.strb_uoff(15, 22, 0);
+        self.buf.add_imm64(22, 22, 1);
+        self.buf.add_imm64(12, 12, 1);
+        self.buf.b(c2_p1);
+        self.buf.bind(c2_dot);
+        self.buf.movz(15, u16::from(b'.'), 0);
+        self.buf.strb_uoff(15, 22, 0);
+        self.buf.add_imm64(22, 22, 1);
+        self.buf.bind(c2_p2);
+        self.buf.cmp_reg(true, 12, 24);
+        self.buf.b_cond(Cond::Cs, fmt_done);
+        self.buf.ldrb_reg(15, 11, 12);
+        self.buf.strb_uoff(15, 22, 0);
+        self.buf.add_imm64(22, 22, 1);
+        self.buf.add_imm64(12, 12, 1);
+        self.buf.b(c2_p2);
+
+        // Case 3: -6 < n && n <= 0 -> "0.", (-n) '0's, digits[0..k]
+        self.buf.bind(fmt_check_lead);
+        self.buf.load_imm64(9, (-6i64) as u64);
+        self.buf.cmp_reg(true, 23, 9);
+        self.buf.b_cond(Cond::Le, fmt_sci);
+        self.buf.movz(15, u16::from(b'0'), 0);
+        self.buf.strb_uoff(15, 22, 0);
+        self.buf.movz(15, u16::from(b'.'), 0);
+        self.buf.strb_uoff(15, 22, 1);
+        self.buf.add_imm64(22, 22, 2);
+        self.buf.mov_reg(12, 23);
+        let c3_z = self.buf.new_label();
+        let c3_d = self.buf.new_label();
+        self.buf.bind(c3_z);
+        self.buf.cmp_imm(true, 12, 0);
+        self.buf.b_cond(Cond::Ge, c3_d);
+        self.buf.movz(15, u16::from(b'0'), 0);
+        self.buf.strb_uoff(15, 22, 0);
+        self.buf.add_imm64(22, 22, 1);
+        self.buf.add_imm64(12, 12, 1);
+        self.buf.b(c3_z);
+        self.buf.bind(c3_d);
+        self.buf.movz(12, 0, 0);
+        let c3_dlp = self.buf.new_label();
+        self.buf.bind(c3_dlp);
+        self.buf.cmp_reg(true, 12, 24);
+        self.buf.b_cond(Cond::Cs, fmt_done);
+        self.buf.ldrb_reg(15, 11, 12);
+        self.buf.strb_uoff(15, 22, 0);
+        self.buf.add_imm64(22, 22, 1);
+        self.buf.add_imm64(12, 12, 1);
+        self.buf.b(c3_dlp);
+
+        // Case 4: scientific `d[.ddd]e(+|-)exp` (unpadded exponent).
+        self.buf.bind(fmt_sci);
+        self.buf.movz(12, 0, 0);
+        self.buf.ldrb_reg(15, 11, 12);
+        self.buf.strb_uoff(15, 22, 0);
+        self.buf.add_imm64(22, 22, 1);
+        let sc_exp = self.buf.new_label();
+        self.buf.cmp_imm(true, 24, 1);
+        self.buf.b_cond(Cond::Ls, sc_exp);
+        self.buf.movz(15, u16::from(b'.'), 0);
+        self.buf.strb_uoff(15, 22, 0);
+        self.buf.add_imm64(22, 22, 1);
+        self.buf.movz(12, 1, 0);
+        let sc_dlp = self.buf.new_label();
+        self.buf.bind(sc_dlp);
+        self.buf.cmp_reg(true, 12, 24);
+        self.buf.b_cond(Cond::Cs, sc_exp);
+        self.buf.ldrb_reg(15, 11, 12);
+        self.buf.strb_uoff(15, 22, 0);
+        self.buf.add_imm64(22, 22, 1);
+        self.buf.add_imm64(12, 12, 1);
+        self.buf.b(sc_dlp);
+        self.buf.bind(sc_exp);
+        self.buf.movz(15, u16::from(b'e'), 0);
+        self.buf.strb_uoff(15, 22, 0);
+        self.buf.sub_imm64(23, 23, 1); // e = n - 1
+        let sc_pos = self.buf.new_label();
+        let sc_sign_done = self.buf.new_label();
+        self.buf.cmp_imm(true, 23, 0);
+        self.buf.b_cond(Cond::Ge, sc_pos);
+        self.buf.movz(15, u16::from(b'-'), 0);
+        self.buf.neg_reg(true, 23, 23);
+        self.buf.b(sc_sign_done);
+        self.buf.bind(sc_pos);
+        self.buf.movz(15, u16::from(b'+'), 0);
+        self.buf.bind(sc_sign_done);
+        self.buf.strb_uoff(15, 22, 1);
+        self.buf.add_imm64(22, 22, 2);
+        // Format unsigned `e` (0..=324) into [sp+0..8], then reverse into cursor.
+        self.buf.mov_sp_to_reg(9);
+        self.buf.movz(10, 0, 0);
+        let sc_e_lp = self.buf.new_label();
+        let sc_e_cp = self.buf.new_label();
+        self.buf.bind(sc_e_lp);
+        self.buf.udiv_reg(true, 11, 23, 13);
+        self.buf.msub_reg(true, 12, 11, 13, 23);
+        self.buf.add_imm(false, 12, 12, u32::from(b'0'));
+        self.buf.strb_reg(12, 9, 10);
+        self.buf.add_imm64(10, 10, 1);
+        self.buf.mov_reg(23, 11);
+        self.buf.cbnz(true, 23, sc_e_lp);
+        self.buf.bind(sc_e_cp);
+        self.buf.cbz(true, 10, fmt_done);
+        self.buf.sub_imm64(10, 10, 1);
+        self.buf.ldrb_reg(15, 9, 10);
+        self.buf.strb_uoff(15, 22, 0);
+        self.buf.add_imm64(22, 22, 1);
+        self.buf.b(sc_e_cp);
+
+        // Allocate final String `[u64 len, bytes..., 0]`.
+        self.buf.bind(fmt_done);
+        self.buf.sub_reg(true, 23, 22, 21); // len
+        self.buf.add_imm64(0, 23, 16);
+        self.buf.bl(self.alloc_helper);
+        self.buf.str_uoff64(23, 0, 0);
+        self.buf.add_imm64(10, 0, 8);
+        self.buf.movz(12, 0, 0);
+        let fc_lp = self.buf.new_label();
+        let fc_done = self.buf.new_label();
+        self.buf.bind(fc_lp);
+        self.buf.cmp_reg(true, 12, 23);
+        self.buf.b_cond(Cond::Cs, fc_done);
+        self.buf.ldrb_reg(15, 21, 12);
+        self.buf.strb_reg(15, 10, 12);
+        self.buf.add_imm64(12, 12, 1);
+        self.buf.b(fc_lp);
+        self.buf.bind(fc_done);
+        self.buf.movz(15, 0, 0);
+        self.buf.strb_reg(15, 10, 23);
+
+        self.buf.add_imm64(31, 31, 144);
+        self.buf.ldp_post(25, 26, 31, 16);
         self.buf.ldp_post(23, 24, 31, 16);
         self.buf.ldp_post(21, 22, 31, 16);
         self.buf.ldp_post(19, 20, 31, 16);
         self.buf.ldp_post(29, 30, 31, 16);
         self.buf.ret();
+
+        self.buf.bind(fts_zero);
+        self.buf.adr(0, zero_str);
+        self.buf.ret();
     }
 
-    fn emit_drop_field_action_from_reg(
-        &mut self,
-        base_reg: u32,
-        off: u32,
-        action: DropFieldAction,
-    ) {
-        match action {
-            DropFieldAction::List(ListDropMode::Plain) => {
-                self.buf.ldr_uoff64(9, base_reg, off);
-                self.buf.bl(self.drop_list_helper);
-            }
-            DropFieldAction::List(ListDropMode::BlockElem(c)) => {
-                self.buf.ldr_uoff64(9, base_reg, off);
-                self.buf.movz(17, c as u16, 0);
-                self.buf.bl(self.drop_list_block_helper);
-            }
-            DropFieldAction::List(ListDropMode::ListOfList(None)) => {
-                self.buf.ldr_uoff64(9, base_reg, off);
-                self.buf.movn(17, 0, 0);
-                self.buf.bl(self.drop_list_of_list_helper);
-            }
-            DropFieldAction::List(ListDropMode::ListOfList(Some(c))) => {
-                self.buf.ldr_uoff64(9, base_reg, off);
-                self.buf.movz(17, c as u16, 0);
-                self.buf.bl(self.drop_list_of_list_helper);
-            }
-            DropFieldAction::List(ListDropMode::DeepElem(elem_ty)) => {
-                let drop_lbl = self.deep_drop_labels[&elem_ty];
-                self.buf.ldr_uoff64(0, base_reg, off);
-                self.buf.adr(1, drop_lbl);
-                self.buf.bl(self.drop_list_fn_helper);
-            }
-            DropFieldAction::DeepType(child_ty) => {
-                let drop_lbl = self.deep_drop_labels[&child_ty];
-                self.buf.ldr_uoff64(0, base_reg, off);
-                self.buf.bl(drop_lbl);
-            }
-            DropFieldAction::Array(Some(elem_ty)) => {
-                let drop_lbl = self.deep_drop_labels[&elem_ty];
-                self.buf.ldr_uoff64(0, base_reg, off);
-                self.buf.adr(1, drop_lbl);
-                self.buf.bl(self.drop_array_fn_helper);
-            }
-            DropFieldAction::Array(None) => {
-                let f_skip = self.buf.new_label();
-                let f_dec = self.buf.new_label();
-                self.buf.ldr_uoff64(9, base_reg, off);
-                self.buf.cbz(true, 9, f_skip);
-                self.buf.ldur64(10, 9, -8);
-                self.buf.cmp_imm(true, 10, 0);
-                self.buf.b_cond(Cond::Le, f_skip);
-                self.buf.cmp_imm(true, 10, 1);
-                self.buf.b_cond(Cond::Ne, f_dec);
-                self.buf.bl(self.recycle_array_helper);
-                self.buf.b(f_skip);
-                self.buf.bind(f_dec);
-                self.buf.sub_imm64(10, 10, 1);
-                self.buf.stur64(10, 9, -8);
-                self.buf.bind(f_skip);
-            }
-            DropFieldAction::Block(c) => {
-                let f_skip = self.buf.new_label();
-                let f_dec = self.buf.new_label();
-                self.buf.ldr_uoff64(9, base_reg, off);
-                self.buf.cbz(true, 9, f_skip);
-                self.buf.ldur64(10, 9, -8);
-                self.buf.cmp_imm(true, 10, 0);
-                self.buf.b_cond(Cond::Le, f_skip);
-                self.buf.cmp_imm(true, 10, 1);
-                self.buf.b_cond(Cond::Ne, f_dec);
-                self.buf.cbz(true, 28, f_skip);
-                self.buf.ldr_uoff64(10, 28, (c * 8) as u32);
-                self.buf.str_uoff64(10, 9, 0);
-                self.buf.str_uoff64(9, 28, (c * 8) as u32);
-                self.buf.b(f_skip);
-                self.buf.bind(f_dec);
-                self.buf.sub_imm64(10, 10, 1);
-                self.buf.stur64(10, 9, -8);
-                self.buf.bind(f_skip);
-            }
+    /// Emits demand-driven string runtime helpers for M2-M4 operations.
+    /// Only the helpers reachable in the lowered module are emitted, and the ~9.8 KiB Unicode
+    /// 17.0.0 UAX #29 range tables are emitted only when `String.length`, `String.chars`, or
+    /// `String.split` is reachable.
+    ///
+    /// ABI & safety invariants:
+    /// - Preserves callee-saved `x19..=x26`, `x29`, `x30`; never touches `x18`, `x27`, or `x28`
+    ///   (except inside `_em_alloc` calls).
+    /// - Borrows all input strings (`[u64 byte_len, u8 bytes[0..byte_len], 0]`) without mutating
+    ///   or freeing them and without depending on NUL termination.
+    /// - Maintains 16-byte stack alignment across every call.
+    fn emit_string_helpers(&mut self, option_none: Label) {
+        let needs = self.string_needs;
+        let utf8_next_helper = self.buf.new_label();
+        let ucd_class_helper = self.buf.new_label();
+        let gcb_helper = self.buf.new_label();
+        let grapheme_end_helper = self.buf.new_label();
+        let str_from_slice_helper = self.buf.new_label();
+        let str_find_helper = self.buf.new_label();
+        let is_ws_helper = self.buf.new_label();
+
+        if needs.utf8_next() {
+            // _em_utf8_next(x0 = bytes_ptr, x1 = offset) -> (x0 = cp, x1 = byte_len)
+            // Leaf decoder for valid UTF-8; borrows `bytes_ptr`; clobbers `x0, x1, x9..=x12`.
+            self.buf.bind(utf8_next_helper);
+            self.buf.ldrb_reg(9, 0, 1); // b0
+            let u8_multi = self.buf.new_label();
+            self.buf.cmp_imm(false, 9, 0x80);
+            self.buf.b_cond(Cond::Cs, u8_multi);
+            self.buf.mov_reg(0, 9);
+            self.buf.movz(1, 1, 0);
+            self.buf.ret();
+
+            self.buf.bind(u8_multi);
+            let u8_3or4 = self.buf.new_label();
+            self.buf.cmp_imm(false, 9, 0xE0);
+            self.buf.b_cond(Cond::Cs, u8_3or4);
+            self.buf.add_imm64(10, 1, 1);
+            self.buf.ldrb_reg(10, 0, 10);
+            self.buf.movz(12, 0x1F, 0);
+            self.buf.and_reg(false, 9, 9, 12);
+            self.buf.lsl_imm32(9, 9, 6);
+            self.buf.movz(12, 0x3F, 0);
+            self.buf.and_reg(false, 10, 10, 12);
+            self.buf.orr_reg(false, 0, 9, 10);
+            self.buf.movz(1, 2, 0);
+            self.buf.ret();
+
+            self.buf.bind(u8_3or4);
+            let u8_4 = self.buf.new_label();
+            self.buf.cmp_imm(false, 9, 0xF0);
+            self.buf.b_cond(Cond::Cs, u8_4);
+            self.buf.add_imm64(10, 1, 1);
+            self.buf.ldrb_reg(10, 0, 10);
+            self.buf.add_imm64(11, 1, 2);
+            self.buf.ldrb_reg(11, 0, 11);
+            self.buf.movz(12, 0x0F, 0);
+            self.buf.and_reg(false, 9, 9, 12);
+            self.buf.lsl_imm32(9, 9, 12);
+            self.buf.movz(12, 0x3F, 0);
+            self.buf.and_reg(false, 10, 10, 12);
+            self.buf.lsl_imm32(10, 10, 6);
+            self.buf.orr_reg(false, 9, 9, 10);
+            self.buf.and_reg(false, 11, 11, 12);
+            self.buf.orr_reg(false, 0, 9, 11);
+            self.buf.movz(1, 3, 0);
+            self.buf.ret();
+
+            self.buf.bind(u8_4);
+            self.buf.movz(12, 0x07, 0);
+            self.buf.and_reg(false, 9, 9, 12);
+            self.buf.lsl_imm32(9, 9, 18);
+            self.buf.movz(12, 0x3F, 0);
+            self.buf.add_imm64(10, 1, 1);
+            self.buf.ldrb_reg(10, 0, 10);
+            self.buf.and_reg(false, 10, 10, 12);
+            self.buf.lsl_imm32(10, 10, 12);
+            self.buf.orr_reg(false, 9, 9, 10);
+            self.buf.add_imm64(10, 1, 2);
+            self.buf.ldrb_reg(10, 0, 10);
+            self.buf.and_reg(false, 10, 10, 12);
+            self.buf.lsl_imm32(10, 10, 6);
+            self.buf.orr_reg(false, 9, 9, 10);
+            self.buf.add_imm64(10, 1, 3);
+            self.buf.ldrb_reg(10, 0, 10);
+            self.buf.and_reg(false, 10, 10, 12);
+            self.buf.orr_reg(false, 0, 9, 10);
+            self.buf.movz(1, 4, 0);
+            self.buf.ret();
         }
-    }
 
-    fn emit_deep_drop_helpers(&mut self, needed: &[emela_core::TypeId]) {
-        for &ty in needed {
-            let lbl = self.deep_drop_labels[&ty];
-            let plan = self.deep_drop_plans[&ty].clone();
-            self.buf.bind(lbl);
-            let fast_ret = self.buf.new_label();
-            let dec_only = self.buf.new_label();
-            let recycle = self.buf.new_label();
-            let pop_ret = self.buf.new_label();
-            self.buf.cbz(true, 0, fast_ret);
-            self.buf.ldur64(9, 0, -8);
-            self.buf.cmp_imm(true, 9, 0);
-            self.buf.b_cond(Cond::Le, fast_ret);
-            self.buf.cmp_imm(true, 9, 1);
-            self.buf.b_cond(Cond::Ne, dec_only);
-
+        if needs.str_from_slice() {
+            // _em_str_from_slice(x0 = bytes_ptr, x1 = byte_len) -> x0 = new_str_ptr
+            // Copies `byte_len` bytes into a freshly allocated `[u64 len, bytes..., 0]` object.
+            self.buf.bind(str_from_slice_helper);
             self.buf.stp_pre(29, 30, 31, -16);
+            self.buf.mov_sp_to_reg(29);
+            self.buf.stp_pre(19, 20, 31, -16);
+            self.buf.mov_reg(19, 0); // src
+            self.buf.mov_reg(20, 1); // len
+            self.buf.add_imm64(0, 1, 16);
+            self.buf.bl(self.alloc_helper);
+            self.buf.str_uoff64(20, 0, 0);
+            self.buf.add_imm64(10, 0, 8); // dst cursor
+            self.buf.mov_reg(11, 19); // src cursor
+            self.buf.mov_reg(12, 20); // remaining
+            let sfs_w8 = self.buf.new_label();
+            let sfs_b1 = self.buf.new_label();
+            let sfs_done = self.buf.new_label();
+            self.buf.bind(sfs_w8);
+            self.buf.cmp_imm(true, 12, 8);
+            self.buf.b_cond(Cond::Lt, sfs_b1);
+            self.buf.ldr_uoff64(13, 11, 0);
+            self.buf.str_uoff64(13, 10, 0);
+            self.buf.add_imm64(11, 11, 8);
+            self.buf.add_imm64(10, 10, 8);
+            self.buf.sub_imm64(12, 12, 8);
+            self.buf.b(sfs_w8);
+            self.buf.bind(sfs_b1);
+            self.buf.movz(13, 0, 0);
+            let sfs_blp = self.buf.new_label();
+            self.buf.bind(sfs_blp);
+            self.buf.cmp_reg(true, 13, 12);
+            self.buf.b_cond(Cond::Ge, sfs_done);
+            self.buf.ldrb_reg(14, 11, 13);
+            self.buf.strb_reg(14, 10, 13);
+            self.buf.add_imm64(13, 13, 1);
+            self.buf.b(sfs_blp);
+            self.buf.bind(sfs_done);
+            self.buf.movz(14, 0, 0);
+            self.buf.strb_reg(14, 10, 12);
+            self.buf.ldp_post(19, 20, 31, 16);
+            self.buf.ldp_post(29, 30, 31, 16);
+            self.buf.ret();
+        }
+
+        if needs.grapheme_tables() {
+            debug_assert!(GCB_COUNT <= u16::MAX as usize);
+            debug_assert!(EXT_PICT_COUNT <= u16::MAX as usize);
+            debug_assert!(INCB_COUNT <= u16::MAX as usize);
+
+            let gcb_table = self.buf.add_rodata(gcb_table_bytes());
+            let ext_pict_table = self.buf.add_rodata(ext_pict_table_bytes());
+            let incb_table = self.buf.add_rodata(incb_table_bytes());
+
+            // _em_ucd_class(x0 = table_ptr, x1 = count, x2 = cp) -> x0 = cls
+            self.buf.bind(ucd_class_helper);
+            let ucd_zero = self.buf.new_label();
+            let ucd_loop = self.buf.new_label();
+            let ucd_done = self.buf.new_label();
+            self.buf.cbz(true, 1, ucd_zero);
+            self.buf.ldr_uoff64(9, 0, 0);
+            self.buf.uxtw(10, 9);
+            self.buf.cmp_reg(false, 2, 10);
+            self.buf.b_cond(Cond::Cc, ucd_zero);
+            self.buf.movz(9, 0, 0);
+            self.buf.mov_reg(10, 1);
+            self.buf.bind(ucd_loop);
+            self.buf.sub_reg(true, 11, 10, 9);
+            self.buf.cmp_imm(true, 11, 1);
+            self.buf.b_cond(Cond::Ls, ucd_done);
+            self.buf.lsr_imm64(11, 11, 1);
+            self.buf.add_reg(true, 11, 9, 11);
+            self.buf.ldr_reg_lsl3(12, 0, 11);
+            self.buf.uxtw(12, 12);
+            self.buf.cmp_reg(false, 12, 2);
+            self.buf.csel(true, 9, 11, 9, Cond::Ls);
+            self.buf.csel(true, 10, 10, 11, Cond::Ls);
+            self.buf.b(ucd_loop);
+            self.buf.bind(ucd_done);
+            self.buf.ldr_reg_lsl3(12, 0, 9);
+            self.buf.lsl_imm64(11, 12, 8);
+            self.buf.lsr_imm64(11, 11, 40);
+            self.buf.cmp_reg(false, 2, 11);
+            self.buf.b_cond(Cond::Hi, ucd_zero);
+            self.buf.lsr_imm64(0, 12, 56);
+            self.buf.ret();
+            self.buf.bind(ucd_zero);
+            self.buf.movz(0, 0, 0);
+            self.buf.ret();
+
+            // _em_gcb(x0 = cp) -> x0 = gcb_cls
+            self.buf.bind(gcb_helper);
+            let gcb_not_ascii = self.buf.new_label();
+            let gcb_ret_ctl = self.buf.new_label();
+            let gcb_lookup = self.buf.new_label();
+            self.buf.cmp_imm(false, 0, 0x80);
+            self.buf.b_cond(Cond::Cs, gcb_not_ascii);
+            let gcb_not_cr = self.buf.new_label();
+            self.buf.cmp_imm(false, 0, 0x0D);
+            self.buf.b_cond(Cond::Ne, gcb_not_cr);
+            self.buf.movz(0, u16::from(GCB_CR), 0);
+            self.buf.ret();
+            self.buf.bind(gcb_not_cr);
+            let gcb_not_lf = self.buf.new_label();
+            self.buf.cmp_imm(false, 0, 0x0A);
+            self.buf.b_cond(Cond::Ne, gcb_not_lf);
+            self.buf.movz(0, u16::from(GCB_LF), 0);
+            self.buf.ret();
+            self.buf.bind(gcb_not_lf);
+            self.buf.cmp_imm(false, 0, 0x20);
+            self.buf.b_cond(Cond::Cc, gcb_ret_ctl);
+            self.buf.cmp_imm(false, 0, 0x7F);
+            self.buf.b_cond(Cond::Eq, gcb_ret_ctl);
+            self.buf.movz(0, 0, 0);
+            self.buf.ret();
+            self.buf.bind(gcb_ret_ctl);
+            self.buf.movz(0, u16::from(GCB_CONTROL), 0);
+            self.buf.ret();
+            self.buf.bind(gcb_not_ascii);
+            self.buf.movz(9, 0xAC00, 0);
+            self.buf.cmp_reg(false, 0, 9);
+            self.buf.b_cond(Cond::Cc, gcb_lookup);
+            self.buf.movz(10, 0xD7A3, 0);
+            self.buf.cmp_reg(false, 0, 10);
+            self.buf.b_cond(Cond::Hi, gcb_lookup);
+            self.buf.sub_reg(false, 9, 0, 9);
+            self.buf.movz(10, 28, 0);
+            self.buf.udiv_reg(false, 11, 9, 10);
+            self.buf.msub_reg(false, 11, 11, 10, 9);
+            self.buf.movz(0, u16::from(GCB_LV), 0);
+            self.buf.movz(10, u16::from(GCB_LVT), 0);
+            self.buf.cmp_imm(false, 11, 0);
+            self.buf.csel(false, 0, 0, 10, Cond::Eq);
+            self.buf.ret();
+            self.buf.bind(gcb_lookup);
+            self.buf.mov_reg(2, 0);
+            self.buf.adr(0, gcb_table);
+            self.buf.movz(1, GCB_COUNT as u16, 0);
+            self.buf.b(ucd_class_helper);
+
+            // _em_grapheme_end(x0 = bytes_ptr, x1 = byte_len, x2 = start_off) -> x0 = end_off
+            self.buf.bind(grapheme_end_helper);
+            self.buf.stp_pre(29, 30, 31, -16);
+            self.buf.mov_sp_to_reg(29);
+            self.buf.stp_pre(19, 20, 31, -16);
+            self.buf.stp_pre(21, 22, 31, -16);
+            self.buf.stp_pre(23, 24, 31, -16);
+            self.buf.stp_pre(25, 26, 31, -16);
+            self.buf.sub_imm64(31, 31, 32);
+
+            self.buf.mov_reg(19, 0);
+            self.buf.mov_reg(20, 1);
+            self.buf.mov_reg(21, 2);
+            self.buf.mov_reg(0, 19);
+            self.buf.mov_reg(1, 21);
+            self.buf.bl(utf8_next_helper);
+            self.buf.mov_reg(26, 0);
+            self.buf.add_reg(true, 21, 21, 1);
+
+            let ge_init = self.buf.new_label();
+            let ge_ret_i = self.buf.new_label();
+            let ge_ret_n = self.buf.new_label();
+            let ge_epilogue = self.buf.new_label();
+            self.buf.cmp_imm(false, 26, 0x80);
+            self.buf.b_cond(Cond::Cs, ge_init);
+            self.buf.cmp_imm(false, 26, 0x0D);
+            self.buf.b_cond(Cond::Eq, ge_init);
+            self.buf.cmp_reg(true, 21, 20);
+            self.buf.b_cond(Cond::Cs, ge_ret_i);
+            self.buf.ldrb_reg(9, 19, 21);
+            self.buf.cmp_imm(false, 9, 0x80);
+            self.buf.b_cond(Cond::Cc, ge_ret_i);
+
+            self.buf.bind(ge_init);
+            self.buf.mov_reg(0, 26);
+            self.buf.bl(gcb_helper);
+            self.buf.mov_reg(22, 0);
+            self.buf.adr(0, ext_pict_table);
+            self.buf.movz(1, EXT_PICT_COUNT as u16, 0);
+            self.buf.mov_reg(2, 26);
+            self.buf.bl(ucd_class_helper);
+            self.buf.cmp_imm(false, 0, 0);
+            self.buf.cset(23, Cond::Ne);
+            self.buf
+                .cmp_imm(false, 22, u32::from(GCB_REGIONAL_INDICATOR));
+            self.buf.cset(24, Cond::Eq);
+            self.buf.adr(0, incb_table);
+            self.buf.movz(1, INCB_COUNT as u16, 0);
+            self.buf.mov_reg(2, 26);
+            self.buf.bl(ucd_class_helper);
+            self.buf.cmp_imm(false, 0, u32::from(INCB_CONSONANT));
+            self.buf.cset(25, Cond::Eq);
+
+            let ge_loop = self.buf.new_label();
+            let ge_keep = self.buf.new_label();
+            let ge_check_non_ctl = self.buf.new_label();
+            let ge_check_gb7 = self.buf.new_label();
+            let ge_check_gb8 = self.buf.new_label();
+            let ge_check_gb9 = self.buf.new_label();
+
+            self.buf.bind(ge_loop);
+            self.buf.cmp_reg(true, 21, 20);
+            self.buf.b_cond(Cond::Cs, ge_ret_n);
+            self.buf.mov_reg(0, 19);
+            self.buf.mov_reg(1, 21);
+            self.buf.bl(utf8_next_helper);
+            self.buf.mov_reg(26, 0);
+            self.buf.str_uoff64(1, 31, 0);
+            self.buf.mov_reg(0, 26);
+            self.buf.bl(gcb_helper);
+            self.buf.str_uoff64(0, 31, 8);
+            self.buf.adr(0, incb_table);
+            self.buf.movz(1, INCB_COUNT as u16, 0);
+            self.buf.mov_reg(2, 26);
+            self.buf.bl(ucd_class_helper);
+            self.buf.str_uoff64(0, 31, 16);
+            self.buf.adr(0, ext_pict_table);
+            self.buf.movz(1, EXT_PICT_COUNT as u16, 0);
+            self.buf.mov_reg(2, 26);
+            self.buf.bl(ucd_class_helper);
+            self.buf.ldr_uoff64(9, 31, 8);
+            self.buf.ldr_uoff64(10, 31, 16);
+
+            self.buf.cmp_imm(false, 22, u32::from(GCB_CR));
+            self.buf.b_cond(Cond::Ne, ge_check_non_ctl);
+            self.buf.cmp_imm(false, 9, u32::from(GCB_LF));
+            self.buf.b_cond(Cond::Eq, ge_keep);
+            self.buf.b(ge_ret_i);
+
+            self.buf.bind(ge_check_non_ctl);
+            self.buf.cmp_imm(false, 22, u32::from(GCB_CONTROL));
+            self.buf.b_cond(Cond::Eq, ge_ret_i);
+            self.buf.cmp_imm(false, 22, u32::from(GCB_LF));
+            self.buf.b_cond(Cond::Eq, ge_ret_i);
+            self.buf.cmp_imm(false, 9, u32::from(GCB_CONTROL));
+            self.buf.b_cond(Cond::Eq, ge_ret_i);
+            self.buf.cmp_imm(false, 9, u32::from(GCB_CR));
+            self.buf.b_cond(Cond::Eq, ge_ret_i);
+            self.buf.cmp_imm(false, 9, u32::from(GCB_LF));
+            self.buf.b_cond(Cond::Eq, ge_ret_i);
+
+            self.buf.cmp_imm(false, 22, u32::from(GCB_L));
+            self.buf.b_cond(Cond::Ne, ge_check_gb7);
+            self.buf.cmp_imm(false, 9, u32::from(GCB_L));
+            self.buf.b_cond(Cond::Eq, ge_keep);
+            self.buf.cmp_imm(false, 9, u32::from(GCB_V));
+            self.buf.b_cond(Cond::Eq, ge_keep);
+            self.buf.cmp_imm(false, 9, u32::from(GCB_LV));
+            self.buf.b_cond(Cond::Eq, ge_keep);
+            self.buf.cmp_imm(false, 9, u32::from(GCB_LVT));
+            self.buf.b_cond(Cond::Eq, ge_keep);
+
+            self.buf.bind(ge_check_gb7);
+            let ge_gb7_match = self.buf.new_label();
+            self.buf.cmp_imm(false, 22, u32::from(GCB_LV));
+            self.buf.b_cond(Cond::Eq, ge_gb7_match);
+            self.buf.cmp_imm(false, 22, u32::from(GCB_V));
+            self.buf.b_cond(Cond::Ne, ge_check_gb8);
+            self.buf.bind(ge_gb7_match);
+            self.buf.cmp_imm(false, 9, u32::from(GCB_V));
+            self.buf.b_cond(Cond::Eq, ge_keep);
+            self.buf.cmp_imm(false, 9, u32::from(GCB_T));
+            self.buf.b_cond(Cond::Eq, ge_keep);
+
+            self.buf.bind(ge_check_gb8);
+            let ge_gb8_match = self.buf.new_label();
+            self.buf.cmp_imm(false, 22, u32::from(GCB_LVT));
+            self.buf.b_cond(Cond::Eq, ge_gb8_match);
+            self.buf.cmp_imm(false, 22, u32::from(GCB_T));
+            self.buf.b_cond(Cond::Ne, ge_check_gb9);
+            self.buf.bind(ge_gb8_match);
+            self.buf.cmp_imm(false, 9, u32::from(GCB_T));
+            self.buf.b_cond(Cond::Eq, ge_keep);
+
+            self.buf.bind(ge_check_gb9);
+            self.buf.cmp_imm(false, 9, u32::from(GCB_EXTEND));
+            self.buf.b_cond(Cond::Eq, ge_keep);
+            self.buf.cmp_imm(false, 9, u32::from(GCB_ZWJ));
+            self.buf.b_cond(Cond::Eq, ge_keep);
+            self.buf.cmp_imm(false, 9, u32::from(GCB_SPACING_MARK));
+            self.buf.b_cond(Cond::Eq, ge_keep);
+            self.buf.cmp_imm(false, 22, u32::from(GCB_PREPEND));
+            self.buf.b_cond(Cond::Eq, ge_keep);
+
+            let ge_check_gb11 = self.buf.new_label();
+            self.buf.cmp_imm(false, 10, u32::from(INCB_CONSONANT));
+            self.buf.b_cond(Cond::Ne, ge_check_gb11);
+            self.buf.cmp_imm(false, 25, 2);
+            self.buf.b_cond(Cond::Eq, ge_keep);
+
+            self.buf.bind(ge_check_gb11);
+            let ge_check_gb12 = self.buf.new_label();
+            self.buf.cmp_imm(false, 23, 2);
+            self.buf.b_cond(Cond::Ne, ge_check_gb12);
+            self.buf.cbnz(false, 0, ge_keep);
+
+            self.buf.bind(ge_check_gb12);
+            self.buf
+                .cmp_imm(false, 22, u32::from(GCB_REGIONAL_INDICATOR));
+            self.buf.b_cond(Cond::Ne, ge_ret_i);
+            self.buf
+                .cmp_imm(false, 9, u32::from(GCB_REGIONAL_INDICATOR));
+            self.buf.b_cond(Cond::Ne, ge_ret_i);
+            self.buf.movz(11, 1, 0);
+            self.buf.and_reg(false, 11, 24, 11);
+            self.buf.cbnz(false, 11, ge_keep);
+            self.buf.b(ge_ret_i);
+
+            self.buf.bind(ge_keep);
+            let ge_ep_1 = self.buf.new_label();
+            let ge_ep_zero = self.buf.new_label();
+            let ge_ep_done = self.buf.new_label();
+            self.buf.cbnz(false, 0, ge_ep_1);
+            self.buf.cmp_imm(false, 23, 1);
+            self.buf.b_cond(Cond::Ne, ge_ep_zero);
+            self.buf.cmp_imm(false, 9, u32::from(GCB_EXTEND));
+            self.buf.b_cond(Cond::Eq, ge_ep_1);
+            self.buf.cmp_imm(false, 9, u32::from(GCB_ZWJ));
+            self.buf.b_cond(Cond::Ne, ge_ep_zero);
+            self.buf.movz(23, 2, 0);
+            self.buf.b(ge_ep_done);
+            self.buf.bind(ge_ep_1);
+            self.buf.movz(23, 1, 0);
+            self.buf.b(ge_ep_done);
+            self.buf.bind(ge_ep_zero);
+            self.buf.movz(23, 0, 0);
+            self.buf.bind(ge_ep_done);
+
+            let ge_ri_zero = self.buf.new_label();
+            let ge_ri_done = self.buf.new_label();
+            self.buf
+                .cmp_imm(false, 9, u32::from(GCB_REGIONAL_INDICATOR));
+            self.buf.b_cond(Cond::Ne, ge_ri_zero);
+            self.buf.add_imm(false, 24, 24, 1);
+            self.buf.and_u8_mask(24, 24);
+            self.buf.b(ge_ri_done);
+            self.buf.bind(ge_ri_zero);
+            self.buf.movz(24, 0, 0);
+            self.buf.bind(ge_ri_done);
+
+            let ge_ch_check_link = self.buf.new_label();
+            let ge_ch_check_ext = self.buf.new_label();
+            let ge_ch_zero = self.buf.new_label();
+            let ge_ch_done = self.buf.new_label();
+            self.buf.cmp_imm(false, 10, u32::from(INCB_CONSONANT));
+            self.buf.b_cond(Cond::Ne, ge_ch_check_link);
+            self.buf.movz(25, 1, 0);
+            self.buf.b(ge_ch_done);
+            self.buf.bind(ge_ch_check_link);
+            self.buf.cmp_imm(false, 25, 1);
+            self.buf.b_cond(Cond::Cc, ge_ch_zero);
+            self.buf.cmp_imm(false, 10, u32::from(INCB_LINKER));
+            self.buf.b_cond(Cond::Ne, ge_ch_check_ext);
+            self.buf.movz(25, 2, 0);
+            self.buf.b(ge_ch_done);
+            self.buf.bind(ge_ch_check_ext);
+            self.buf.cmp_imm(false, 10, u32::from(INCB_EXTEND));
+            self.buf.b_cond(Cond::Eq, ge_ch_done);
+            self.buf.bind(ge_ch_zero);
+            self.buf.movz(25, 0, 0);
+            self.buf.bind(ge_ch_done);
+
+            self.buf.mov_reg(22, 9);
+            self.buf.ldr_uoff64(11, 31, 0);
+            self.buf.add_reg(true, 21, 21, 11);
+            self.buf.b(ge_loop);
+
+            self.buf.bind(ge_ret_n);
+            self.buf.mov_reg(0, 20);
+            self.buf.b(ge_epilogue);
+            self.buf.bind(ge_ret_i);
+            self.buf.mov_reg(0, 21);
+            self.buf.bind(ge_epilogue);
+            self.buf.add_imm64(31, 31, 32);
+            self.buf.ldp_post(25, 26, 31, 16);
+            self.buf.ldp_post(23, 24, 31, 16);
+            self.buf.ldp_post(21, 22, 31, 16);
+            self.buf.ldp_post(19, 20, 31, 16);
+            self.buf.ldp_post(29, 30, 31, 16);
+            self.buf.ret();
+        }
+
+        if needs.string_length {
+            // _em_string_length(x0 = borrowed_str_ptr) -> x0 = grapheme_count
+            self.buf.bind(self.string_length_helper);
+            self.buf.stp_pre(29, 30, 31, -16);
+            self.buf.mov_sp_to_reg(29);
+            self.buf.stp_pre(19, 20, 31, -16);
+            self.buf.stp_pre(21, 22, 31, -16);
+            self.buf.add_imm64(19, 0, 8);
+            self.buf.ldr_uoff64(20, 0, 0);
+            self.buf.movz(21, 0, 0);
+            self.buf.movz(22, 0, 0);
+            let sl_loop = self.buf.new_label();
+            let sl_done = self.buf.new_label();
+            self.buf.bind(sl_loop);
+            self.buf.cmp_reg(true, 21, 20);
+            self.buf.b_cond(Cond::Cs, sl_done);
+            self.buf.mov_reg(0, 19);
+            self.buf.mov_reg(1, 20);
+            self.buf.mov_reg(2, 21);
+            self.buf.bl(grapheme_end_helper);
+            self.buf.mov_reg(21, 0);
+            self.buf.add_imm64(22, 22, 1);
+            self.buf.b(sl_loop);
+            self.buf.bind(sl_done);
+            self.buf.mov_reg(0, 22);
+            self.buf.ldp_post(21, 22, 31, 16);
+            self.buf.ldp_post(19, 20, 31, 16);
+            self.buf.ldp_post(29, 30, 31, 16);
+            self.buf.ret();
+        }
+
+        if needs.string_chars {
+            // _em_string_chars(x0 = borrowed_str_ptr) -> x0 = List[String]
+            self.buf.bind(self.string_chars_helper);
+            self.buf.stp_pre(29, 30, 31, -16);
+            self.buf.mov_sp_to_reg(29);
+            self.buf.stp_pre(19, 20, 31, -16);
+            self.buf.stp_pre(21, 22, 31, -16);
+            self.buf.stp_pre(23, 24, 31, -16);
+            self.buf.add_imm64(19, 0, 8); // bytes_ptr
+            self.buf.ldr_uoff64(20, 0, 0); // byte_len
+            self.buf.movz(21, 0, 0); // i = 0
+            self.buf.movz(22, 0, 0); // head = NULL
+            self.buf.movz(23, 0, 0); // tail = NULL
+            let sc_loop = self.buf.new_label();
+            let sc_done = self.buf.new_label();
+            let sc_first = self.buf.new_label();
+            let sc_linked = self.buf.new_label();
+            self.buf.bind(sc_loop);
+            self.buf.cmp_reg(true, 21, 20);
+            self.buf.b_cond(Cond::Cs, sc_done);
+            self.buf.mov_reg(0, 19);
+            self.buf.mov_reg(1, 20);
+            self.buf.mov_reg(2, 21);
+            self.buf.bl(grapheme_end_helper);
+            self.buf.mov_reg(24, 0); // end
+            self.buf.add_reg(true, 0, 19, 21);
+            self.buf.sub_reg(true, 1, 24, 21);
+            self.buf.mov_reg(21, 24); // advance i = end
+            self.buf.bl(str_from_slice_helper);
+            self.buf.mov_reg(24, 0); // seg
+            self.buf.movz(0, 16, 0);
+            self.buf.movz(1, 3, 0); // cons(String, List)
+            self.buf.bl(self.alloc_rc_helper);
+            self.buf.str_uoff64(24, 0, 0);
+            self.buf.movz(9, 0, 0);
+            self.buf.str_uoff64(9, 0, 8);
+            self.buf.cbz(true, 23, sc_first);
+            self.buf.str_uoff64(0, 23, 8);
+            self.buf.mov_reg(23, 0);
+            self.buf.b(sc_linked);
+            self.buf.bind(sc_first);
+            self.buf.mov_reg(22, 0);
+            self.buf.mov_reg(23, 0);
+            self.buf.bind(sc_linked);
+            self.buf.b(sc_loop);
+            self.buf.bind(sc_done);
+            self.buf.mov_reg(0, 22);
+            self.buf.ldp_post(23, 24, 31, 16);
+            self.buf.ldp_post(21, 22, 31, 16);
+            self.buf.ldp_post(19, 20, 31, 16);
+            self.buf.ldp_post(29, 30, 31, 16);
+            self.buf.ret();
+        }
+
+        if needs.str_find() {
+            // _em_str_find(x0 = s, x1 = sub, x2 = from) -> x0 = i64 offset or -1 (leaf)
+            // Clobbers `x0, x1, x2, x9..=x15`.
+            self.buf.bind(str_find_helper);
+            self.buf.ldr_uoff64(9, 0, 0); // n
+            self.buf.ldr_uoff64(10, 1, 0); // m
+            let sf_not_empty = self.buf.new_label();
+            let sf_not_found = self.buf.new_label();
+            self.buf.cbnz(true, 10, sf_not_empty);
+            self.buf.mov_reg(0, 2);
+            self.buf.ret();
+            self.buf.bind(sf_not_empty);
+            self.buf.cmp_reg(true, 10, 9);
+            self.buf.b_cond(Cond::Hi, sf_not_found);
+            self.buf.sub_reg(true, 11, 9, 10); // limit = n - m
+            self.buf.cmp_reg(true, 2, 11);
+            self.buf.b_cond(Cond::Hi, sf_not_found);
+            self.buf.add_imm64(12, 0, 8); // hay
+            self.buf.add_imm64(13, 1, 8); // needle
+            self.buf.movz(15, 0, 0);
+            self.buf.ldrb_reg(14, 13, 15); // needle[0]
+            let sf_outer = self.buf.new_label();
+            let sf_inner = self.buf.new_label();
+            let sf_next = self.buf.new_label();
+            let sf_found = self.buf.new_label();
+            self.buf.bind(sf_outer);
+            self.buf.cmp_reg(true, 2, 11);
+            self.buf.b_cond(Cond::Hi, sf_not_found);
+            self.buf.ldrb_reg(15, 12, 2);
+            self.buf.cmp_reg(false, 15, 14);
+            self.buf.b_cond(Cond::Ne, sf_next);
+            self.buf.movz(9, 1, 0); // j = 1
+            self.buf.bind(sf_inner);
+            self.buf.cmp_reg(true, 9, 10);
+            self.buf.b_cond(Cond::Cs, sf_found);
+            self.buf.add_reg(true, 15, 2, 9);
+            self.buf.ldrb_reg(15, 12, 15);
+            self.buf.ldrb_reg(0, 13, 9);
+            self.buf.cmp_reg(false, 15, 0);
+            self.buf.b_cond(Cond::Ne, sf_next);
+            self.buf.add_imm64(9, 9, 1);
+            self.buf.b(sf_inner);
+            self.buf.bind(sf_next);
+            self.buf.add_imm64(2, 2, 1);
+            self.buf.b(sf_outer);
+            self.buf.bind(sf_found);
+            self.buf.mov_reg(0, 2);
+            self.buf.ret();
+            self.buf.bind(sf_not_found);
+            self.buf.movn(0, 0, 0);
+            self.buf.ret();
+        }
+
+        if needs.contains {
+            // _em_string_contains(x0 = s, x1 = sub) -> x0 = 0|1
+            self.buf.bind(self.string_contains_helper);
+            self.buf.stp_pre(29, 30, 31, -16);
+            self.buf.movz(2, 0, 0);
+            self.buf.bl(str_find_helper);
+            self.buf.cmp_imm(true, 0, 0);
+            self.buf.cset(0, Cond::Ge);
+            self.buf.ldp_post(29, 30, 31, 16);
+            self.buf.ret();
+        }
+
+        if needs.starts_with {
+            // _em_string_starts_with(x0 = s, x1 = prefix) -> x0 = 0|1 (leaf)
+            self.buf.bind(self.string_starts_with_helper);
+            self.buf.ldr_uoff64(9, 0, 0); // n
+            self.buf.ldr_uoff64(10, 1, 0); // m
+            let sw_no = self.buf.new_label();
+            let sw_yes = self.buf.new_label();
+            let sw_loop = self.buf.new_label();
+            self.buf.cmp_reg(true, 10, 9);
+            self.buf.b_cond(Cond::Hi, sw_no);
+            self.buf.add_imm64(11, 0, 8);
+            self.buf.add_imm64(12, 1, 8);
+            self.buf.movz(13, 0, 0);
+            self.buf.bind(sw_loop);
+            self.buf.cmp_reg(true, 13, 10);
+            self.buf.b_cond(Cond::Cs, sw_yes);
+            self.buf.ldrb_reg(14, 11, 13);
+            self.buf.ldrb_reg(15, 12, 13);
+            self.buf.cmp_reg(false, 14, 15);
+            self.buf.b_cond(Cond::Ne, sw_no);
+            self.buf.add_imm64(13, 13, 1);
+            self.buf.b(sw_loop);
+            self.buf.bind(sw_yes);
+            self.buf.movz(0, 1, 0);
+            self.buf.ret();
+            self.buf.bind(sw_no);
+            self.buf.movz(0, 0, 0);
+            self.buf.ret();
+        }
+
+        if needs.ends_with {
+            // _em_string_ends_with(x0 = s, x1 = suffix) -> x0 = 0|1 (leaf)
+            self.buf.bind(self.string_ends_with_helper);
+            self.buf.ldr_uoff64(9, 0, 0); // n
+            self.buf.ldr_uoff64(10, 1, 0); // m
+            let ew_no = self.buf.new_label();
+            let ew_yes = self.buf.new_label();
+            let ew_loop = self.buf.new_label();
+            self.buf.cmp_reg(true, 10, 9);
+            self.buf.b_cond(Cond::Hi, ew_no);
+            self.buf.sub_reg(true, 11, 9, 10);
+            self.buf.add_reg(true, 11, 0, 11);
+            self.buf.add_imm64(11, 11, 8);
+            self.buf.add_imm64(12, 1, 8);
+            self.buf.movz(13, 0, 0);
+            self.buf.bind(ew_loop);
+            self.buf.cmp_reg(true, 13, 10);
+            self.buf.b_cond(Cond::Cs, ew_yes);
+            self.buf.ldrb_reg(14, 11, 13);
+            self.buf.ldrb_reg(15, 12, 13);
+            self.buf.cmp_reg(false, 14, 15);
+            self.buf.b_cond(Cond::Ne, ew_no);
+            self.buf.add_imm64(13, 13, 1);
+            self.buf.b(ew_loop);
+            self.buf.bind(ew_yes);
+            self.buf.movz(0, 1, 0);
+            self.buf.ret();
+            self.buf.bind(ew_no);
+            self.buf.movz(0, 0, 0);
+            self.buf.ret();
+        }
+
+        if needs.string_split {
+            // _em_string_split(x0 = s, x1 = sep) -> x0 = List[String]
+            self.buf.bind(self.string_split_helper);
+            self.buf.ldr_uoff64(9, 1, 0);
+            let sp_nonempty = self.buf.new_label();
+            self.buf.cbnz(true, 9, sp_nonempty);
+            self.buf.b(self.string_chars_helper);
+
+            self.buf.bind(sp_nonempty);
+            self.buf.stp_pre(29, 30, 31, -16);
+            self.buf.mov_sp_to_reg(29);
+            self.buf.stp_pre(19, 20, 31, -16);
+            self.buf.stp_pre(21, 22, 31, -16);
+            self.buf.stp_pre(23, 24, 31, -16);
+            self.buf.stp_pre(25, 26, 31, -16);
+            self.buf.mov_reg(19, 0); // s
+            self.buf.mov_reg(20, 1); // sep
+            self.buf.ldr_uoff64(21, 19, 0); // n
+            self.buf.ldr_uoff64(22, 20, 0); // m
+            self.buf.movz(23, 0, 0); // start
+            self.buf.movz(24, 0, 0); // head
+            self.buf.movz(25, 0, 0); // tail
+
+            let sp_loop = self.buf.new_label();
+            let sp_last = self.buf.new_label();
+            let sp_first = self.buf.new_label();
+            let sp_linked = self.buf.new_label();
+            let sp_last_first = self.buf.new_label();
+            let sp_done = self.buf.new_label();
+            self.buf.bind(sp_loop);
+            self.buf.mov_reg(0, 19);
+            self.buf.mov_reg(1, 20);
+            self.buf.mov_reg(2, 23);
+            self.buf.bl(str_find_helper);
+            self.buf.cmp_imm(true, 0, 0);
+            self.buf.b_cond(Cond::Lt, sp_last);
+            self.buf.mov_reg(26, 0); // at
+            self.buf.add_imm64(0, 19, 8);
+            self.buf.add_reg(true, 0, 0, 23);
+            self.buf.sub_reg(true, 1, 26, 23);
+            self.buf.add_reg(true, 23, 26, 22); // start = at + m
+            self.buf.bl(str_from_slice_helper);
+            self.buf.mov_reg(26, 0);
+            self.buf.movz(0, 16, 0);
+            self.buf.movz(1, 3, 0); // cons(String, List)
+            self.buf.bl(self.alloc_rc_helper);
+            self.buf.str_uoff64(26, 0, 0);
+            self.buf.movz(9, 0, 0);
+            self.buf.str_uoff64(9, 0, 8);
+            self.buf.cbz(true, 25, sp_first);
+            self.buf.str_uoff64(0, 25, 8);
+            self.buf.mov_reg(25, 0);
+            self.buf.b(sp_linked);
+            self.buf.bind(sp_first);
+            self.buf.mov_reg(24, 0);
+            self.buf.mov_reg(25, 0);
+            self.buf.bind(sp_linked);
+            self.buf.b(sp_loop);
+
+            self.buf.bind(sp_last);
+            self.buf.add_imm64(0, 19, 8);
+            self.buf.add_reg(true, 0, 0, 23);
+            self.buf.sub_reg(true, 1, 21, 23);
+            self.buf.bl(str_from_slice_helper);
+            self.buf.mov_reg(26, 0);
+            self.buf.movz(0, 16, 0);
+            self.buf.movz(1, 3, 0); // cons(String, List)
+            self.buf.bl(self.alloc_rc_helper);
+            self.buf.str_uoff64(26, 0, 0);
+            self.buf.movz(9, 0, 0);
+            self.buf.str_uoff64(9, 0, 8);
+            self.buf.cbz(true, 25, sp_last_first);
+            self.buf.str_uoff64(0, 25, 8);
+            self.buf.b(sp_done);
+            self.buf.bind(sp_last_first);
+            self.buf.mov_reg(24, 0);
+            self.buf.bind(sp_done);
+            self.buf.mov_reg(0, 24);
+            self.buf.ldp_post(25, 26, 31, 16);
+            self.buf.ldp_post(23, 24, 31, 16);
+            self.buf.ldp_post(21, 22, 31, 16);
+            self.buf.ldp_post(19, 20, 31, 16);
+            self.buf.ldp_post(29, 30, 31, 16);
+            self.buf.ret();
+        }
+
+        if needs.string_trim {
+            // _em_is_white_space(x0 = cp) -> x0 = 0|1 (leaf; exact 25 Unicode White_Space scalars)
+            self.buf.bind(is_ws_helper);
+            let ws_yes = self.buf.new_label();
+            let ws_no = self.buf.new_label();
+            let ws_not_ascii = self.buf.new_label();
+            let ws_not_2000 = self.buf.new_label();
+            self.buf.cmp_imm(false, 0, 0x20);
+            self.buf.b_cond(Cond::Eq, ws_yes);
+            self.buf.cmp_imm(false, 0, 0x09);
+            self.buf.b_cond(Cond::Cc, ws_no);
+            self.buf.cmp_imm(false, 0, 0x0D);
+            self.buf.b_cond(Cond::Ls, ws_yes);
+            self.buf.cmp_imm(false, 0, 0x80);
+            self.buf.b_cond(Cond::Cs, ws_not_ascii);
+            self.buf.b(ws_no);
+            self.buf.bind(ws_not_ascii);
+            self.buf.cmp_imm(false, 0, 0x85);
+            self.buf.b_cond(Cond::Eq, ws_yes);
+            self.buf.cmp_imm(false, 0, 0xA0);
+            self.buf.b_cond(Cond::Eq, ws_yes);
+            self.buf.movz(9, 0x1680, 0);
+            self.buf.cmp_reg(false, 0, 9);
+            self.buf.b_cond(Cond::Eq, ws_yes);
+            self.buf.movz(9, 0x2000, 0);
+            self.buf.cmp_reg(false, 0, 9);
+            self.buf.b_cond(Cond::Cc, ws_no);
+            self.buf.movz(9, 0x200A, 0);
+            self.buf.cmp_reg(false, 0, 9);
+            self.buf.b_cond(Cond::Ls, ws_yes);
+            self.buf.bind(ws_not_2000);
+            let _ = ws_not_2000;
+            for ws_cp in [0x2028u16, 0x2029, 0x202F, 0x205F, 0x3000] {
+                self.buf.movz(9, ws_cp, 0);
+                self.buf.cmp_reg(false, 0, 9);
+                self.buf.b_cond(Cond::Eq, ws_yes);
+            }
+            self.buf.bind(ws_no);
+            self.buf.movz(0, 0, 0);
+            self.buf.ret();
+            self.buf.bind(ws_yes);
+            self.buf.movz(0, 1, 0);
+            self.buf.ret();
+
+            // _em_string_trim(x0 = borrowed_str_ptr) -> x0 = String
+            self.buf.bind(self.string_trim_helper);
+            self.buf.stp_pre(29, 30, 31, -16);
+            self.buf.mov_sp_to_reg(29);
+            self.buf.stp_pre(19, 20, 31, -16);
+            self.buf.stp_pre(21, 22, 31, -16);
+            self.buf.stp_pre(23, 24, 31, -16);
+            self.buf.mov_reg(19, 0); // s
+            self.buf.add_imm64(20, 19, 8); // bytes
+            self.buf.ldr_uoff64(21, 19, 0); // n
+            self.buf.movz(22, 0, 0); // start
+            self.buf.mov_reg(23, 21); // end
+
+            let tr_fwd = self.buf.new_label();
+            let tr_bwd = self.buf.new_label();
+            let tr_bwd_seek = self.buf.new_label();
+            let tr_bwd_dec = self.buf.new_label();
+            let tr_slice = self.buf.new_label();
+            let tr_done = self.buf.new_label();
+
+            self.buf.bind(tr_fwd);
+            self.buf.cmp_reg(true, 22, 23);
+            self.buf.b_cond(Cond::Cs, tr_bwd);
+            self.buf.mov_reg(0, 20);
+            self.buf.mov_reg(1, 22);
+            self.buf.bl(utf8_next_helper);
+            self.buf.mov_reg(24, 1); // len
+            self.buf.bl(is_ws_helper);
+            self.buf.cbz(false, 0, tr_bwd);
+            self.buf.add_reg(true, 22, 22, 24);
+            self.buf.b(tr_fwd);
+
+            self.buf.bind(tr_bwd);
+            self.buf.cmp_reg(true, 23, 22);
+            self.buf.b_cond(Cond::Ls, tr_slice);
+            self.buf.sub_imm64(24, 23, 1);
+            self.buf.bind(tr_bwd_seek);
+            self.buf.cmp_reg(true, 24, 22);
+            self.buf.b_cond(Cond::Ls, tr_bwd_dec);
+            self.buf.ldrb_reg(9, 20, 24);
+            self.buf.movz(10, 0xC0, 0);
+            self.buf.and_reg(false, 9, 9, 10);
+            self.buf.cmp_imm(false, 9, 0x80);
+            self.buf.b_cond(Cond::Ne, tr_bwd_dec);
+            self.buf.sub_imm64(24, 24, 1);
+            self.buf.b(tr_bwd_seek);
+            self.buf.bind(tr_bwd_dec);
+            self.buf.mov_reg(0, 20);
+            self.buf.mov_reg(1, 24);
+            self.buf.bl(utf8_next_helper);
+            self.buf.bl(is_ws_helper);
+            self.buf.cbz(false, 0, tr_slice);
+            self.buf.mov_reg(23, 24);
+            self.buf.b(tr_bwd);
+
+            self.buf.bind(tr_slice);
+            let tr_alloc = self.buf.new_label();
+            self.buf.cbnz(true, 22, tr_alloc);
+            self.buf.cmp_reg(true, 23, 21);
+            self.buf.b_cond(Cond::Ne, tr_alloc);
+            self.buf.mov_reg(0, 19);
+            self.emit_inline_dup(0);
+            self.buf.b(tr_done);
+            self.buf.bind(tr_alloc);
+            self.buf.add_reg(true, 0, 20, 22);
+            self.buf.sub_reg(true, 1, 23, 22);
+            self.buf.bl(str_from_slice_helper);
+            self.buf.bind(tr_done);
+            self.buf.ldp_post(23, 24, 31, 16);
+            self.buf.ldp_post(21, 22, 31, 16);
+            self.buf.ldp_post(19, 20, 31, 16);
+            self.buf.ldp_post(29, 30, 31, 16);
+            self.buf.ret();
+        }
+
+        if needs.ascii_case {
+            // _em_ascii_case(x0 = s, x1 = lo, x2 = hi) -> x0 = String
+            self.buf.bind(self.ascii_case_helper);
+            self.buf.stp_pre(29, 30, 31, -16);
+            self.buf.mov_sp_to_reg(29);
+            self.buf.stp_pre(19, 20, 31, -16);
+            self.buf.stp_pre(21, 22, 31, -16);
+            self.buf.mov_reg(19, 0);
+            self.buf.ldr_uoff64(20, 19, 0);
+            self.buf.mov_reg(21, 1);
+            self.buf.mov_reg(22, 2);
+            self.buf.add_imm64(0, 20, 16);
+            self.buf.bl(self.alloc_helper);
+            self.buf.str_uoff64(20, 0, 0);
+            self.buf.add_imm64(9, 19, 8);
+            self.buf.add_imm64(10, 0, 8);
+            self.buf.movz(11, 0, 0);
+            self.buf.movz(14, 0x20, 0);
+            let ac_loop = self.buf.new_label();
+            let ac_done = self.buf.new_label();
+            let ac_store = self.buf.new_label();
+            self.buf.bind(ac_loop);
+            self.buf.cmp_reg(true, 11, 20);
+            self.buf.b_cond(Cond::Cs, ac_done);
+            self.buf.ldrb_reg(12, 9, 11);
+            self.buf.cmp_reg(false, 12, 21);
+            self.buf.b_cond(Cond::Cc, ac_store);
+            self.buf.cmp_reg(false, 12, 22);
+            self.buf.b_cond(Cond::Hi, ac_store);
+            self.buf.eor_reg(false, 12, 12, 14);
+            self.buf.bind(ac_store);
+            self.buf.strb_reg(12, 10, 11);
+            self.buf.add_imm64(11, 11, 1);
+            self.buf.b(ac_loop);
+            self.buf.bind(ac_done);
+            self.buf.movz(12, 0, 0);
+            self.buf.strb_reg(12, 10, 20);
+            self.buf.ldp_post(21, 22, 31, 16);
+            self.buf.ldp_post(19, 20, 31, 16);
+            self.buf.ldp_post(29, 30, 31, 16);
+            self.buf.ret();
+        }
+
+        if needs.code_points {
+            // _em_string_code_points(x0 = borrowed_str_ptr) -> x0 = List[Int]
+            self.buf.bind(self.string_code_points_helper);
+            self.buf.stp_pre(29, 30, 31, -16);
+            self.buf.mov_sp_to_reg(29);
+            self.buf.stp_pre(19, 20, 31, -16);
+            self.buf.stp_pre(21, 22, 31, -16);
+            self.buf.stp_pre(23, 24, 31, -16);
+            self.buf.add_imm64(19, 0, 8);
+            self.buf.ldr_uoff64(20, 0, 0);
+            self.buf.movz(21, 0, 0);
+            self.buf.movz(22, 0, 0);
+            self.buf.movz(23, 0, 0);
+            let cp_loop = self.buf.new_label();
+            let cp_first = self.buf.new_label();
+            let cp_linked = self.buf.new_label();
+            let cp_done = self.buf.new_label();
+            self.buf.bind(cp_loop);
+            self.buf.cmp_reg(true, 21, 20);
+            self.buf.b_cond(Cond::Cs, cp_done);
+            self.buf.mov_reg(0, 19);
+            self.buf.mov_reg(1, 21);
+            self.buf.bl(utf8_next_helper);
+            self.buf.mov_reg(24, 0);
+            self.buf.add_reg(true, 21, 21, 1);
+            self.buf.movz(0, 16, 0);
+            self.buf.movz(1, 2, 0); // cons(Int, List)
+            self.buf.bl(self.alloc_rc_helper);
+            self.buf.str_uoff64(24, 0, 0);
+            self.buf.movz(9, 0, 0);
+            self.buf.str_uoff64(9, 0, 8);
+            self.buf.cbz(true, 23, cp_first);
+            self.buf.str_uoff64(0, 23, 8);
+            self.buf.mov_reg(23, 0);
+            self.buf.b(cp_linked);
+            self.buf.bind(cp_first);
+            self.buf.mov_reg(22, 0);
+            self.buf.mov_reg(23, 0);
+            self.buf.bind(cp_linked);
+            self.buf.b(cp_loop);
+            self.buf.bind(cp_done);
+            self.buf.mov_reg(0, 22);
+            self.buf.ldp_post(23, 24, 31, 16);
+            self.buf.ldp_post(21, 22, 31, 16);
+            self.buf.ldp_post(19, 20, 31, 16);
+            self.buf.ldp_post(29, 30, 31, 16);
+            self.buf.ret();
+        }
+
+        if needs.from_code_point {
+            // _em_string_from_code_point(x0 = cp_i32) -> x0 = Option[String]
+            self.buf.bind(self.string_from_code_point_helper);
+            self.buf.uxtw(0, 0);
+            let fcp_none = self.buf.new_label();
+            let fcp_ok = self.buf.new_label();
+            self.buf.load_imm64(9, 0x10_FFFF);
+            self.buf.cmp_reg(false, 0, 9);
+            self.buf.b_cond(Cond::Hi, fcp_none);
+            self.buf.movz(9, 0xD800, 0);
+            self.buf.cmp_reg(false, 0, 9);
+            self.buf.b_cond(Cond::Cc, fcp_ok);
+            self.buf.movz(9, 0xDFFF, 0);
+            self.buf.cmp_reg(false, 0, 9);
+            self.buf.b_cond(Cond::Ls, fcp_none);
+
+            self.buf.bind(fcp_ok);
+            self.buf.stp_pre(29, 30, 31, -16);
+            self.buf.mov_sp_to_reg(29);
             self.buf.stp_pre(19, 20, 31, -16);
             self.buf.mov_reg(19, 0);
+            self.buf.movz(0, 16, 0);
+            self.buf.bl(self.alloc_helper);
+            self.buf.mov_reg(20, 0); // str_obj
 
-            let non_empty: Vec<(usize, Vec<(u32, DropFieldAction)>)> = plan
-                .variants
-                .iter()
-                .enumerate()
-                .filter(|(_, fs)| !fs.is_empty())
-                .map(|(i, fs)| (i, fs.clone()))
-                .collect();
+            let fcp_2 = self.buf.new_label();
+            let fcp_3 = self.buf.new_label();
+            let fcp_4 = self.buf.new_label();
+            let fcp_wrap = self.buf.new_label();
 
-            // Helper to emit a variant's fields with O(1)-stack self-tail-recursion when the
-            // last RC field is `DropFieldAction::DeepType(ty)` (prevents stack overflow on
-            // arbitrarily deep user-defined linked lists / right-spine trees!).
-            let emit_variant_fields = |this: &mut Self,
-                                       fs: &[(u32, DropFieldAction)],
-                                       recycle_lbl: Label,
-                                       tail_lbl: Label| {
-                if let Some(&(tail_off, DropFieldAction::DeepType(t))) = fs.last()
-                    && t == ty
-                {
-                    for &(off, act) in &fs[..fs.len() - 1] {
-                        this.emit_drop_field_action_from_reg(19, off, act);
-                    }
-                    this.buf.ldr_uoff64(0, 19, tail_off); // next self-recursive child
-                    // Recycle current node `x19` onto `plan.class`, then tail-jump to `lbl`!
-                    let skip_push = this.buf.new_label();
-                    this.buf.cbz(true, 28, skip_push);
-                    this.buf.ldr_uoff64(9, 28, (plan.class * 8) as u32);
-                    this.buf.str_uoff64(9, 19, 0);
-                    this.buf.str_uoff64(19, 28, (plan.class * 8) as u32);
-                    this.buf.bind(skip_push);
-                    this.buf.ldp_post(19, 20, 31, 16);
-                    this.buf.ldp_post(29, 30, 31, 16);
-                    this.buf.b(tail_lbl);
-                } else {
-                    for &(off, act) in fs {
-                        this.emit_drop_field_action_from_reg(19, off, act);
-                    }
-                    this.buf.b(recycle_lbl);
-                }
-            };
+            self.buf.cmp_imm(false, 19, 0x80);
+            self.buf.b_cond(Cond::Cs, fcp_2);
+            self.buf.movz(9, 1, 0);
+            self.buf.str_uoff64(9, 20, 0);
+            self.buf.strb_uoff(19, 20, 8);
+            self.buf.movz(9, 0, 0);
+            self.buf.strb_uoff(9, 20, 9);
+            self.buf.b(fcp_wrap);
 
-            if plan.is_enum && plan.variants.len() > 1 {
-                if !non_empty.is_empty() {
-                    self.buf.ldr_uoff64(9, 19, 0); // tag
-                    let var_lbls: Vec<(Label, Vec<(u32, DropFieldAction)>)> = non_empty
-                        .into_iter()
-                        .map(|(v_idx, fs)| {
-                            let vl = self.buf.new_label();
-                            if v_idx <= 4095 {
-                                self.buf.cmp_imm(true, 9, v_idx as u32);
-                            } else {
-                                self.buf.load_imm64(10, v_idx as u64);
-                                self.buf.cmp_reg(true, 9, 10);
-                            }
-                            self.buf.b_cond(Cond::Eq, vl);
-                            (vl, fs)
-                        })
-                        .collect();
-                    self.buf.b(recycle);
-                    for (vl, fs) in var_lbls {
-                        self.buf.bind(vl);
-                        emit_variant_fields(self, &fs, recycle, lbl);
-                    }
-                }
-            } else if let Some((_, fs)) = non_empty.first() {
-                emit_variant_fields(self, fs, recycle, lbl);
-            }
+            self.buf.bind(fcp_2);
+            self.buf.cmp_imm(false, 19, 0x800);
+            self.buf.b_cond(Cond::Cs, fcp_3);
+            self.buf.movz(9, 2, 0);
+            self.buf.str_uoff64(9, 20, 0);
+            self.buf.lsr_imm64(9, 19, 6);
+            self.buf.movz(10, 0xC0, 0);
+            self.buf.orr_reg(false, 9, 9, 10);
+            self.buf.strb_uoff(9, 20, 8);
+            self.buf.movz(10, 0x3F, 0);
+            self.buf.and_reg(false, 9, 19, 10);
+            self.buf.movz(10, 0x80, 0);
+            self.buf.orr_reg(false, 9, 9, 10);
+            self.buf.strb_uoff(9, 20, 9);
+            self.buf.movz(9, 0, 0);
+            self.buf.strb_uoff(9, 20, 10);
+            self.buf.b(fcp_wrap);
 
-            self.buf.bind(recycle);
-            self.buf.cbz(true, 28, pop_ret);
-            self.buf.ldr_uoff64(9, 28, (plan.class * 8) as u32);
-            self.buf.str_uoff64(9, 19, 0);
-            self.buf.str_uoff64(19, 28, (plan.class * 8) as u32);
-            self.buf.bind(pop_ret);
+            self.buf.bind(fcp_3);
+            self.buf.movz(9, 0xFFFF, 0);
+            self.buf.cmp_reg(false, 19, 9);
+            self.buf.b_cond(Cond::Hi, fcp_4);
+            self.buf.movz(9, 3, 0);
+            self.buf.str_uoff64(9, 20, 0);
+            self.buf.movz(11, 0x3F, 0);
+            self.buf.movz(12, 0x80, 0);
+            self.buf.lsr_imm64(9, 19, 12);
+            self.buf.movz(10, 0xE0, 0);
+            self.buf.orr_reg(false, 9, 9, 10);
+            self.buf.strb_uoff(9, 20, 8);
+            self.buf.lsr_imm64(9, 19, 6);
+            self.buf.and_reg(false, 9, 9, 11);
+            self.buf.orr_reg(false, 9, 9, 12);
+            self.buf.strb_uoff(9, 20, 9);
+            self.buf.and_reg(false, 9, 19, 11);
+            self.buf.orr_reg(false, 9, 9, 12);
+            self.buf.strb_uoff(9, 20, 10);
+            self.buf.movz(9, 0, 0);
+            self.buf.strb_uoff(9, 20, 11);
+            self.buf.b(fcp_wrap);
+
+            self.buf.bind(fcp_4);
+            self.buf.movz(9, 4, 0);
+            self.buf.str_uoff64(9, 20, 0);
+            self.buf.movz(11, 0x3F, 0);
+            self.buf.movz(12, 0x80, 0);
+            self.buf.lsr_imm64(9, 19, 18);
+            self.buf.movz(10, 0xF0, 0);
+            self.buf.orr_reg(false, 9, 9, 10);
+            self.buf.strb_uoff(9, 20, 8);
+            self.buf.lsr_imm64(9, 19, 12);
+            self.buf.and_reg(false, 9, 9, 11);
+            self.buf.orr_reg(false, 9, 9, 12);
+            self.buf.strb_uoff(9, 20, 9);
+            self.buf.lsr_imm64(9, 19, 6);
+            self.buf.and_reg(false, 9, 9, 11);
+            self.buf.orr_reg(false, 9, 9, 12);
+            self.buf.strb_uoff(9, 20, 10);
+            self.buf.and_reg(false, 9, 19, 11);
+            self.buf.orr_reg(false, 9, 9, 12);
+            self.buf.strb_uoff(9, 20, 11);
+            self.buf.movz(9, 0, 0);
+            self.buf.strb_uoff(9, 20, 12);
+
+            self.buf.bind(fcp_wrap);
+            self.buf.movz(0, 16, 0);
+            self.buf.movz(1, 2, 0); // Option::Some(String)
+            self.buf.bl(self.alloc_rc_helper);
+            self.buf.movz(9, 0, 0); // Option::Some tag = 0
+            self.buf.str_uoff64(9, 0, 0);
+            self.buf.str_uoff64(20, 0, 8);
             self.buf.ldp_post(19, 20, 31, 16);
             self.buf.ldp_post(29, 30, 31, 16);
             self.buf.ret();
 
-            self.buf.bind(dec_only);
-            self.buf.sub_imm64(9, 9, 1);
-            self.buf.stur64(9, 0, -8);
-            self.buf.bind(fast_ret);
+            self.buf.bind(fcp_none);
+            self.buf.adr(0, option_none);
+            self.buf.ret();
+        }
+
+        if needs.str_cmp {
+            // _em_str_eq(x0 = a, x1 = b) -> x0 = 0|1 (leaf)
+            self.buf.bind(self.str_eq_helper);
+            let eq_yes = self.buf.new_label();
+            let eq_no = self.buf.new_label();
+            let eq_loop = self.buf.new_label();
+            self.buf.cmp_reg(true, 0, 1);
+            self.buf.b_cond(Cond::Eq, eq_yes);
+            self.buf.ldr_uoff64(9, 0, 0);
+            self.buf.ldr_uoff64(10, 1, 0);
+            self.buf.cmp_reg(true, 9, 10);
+            self.buf.b_cond(Cond::Ne, eq_no);
+            self.buf.add_imm64(11, 0, 8);
+            self.buf.add_imm64(12, 1, 8);
+            self.buf.movz(13, 0, 0);
+            self.buf.bind(eq_loop);
+            self.buf.cmp_reg(true, 13, 9);
+            self.buf.b_cond(Cond::Cs, eq_yes);
+            self.buf.ldrb_reg(14, 11, 13);
+            self.buf.ldrb_reg(15, 12, 13);
+            self.buf.cmp_reg(false, 14, 15);
+            self.buf.b_cond(Cond::Ne, eq_no);
+            self.buf.add_imm64(13, 13, 1);
+            self.buf.b(eq_loop);
+            self.buf.bind(eq_yes);
+            self.buf.movz(0, 1, 0);
+            self.buf.ret();
+            self.buf.bind(eq_no);
+            self.buf.movz(0, 0, 0);
+            self.buf.ret();
+
+            // _em_str_cmp(x0 = a, x1 = b) -> x0 = i64 (-1|0|1) (leaf; unsigned UTF-8 byte order)
+            self.buf.bind(self.str_cmp_helper);
+            let cmp_loop = self.buf.new_label();
+            let cmp_tail = self.buf.new_label();
+            let cmp_lt = self.buf.new_label();
+            let cmp_gt = self.buf.new_label();
+            self.buf.ldr_uoff64(9, 0, 0); // na
+            self.buf.ldr_uoff64(10, 1, 0); // nb
+            self.buf.cmp_reg(true, 9, 10);
+            self.buf.csel(true, 11, 9, 10, Cond::Cc); // min(na, nb)
+            self.buf.add_imm64(12, 0, 8);
+            self.buf.add_imm64(13, 1, 8);
+            self.buf.movz(14, 0, 0);
+            self.buf.bind(cmp_loop);
+            self.buf.cmp_reg(true, 14, 11);
+            self.buf.b_cond(Cond::Cs, cmp_tail);
+            self.buf.ldrb_reg(15, 12, 14);
+            self.buf.ldrb_reg(0, 13, 14);
+            self.buf.cmp_reg(false, 15, 0);
+            self.buf.b_cond(Cond::Cc, cmp_lt);
+            self.buf.b_cond(Cond::Hi, cmp_gt);
+            self.buf.add_imm64(14, 14, 1);
+            self.buf.b(cmp_loop);
+            self.buf.bind(cmp_tail);
+            self.buf.cmp_reg(true, 9, 10);
+            self.buf.b_cond(Cond::Cc, cmp_lt);
+            self.buf.b_cond(Cond::Hi, cmp_gt);
+            self.buf.movz(0, 0, 0);
+            self.buf.ret();
+            self.buf.bind(cmp_lt);
+            self.buf.movn(0, 0, 0);
+            self.buf.ret();
+            self.buf.bind(cmp_gt);
+            self.buf.movz(0, 1, 0);
+            self.buf.ret();
+        }
+
+        if needs.show_string {
+            // _em_show_string(x0 = borrowed_str_ptr) -> x0 = quoted/escaped String
+            // Matches `em_show_string` (`emela_runtime.c`): escapes `"`, `\`, `#{`, `\n`, `\t`,
+            // `\r`, and control bytes `< 0x20 || == 0x7F` as lowercase `\u{x}`.
+            self.buf.bind(self.show_string_helper);
+            self.buf.stp_pre(29, 30, 31, -16);
+            self.buf.mov_sp_to_reg(29);
+            self.buf.stp_pre(19, 20, 31, -16);
+            self.buf.stp_pre(21, 22, 31, -16);
+            self.buf.stp_pre(23, 24, 31, -16);
+            self.buf.add_imm64(19, 0, 8); // src_bytes
+            self.buf.ldr_uoff64(20, 0, 0); // n
+            // Worst-case expansion is 6 bytes per input byte (`\u{7f}`) + 2 quotes + 8B hdr + NUL.
+            self.buf.lsl_imm64(10, 20, 1);
+            self.buf.add_reg_lsl(true, 10, 10, 20, 2);
+            self.buf.add_imm64(0, 10, 19);
+            self.buf.bl(self.alloc_helper);
+            self.buf.mov_reg(21, 0); // out
+            self.buf.add_imm64(22, 21, 8); // dst cursor
+            self.buf.movz(9, u16::from(b'"'), 0);
+            self.buf.strb_uoff(9, 22, 0);
+            self.buf.add_imm64(22, 22, 1);
+            self.buf.movz(23, 0, 0); // i = 0
+
+            let ss_loop = self.buf.new_label();
+            let ss_done = self.buf.new_label();
+            let ss_next = self.buf.new_label();
+            let ss_not_quote = self.buf.new_label();
+            let ss_not_bs = self.buf.new_label();
+            let ss_not_hash = self.buf.new_label();
+            let ss_not_nl = self.buf.new_label();
+            let ss_not_tab = self.buf.new_label();
+            let ss_not_cr = self.buf.new_label();
+            let ss_ctrl = self.buf.new_label();
+            let ss_raw = self.buf.new_label();
+            let ss_low_hex = self.buf.new_label();
+            let ss_hi_alpha = self.buf.new_label();
+            let ss_hi_emit = self.buf.new_label();
+            let ss_lo_alpha = self.buf.new_label();
+            let ss_lo_emit = self.buf.new_label();
+
+            self.buf.bind(ss_loop);
+            self.buf.cmp_reg(true, 23, 20);
+            self.buf.b_cond(Cond::Cs, ss_done);
+            self.buf.ldrb_reg(9, 19, 23); // c
+
+            self.buf.cmp_imm(false, 9, u32::from(b'"'));
+            self.buf.b_cond(Cond::Ne, ss_not_quote);
+            self.buf.movz(10, u16::from(b'\\'), 0);
+            self.buf.strb_uoff(10, 22, 0);
+            self.buf.movz(10, u16::from(b'"'), 0);
+            self.buf.strb_uoff(10, 22, 1);
+            self.buf.add_imm64(22, 22, 2);
+            self.buf.b(ss_next);
+
+            self.buf.bind(ss_not_quote);
+            self.buf.cmp_imm(false, 9, u32::from(b'\\'));
+            self.buf.b_cond(Cond::Ne, ss_not_bs);
+            self.buf.movz(10, u16::from(b'\\'), 0);
+            self.buf.strb_uoff(10, 22, 0);
+            self.buf.strb_uoff(10, 22, 1);
+            self.buf.add_imm64(22, 22, 2);
+            self.buf.b(ss_next);
+
+            self.buf.bind(ss_not_bs);
+            self.buf.cmp_imm(false, 9, u32::from(b'#'));
+            self.buf.b_cond(Cond::Ne, ss_not_hash);
+            self.buf.add_imm64(10, 23, 1);
+            self.buf.cmp_reg(true, 10, 20);
+            self.buf.b_cond(Cond::Cs, ss_raw);
+            self.buf.ldrb_reg(11, 19, 10);
+            self.buf.cmp_imm(false, 11, u32::from(b'{'));
+            self.buf.b_cond(Cond::Ne, ss_raw);
+            self.buf.movz(10, u16::from(b'\\'), 0);
+            self.buf.strb_uoff(10, 22, 0);
+            self.buf.movz(10, u16::from(b'#'), 0);
+            self.buf.strb_uoff(10, 22, 1);
+            self.buf.add_imm64(22, 22, 2);
+            self.buf.b(ss_next);
+
+            self.buf.bind(ss_not_hash);
+            self.buf.cmp_imm(false, 9, u32::from(b'\n'));
+            self.buf.b_cond(Cond::Ne, ss_not_nl);
+            self.buf.movz(10, u16::from(b'\\'), 0);
+            self.buf.strb_uoff(10, 22, 0);
+            self.buf.movz(10, u16::from(b'n'), 0);
+            self.buf.strb_uoff(10, 22, 1);
+            self.buf.add_imm64(22, 22, 2);
+            self.buf.b(ss_next);
+
+            self.buf.bind(ss_not_nl);
+            self.buf.cmp_imm(false, 9, u32::from(b'\t'));
+            self.buf.b_cond(Cond::Ne, ss_not_tab);
+            self.buf.movz(10, u16::from(b'\\'), 0);
+            self.buf.strb_uoff(10, 22, 0);
+            self.buf.movz(10, u16::from(b't'), 0);
+            self.buf.strb_uoff(10, 22, 1);
+            self.buf.add_imm64(22, 22, 2);
+            self.buf.b(ss_next);
+
+            self.buf.bind(ss_not_tab);
+            self.buf.cmp_imm(false, 9, u32::from(b'\r'));
+            self.buf.b_cond(Cond::Ne, ss_not_cr);
+            self.buf.movz(10, u16::from(b'\\'), 0);
+            self.buf.strb_uoff(10, 22, 0);
+            self.buf.movz(10, u16::from(b'r'), 0);
+            self.buf.strb_uoff(10, 22, 1);
+            self.buf.add_imm64(22, 22, 2);
+            self.buf.b(ss_next);
+
+            self.buf.bind(ss_not_cr);
+            self.buf.cmp_imm(false, 9, 0x20);
+            self.buf.b_cond(Cond::Cc, ss_ctrl);
+            self.buf.cmp_imm(false, 9, 0x7F);
+            self.buf.b_cond(Cond::Ne, ss_raw);
+
+            self.buf.bind(ss_ctrl);
+            self.buf.movz(10, u16::from(b'\\'), 0);
+            self.buf.strb_uoff(10, 22, 0);
+            self.buf.movz(10, u16::from(b'u'), 0);
+            self.buf.strb_uoff(10, 22, 1);
+            self.buf.movz(10, u16::from(b'{'), 0);
+            self.buf.strb_uoff(10, 22, 2);
+            self.buf.add_imm64(22, 22, 3);
+            self.buf.cmp_imm(false, 9, 0x10);
+            self.buf.b_cond(Cond::Cc, ss_low_hex);
+            self.buf.lsr_imm64(10, 9, 4);
+            self.buf.cmp_imm(false, 10, 10);
+            self.buf.b_cond(Cond::Cs, ss_hi_alpha);
+            self.buf.add_imm(false, 10, 10, u32::from(b'0'));
+            self.buf.b(ss_hi_emit);
+            self.buf.bind(ss_hi_alpha);
+            self.buf.add_imm(false, 10, 10, 0x57);
+            self.buf.bind(ss_hi_emit);
+            self.buf.strb_uoff(10, 22, 0);
+            self.buf.add_imm64(22, 22, 1);
+            self.buf.bind(ss_low_hex);
+            self.buf.movz(11, 0x0F, 0);
+            self.buf.and_reg(false, 10, 9, 11);
+            self.buf.cmp_imm(false, 10, 10);
+            self.buf.b_cond(Cond::Cs, ss_lo_alpha);
+            self.buf.add_imm(false, 10, 10, u32::from(b'0'));
+            self.buf.b(ss_lo_emit);
+            self.buf.bind(ss_lo_alpha);
+            self.buf.add_imm(false, 10, 10, 0x57);
+            self.buf.bind(ss_lo_emit);
+            self.buf.strb_uoff(10, 22, 0);
+            self.buf.movz(10, u16::from(b'}'), 0);
+            self.buf.strb_uoff(10, 22, 1);
+            self.buf.add_imm64(22, 22, 2);
+            self.buf.b(ss_next);
+
+            self.buf.bind(ss_raw);
+            self.buf.strb_uoff(9, 22, 0);
+            self.buf.add_imm64(22, 22, 1);
+
+            self.buf.bind(ss_next);
+            self.buf.add_imm64(23, 23, 1);
+            self.buf.b(ss_loop);
+
+            self.buf.bind(ss_done);
+            self.buf.movz(9, u16::from(b'"'), 0);
+            self.buf.strb_uoff(9, 22, 0);
+            self.buf.add_imm64(22, 22, 1);
+            self.buf.movz(9, 0, 0);
+            self.buf.strb_uoff(9, 22, 0);
+            self.buf.sub_reg(true, 10, 22, 21);
+            self.buf.sub_imm64(10, 10, 8);
+            self.buf.str_uoff64(10, 21, 0);
+            self.buf.mov_reg(0, 21);
+            self.buf.ldp_post(23, 24, 31, 16);
+            self.buf.ldp_post(21, 22, 31, 16);
+            self.buf.ldp_post(19, 20, 31, 16);
+            self.buf.ldp_post(29, 30, 31, 16);
             self.buf.ret();
         }
     }
 
-    fn is_array_var(&self, f: &Function, v: VarId) -> bool {
-        matches!(self.m.core.ty(f.vars[v].ty), emela_core::Type::Array(_))
-    }
-
-    fn is_list_var(&self, f: &Function, v: VarId) -> bool {
-        matches!(self.m.core.ty(f.vars[v].ty), emela_core::Type::List(_))
-    }
-
-    fn is_rc_tracked_type(&self, ty: emela_core::TypeId) -> bool {
-        matches!(
-            self.m.core.ty(ty),
-            emela_core::Type::Array(_) | emela_core::Type::List(_)
-        ) || rc_block_size_class(&self.m.core, ty).is_some()
-    }
-
-    fn is_rc_tracked_var(&self, f: &Function, v: VarId) -> bool {
-        self.is_rc_tracked_type(f.vars[v].ty)
-    }
-
-    fn is_rc_tracked_operand(&self, f: &Function, op: &Operand) -> bool {
-        matches!(op, Operand::Var(v) if self.is_rc_tracked_var(f, *v))
-    }
-
-    fn emit_rc_dup_reg(&mut self, r: u32) {
-        let tmp = if r == 10 { 9 } else { 10 };
-        let skip = self.buf.new_label();
-        self.buf.cbz(true, r, skip);
-        self.buf.ldur64(tmp, r, -8);
-        self.buf.cmp_imm(true, tmp, 0);
-        self.buf.b_cond(Cond::Le, skip); // rc == 0 (immortal .rodata) or rc < 0 (sticky-pinned)
-        self.buf.add_imm64(tmp, tmp, 1);
-        self.buf.stur64(tmp, r, -8);
-        self.buf.bind(skip);
-    }
-
-    fn emit_rc_dup(&mut self, f: &Function, ctx: &FnCtx, v: VarId) {
-        if !self.is_rc_tracked_var(f, v) {
-            return;
-        }
-        let r = self.gpr_operand(ctx, &Operand::Var(v), 9);
-        self.emit_rc_dup_reg(r);
-    }
-
-    fn emit_rc_drop(&mut self, f: &Function, ctx: &FnCtx, v: VarId) {
-        if self.is_list_var(f, v) {
-            match list_drop_mode(&self.m.core, &self.deep_drop_plans, f.vars[v].ty) {
-                ListDropMode::Plain => {
-                    self.load_var(ctx, v, 9);
-                    self.buf.bl(self.drop_list_helper);
-                }
-                ListDropMode::BlockElem(class) => {
-                    self.load_var(ctx, v, 9);
-                    self.buf.movz(17, class as u16, 0);
-                    self.buf.bl(self.drop_list_block_helper);
-                }
-                ListDropMode::ListOfList(None) => {
-                    self.load_var(ctx, v, 9);
-                    self.buf.movn(17, 0, 0); // x17 = u64::MAX -> plain inner list
-                    self.buf.bl(self.drop_list_of_list_helper);
-                }
-                ListDropMode::ListOfList(Some(class)) => {
-                    self.load_var(ctx, v, 9);
-                    self.buf.movz(17, class as u16, 0);
-                    self.buf.bl(self.drop_list_of_list_helper);
-                }
-                ListDropMode::DeepElem(elem_ty) => {
-                    let drop_lbl = self.deep_drop_labels[&elem_ty];
-                    self.load_var(ctx, v, 0);
-                    self.buf.adr(1, drop_lbl);
-                    self.buf.bl(self.drop_list_fn_helper);
-                }
+    /// Fast inline RC allocation for compile-time fixed payload size and inline 56-bit `desc_flags`
+    /// (zero call overhead on LIFO bin-pop and slab bump!). Clobbers `x9, x10, x12, x13` (and `x0`/`x1`
+    /// on cold slow-path call).
+    pub(super) fn emit_inline_alloc_rc(&mut self, bytes: u32, desc_flags: u64, out_reg: u32) {
+        let Some((bin_idx, block_size)) = rc_size_class(bytes as usize) else {
+            self.buf.load_imm64(0, bytes as u64);
+            self.buf.load_imm64(1, desc_flags);
+            self.buf.bl(self.alloc_rc_helper);
+            if out_reg != 0 {
+                self.buf.mov_reg(out_reg, 0);
             }
-            return;
-        }
-        if self.is_array_var(f, v) {
-            if let Some(elem_ty) =
-                array_deep_elem(&self.m.core, &self.deep_drop_plans, f.vars[v].ty)
-            {
-                let drop_lbl = self.deep_drop_labels[&elem_ty];
-                self.load_var(ctx, v, 0);
-                self.buf.adr(1, drop_lbl);
-                self.buf.bl(self.drop_array_fn_helper);
-                return;
-            }
-            let r = self.gpr_operand(ctx, &Operand::Var(v), 9);
-            let skip = self.buf.new_label();
-            let dec_only = self.buf.new_label();
-            self.buf.cbz(true, r, skip);
-            self.buf.ldur64(10, r, -8);
-            self.buf.cmp_imm(true, 10, 0);
-            self.buf.b_cond(Cond::Le, skip);
-            self.buf.cmp_imm(true, 10, 1);
-            self.buf.b_cond(Cond::Ne, dec_only);
-            if r != 9 {
-                self.buf.mov_reg(9, r);
-            }
-            self.buf.bl(self.recycle_array_helper);
-            self.buf.b(skip);
-            self.buf.bind(dec_only);
-            self.buf.sub_imm64(10, 10, 1);
-            self.buf.stur64(10, r, -8);
-            self.buf.bind(skip);
-            return;
-        }
-        let Some(class) = rc_block_size_class(&self.m.core, f.vars[v].ty) else {
             return;
         };
-        let shallow_fields = shallow_rc_fields(&self.m.core, &self.deep_drop_plans, f.vars[v].ty);
-        if shallow_fields.is_none()
-            && let Some(&drop_lbl) = self.deep_drop_labels.get(&f.vars[v].ty)
-        {
-            self.load_var(ctx, v, 0);
-            self.buf.bl(drop_lbl);
-            return;
-        }
-        let r = self.gpr_operand(ctx, &Operand::Var(v), 9);
-        let skip = self.buf.new_label();
-        let dec_only = self.buf.new_label();
-        self.buf.cbz(true, r, skip);
-        self.buf.ldur64(10, r, -8);
-        self.buf.cmp_imm(true, 10, 0);
-        self.buf.b_cond(Cond::Le, skip); // rc == 0 (immortal .rodata) or rc < 0 (sticky-pinned)
-        self.buf.cmp_imm(true, 10, 1);
-        self.buf.b_cond(Cond::Ne, dec_only);
-        // Last reference (rc == 1): drop any shallow RC fields first, then recycle block!
-        let mut obj_r = r;
-        if let Some(fields) = &shallow_fields
-            && !fields.is_empty()
-        {
-            // Stash object pointer in x16 (preserved across all scratch-only drop helpers!).
-            self.buf.mov_reg(16, r);
-            obj_r = 16;
-            self.emit_drop_shallow_fields_x16(fields);
-        }
-        self.buf.cbz(true, 28, skip);
-        self.buf.ldr_uoff64(10, 28, (class * 8) as u32);
-        self.buf.str_uoff64(10, obj_r, 0);
-        self.buf.str_uoff64(obj_r, 28, (class * 8) as u32);
-        self.buf.b(skip);
-        self.buf.bind(dec_only);
-        self.buf.sub_imm64(10, 10, 1);
-        self.buf.stur64(10, r, -8);
-        self.buf.bind(skip);
-    }
-
-    /// Drops 1-level RC fields of the object in `x16` (preserving `x16` and all non-scratch regs).
-    fn emit_drop_shallow_fields_x16(&mut self, fields: &[(u32, ShallowDropField)]) {
-        for &(off, kind) in fields {
-            self.buf.ldr_uoff64(9, 16, off);
-            match kind {
-                ShallowDropField::List(ListDropMode::Plain) => {
-                    self.buf.bl(self.drop_list_helper);
-                }
-                ShallowDropField::List(ListDropMode::BlockElem(c)) => {
-                    self.buf.movz(17, c as u16, 0);
-                    self.buf.bl(self.drop_list_block_helper);
-                }
-                ShallowDropField::List(ListDropMode::ListOfList(None)) => {
-                    self.buf.movn(17, 0, 0);
-                    self.buf.bl(self.drop_list_of_list_helper);
-                }
-                ShallowDropField::List(ListDropMode::ListOfList(Some(c))) => {
-                    self.buf.movz(17, c as u16, 0);
-                    self.buf.bl(self.drop_list_of_list_helper);
-                }
-                ShallowDropField::List(ListDropMode::DeepElem(_)) => {
-                    unreachable!("DeepElem lists are handled via deep_drop_plans, never shallow")
-                }
-                ShallowDropField::Array => {
-                    let f_skip = self.buf.new_label();
-                    let f_dec = self.buf.new_label();
-                    self.buf.cbz(true, 9, f_skip);
-                    self.buf.ldur64(10, 9, -8);
-                    self.buf.cmp_imm(true, 10, 0);
-                    self.buf.b_cond(Cond::Le, f_skip);
-                    self.buf.cmp_imm(true, 10, 1);
-                    self.buf.b_cond(Cond::Ne, f_dec);
-                    self.buf.bl(self.recycle_array_helper);
-                    self.buf.b(f_skip);
-                    self.buf.bind(f_dec);
-                    self.buf.sub_imm64(10, 10, 1);
-                    self.buf.stur64(10, 9, -8);
-                    self.buf.bind(f_skip);
-                }
-                ShallowDropField::Block(c) => {
-                    let f_skip = self.buf.new_label();
-                    let f_dec = self.buf.new_label();
-                    self.buf.cbz(true, 9, f_skip);
-                    self.buf.ldur64(10, 9, -8);
-                    self.buf.cmp_imm(true, 10, 0);
-                    self.buf.b_cond(Cond::Le, f_skip);
-                    self.buf.cmp_imm(true, 10, 1);
-                    self.buf.b_cond(Cond::Ne, f_dec);
-                    self.buf.cbz(true, 28, f_skip);
-                    self.buf.ldr_uoff64(10, 28, (c * 8) as u32);
-                    self.buf.str_uoff64(10, 9, 0);
-                    self.buf.str_uoff64(9, 28, (c * 8) as u32);
-                    self.buf.b(f_skip);
-                    self.buf.bind(f_dec);
-                    self.buf.sub_imm64(10, 10, 1);
-                    self.buf.stur64(10, 9, -8);
-                    self.buf.bind(f_skip);
-                }
-            }
-        }
-    }
-
-    /// Marks an RC-tracked pointer stored inside an untracked container/closure as immortal
-    /// sticky-shared (`i64::MIN = 0x8000_0000_0000_0000`, `< 0` signed) so it is never mutated,
-    /// decremented, eroded, or freed early even across billions of long-running server requests!
-    fn emit_pin_rc_shared_reg(&mut self, reg: u32) {
-        let skip = self.buf.new_label();
-        self.buf.cbz(true, reg, skip);
-        self.buf.ldur64(10, reg, -8);
-        self.buf.cmp_imm(true, 10, 0);
-        self.buf.b_cond(Cond::Le, skip); // rc == 0 (.rodata) or already sticky-pinned (< 0)
-        self.buf.movz(10, 0x8000, 3); // x10 = 0x8000_0000_0000_0000 (i64::MIN, single insn!)
-        self.buf.stur64(10, reg, -8);
-        self.buf.bind(skip);
-    }
-
-    /// Allocates a `DropKind::Block` object of `size_class` (payload = `(class + 1) * 8` bytes)
-    /// with `[out_reg - 8] = 1`: pops the L1-hot LIFO free-list `[x28 + class*8]` first, falling
-    /// back to inline bump-pointer allocation!
-    fn emit_inline_alloc_block_rc(&mut self, class: usize, out_reg: u32) {
+        let bin_off = RT_STATE_BINS_OFF + (bin_idx as u32) * 8;
+        let slow_lbl = self.buf.new_label();
         let bump_lbl = self.buf.new_label();
+        let init_lbl = self.buf.new_label();
         let done_lbl = self.buf.new_label();
-        let total_bytes = ((class + 2) * 8) as u32; // +8B for rc header at [ptr - 8]
-        self.buf.cbz(true, 28, bump_lbl);
-        self.buf.ldr_uoff64(out_reg, 28, (class * 8) as u32);
-        self.buf.cbz(true, out_reg, bump_lbl);
-        self.buf.ldr_uoff64(9, out_reg, 0);
-        self.buf.str_uoff64(9, 28, (class * 8) as u32);
-        self.buf.movz(9, 1, 0);
-        self.buf.stur64(9, out_reg, -8);
-        self.buf.b(done_lbl);
+
+        self.buf.cbz(true, 28, slow_lbl);
+        self.buf.ldr_uoff64(9, 28, bin_off); // head
+        self.buf.cbz(true, 9, bump_lbl);
+        self.buf.ldr_uoff64(10, 9, 0); // next
+        self.buf.str_uoff64(10, 28, bin_off);
+        self.buf.b(init_lbl);
 
         self.buf.bind(bump_lbl);
-        self.emit_inline_alloc(total_bytes, out_reg);
-        self.buf.movz(9, 1, 0);
-        self.buf.str_uoff64(9, out_reg, 0);
-        self.buf.add_imm64(out_reg, out_reg, 8);
-        self.buf.bind(done_lbl);
-    }
-
-    fn emit_inline_alloc(&mut self, bytes: u32, out_reg: u32) {
-        // Fast path (4 instructions, zero `bl`/`ret`): bump `x27` against `x28`!
-        let aligned = (bytes + 7) & !7;
-        let slow_lbl = self.buf.new_label();
-        let done_lbl = self.buf.new_label();
-        if aligned < 4096 {
-            self.buf.add_imm64(9, 27, aligned);
+        self.buf.mov_reg(9, 27); // raw = arena_cur
+        if block_size < 4096 {
+            self.buf.add_imm64(10, 27, block_size);
         } else {
-            self.buf.load_imm64(9, aligned as u64);
-            self.buf.add_reg(true, 9, 27, 9);
+            self.buf.load_imm64(10, block_size as u64);
+            self.buf.add_reg(true, 10, 27, 10);
         }
-        self.buf.cmp_reg(true, 9, 28);
+        self.buf.ldr_uoff64(12, 28, 0); // arena_end
+        self.buf.cmp_reg(true, 10, 12);
         self.buf.b_cond(Cond::Hi, slow_lbl);
-        self.buf.mov_reg(out_reg, 27);
-        self.buf.mov_reg(27, 9);
+        self.buf.mov_reg(27, 10);
+
+        self.buf.bind(init_lbl);
+        self.buf.movz(10, 1, 0);
+        self.buf.str_uoff64(10, 9, 0); // rc = 1, aux = 0
+        self.buf
+            .load_imm64(12, (bin_idx << DESC_BIN_SHIFT) | desc_flags);
+        self.buf.str_uoff64(12, 9, 8);
+        self.buf.ldr_uoff64(13, 28, RT_STATE_LIVE_OFF);
+        self.buf.add_imm64(13, 13, 1);
+        self.buf.str_uoff64(13, 28, RT_STATE_LIVE_OFF);
+        self.buf.add_imm64(out_reg, 9, 16);
         self.buf.b(done_lbl);
+
         self.buf.bind(slow_lbl);
-        self.buf.load_imm64(0, aligned as u64);
-        self.buf.bl(self.alloc_helper);
+        self.buf.load_imm64(0, bytes as u64);
+        self.buf.load_imm64(1, desc_flags);
+        self.buf.bl(self.alloc_rc_helper);
         if out_reg != 0 {
             self.buf.mov_reg(out_reg, 0);
         }
@@ -8151,6 +10951,7 @@ impl<'a> AArch64Emitter<'a> {
         let frame_size = ((raw_bytes + 15) & !15) as u32;
         let epilogue = self.buf.new_label();
         let mut ctx = FnCtx {
+            fn_id,
             slots,
             gprs,
             fprs: FxHashMap::default(),
@@ -8169,6 +10970,11 @@ impl<'a> AArch64Emitter<'a> {
             int_consts: FxHashMap::default(),
             fused_builder: None,
             fallthrough_loop_lbl: None,
+            has_control_edges: false,
+            resumes: Vec::new(),
+            temp_rs_slot: None,
+            resume_fr_slot: None,
+            resume_in_slot: None,
         };
 
         self.buf.stp_pre(29, 30, 31, -16);
@@ -8239,7 +11045,6 @@ impl<'a> AArch64Emitter<'a> {
         // Base case inside loop: return `base_expr + acc_reg`.
         self.emit_base_expr_into_x0(f, Some(&ctx), &tco.base_expr);
         self.buf.add_reg(is64, 0, 0, acc_reg);
-        self.buf.movz(1, 0, 0);
 
         self.buf.bind(ctx.epilogue);
         for p in (0..ctx.saved_gpr_pairs).rev() {
@@ -8257,16 +11062,9 @@ impl<'a> AArch64Emitter<'a> {
         let Some(body) = f.body else {
             return;
         };
-        if f.suspends {
-            self.errors.push(AsmError::new(
-                AsmErrorKind::Unsupported,
-                format!(
-                    "function `{}` suspends, which target `asm` does not support yet",
-                    f.name
-                ),
-            ));
-            return;
-        }
+        let is_mach = is_machine(f);
+        let needs_rs_slot = fn_has_suspending_op(self.m, f);
+        let has_control_edges = f.suspends || f.fails || seq_has_control_edges(f, body);
 
         // Score variables by loop-weighted hotness and pin the top 8 GPRs (`x19..=x26`) and
         // top 8 F64s (`d8..=d15`) to callee-saved registers.
@@ -8279,42 +11077,56 @@ impl<'a> AArch64Emitter<'a> {
         }
         analyze_seq(f, body, 0, &mut def_depth, &mut scores, &mut use_counts);
 
-        if let Some(tco) = match_additive_tail_rec(f, fn_id, &use_counts) {
+        if !has_control_edges && let Some(tco) = match_additive_tail_rec(f, fn_id, &use_counts) {
             self.emit_additive_tail_rec(fn_id, f, &tco, use_counts);
             return;
         }
 
-        let if_conv_prot = collect_if_conv_protection(f, body, &use_counts);
+        let if_conv_prot = if has_control_edges {
+            IfConvProtection {
+                no_coalesce_seqs: FxHashSet::default(),
+                protected_vars: FxHashSet::default(),
+                skipped_vars: FxHashSet::default(),
+                recur_leaf_seqs: FxHashSet::default(),
+                recur_leaf_output_groups: Vec::new(),
+            }
+        } else {
+            collect_if_conv_protection(f, body, &use_counts)
+        };
         let mut coalesced = FxHashMap::default();
-        collect_loop_coalescing(
-            f,
-            body,
-            &use_counts,
-            &if_conv_prot.no_coalesce_seqs,
-            &mut coalesced,
-        );
+        if !has_control_edges {
+            collect_loop_coalescing(
+                f,
+                body,
+                &use_counts,
+                &if_conv_prot.no_coalesce_seqs,
+                &mut coalesced,
+            );
+        }
         if let Some(fb) = &fused_builder {
             // Fused `Array.from_list` reads `fb.iv` when storing `arr[limit - iv] = elem`,
             // so `iv_next = iv + 1` must never overwrite `fb.iv` before the fused store!
             coalesced.retain(|_, &mut lv| lv != fb.iv);
         }
-        let is_leaf = !fn_has_calls(&self.m.core, &self.deep_drop_plans, f, body);
+        let is_leaf = !has_control_edges && !fn_has_calls(f, body);
 
         // Assign straight-line call-free local integer temporaries to caller-saved `x12..=x15`
         // (or `x12` inside `IfConvRecur` leaves so `x13..=x15` hold up to 3 leaf outputs with ZERO
         // stack spills!) and straight-line call-free local F64 temporaries to `d4..=d7`.
         let mut local_scratch_gprs = FxHashMap::default();
-        assign_call_free_seq_locals(
-            f,
-            body,
-            &use_counts,
-            &coalesced,
-            &if_conv_prot.protected_vars,
-            &if_conv_prot.skipped_vars,
-            true,
-            &[12u32, 13, 14, 15],
-            &mut local_scratch_gprs,
-        );
+        if !has_control_edges {
+            assign_call_free_seq_locals(
+                f,
+                body,
+                &use_counts,
+                &coalesced,
+                &if_conv_prot.protected_vars,
+                &if_conv_prot.skipped_vars,
+                true,
+                &[12u32, 13, 14, 15],
+                &mut local_scratch_gprs,
+            );
+        }
         // Inside `IfConvRecur` leaf sequences whose outputs fit in `x13..=x15`, re-color intra-leaf
         // temps onto `[x12, x16]` only and pin the leaf outputs directly into `x13, x14, x15`!
         if !if_conv_prot.recur_leaf_output_groups.is_empty() {
@@ -8343,15 +11155,17 @@ impl<'a> AArch64Emitter<'a> {
             }
         }
         let mut local_scratch_fprs = FxHashMap::default();
-        assign_call_free_seq_f64_locals(
-            f,
-            body,
-            &use_counts,
-            &coalesced,
-            &if_conv_prot.protected_vars,
-            &[4u32, 5, 6, 7],
-            &mut local_scratch_fprs,
-        );
+        if !has_control_edges {
+            assign_call_free_seq_f64_locals(
+                f,
+                body,
+                &use_counts,
+                &coalesced,
+                &if_conv_prot.protected_vars,
+                &[4u32, 5, 6, 7],
+                &mut local_scratch_fprs,
+            );
+        }
 
         let mut int_candidates: Vec<(u32, VarId)> = Vec::new();
         let mut f64_candidates: Vec<(u32, VarId)> = Vec::new();
@@ -8495,10 +11309,27 @@ impl<'a> AArch64Emitter<'a> {
                 slots.insert(tmp, off);
             }
         }
+        let temp_rs_slot = if needs_rs_slot {
+            let s = next_off;
+            next_off += 8;
+            Some(s)
+        } else {
+            None
+        };
+        let (resume_fr_slot, resume_in_slot) = if is_mach {
+            let fr_s = next_off;
+            next_off += 8;
+            let in_s = next_off;
+            next_off += 8;
+            (Some(fr_s), Some(in_s))
+        } else {
+            (None, None)
+        };
         let raw_bytes = (next_off - 8) as usize;
         let frame_size = ((raw_bytes + 15) & !15) as u32;
         let epilogue = self.buf.new_label();
         let mut ctx = FnCtx {
+            fn_id,
             slots,
             gprs,
             fprs,
@@ -8517,20 +11348,15 @@ impl<'a> AArch64Emitter<'a> {
             int_consts,
             fused_builder,
             fallthrough_loop_lbl: None,
+            has_control_edges,
+            resumes: Vec::new(),
+            temp_rs_slot,
+            resume_fr_slot,
+            resume_in_slot,
         };
 
         // Prologue: push x29, x30; x29 = sp; sp -= frame_size; save callee-saved GPR/FPR pairs.
-        self.buf.stp_pre(29, 30, 31, -16);
-        self.buf.mov_sp_to_reg(29);
-        self.sub_sp(ctx.frame_size);
-        for p in 0..ctx.saved_gpr_pairs {
-            let r1 = 19 + (p as u32) * 2;
-            self.buf.stp_pre(r1, r1 + 1, 31, -16);
-        }
-        for p in 0..ctx.saved_fpr_pairs {
-            let d1 = 8 + (p as u32) * 2;
-            self.buf.stp_d_pre(d1, d1 + 1, 31, -16);
-        }
+        self.emit_fn_prologue(&ctx);
 
         // Safely move incoming register params x0..x7 (guarding against clobbering unread arg
         // regs when leaf functions pin x0..=x7!) and stack-passed params [x29, #16 + (idx-8)*8].
@@ -8572,9 +11398,30 @@ impl<'a> AArch64Emitter<'a> {
         }
 
         self.emit_seq(f, &mut ctx, body, None);
+        if is_mach {
+            self.emit_m7_resume_dispatch(f, &mut ctx, fn_id);
+        }
 
         // Epilogue: restore callee-saved FPR/GPR pairs; sp = x29; pop x29, x30; ret.
         self.buf.bind(ctx.epilogue);
+        self.emit_fn_epilogue(&ctx);
+    }
+
+    pub(super) fn emit_fn_prologue(&mut self, ctx: &FnCtx) {
+        self.buf.stp_pre(29, 30, 31, -16);
+        self.buf.mov_sp_to_reg(29);
+        self.sub_sp(ctx.frame_size);
+        for p in 0..ctx.saved_gpr_pairs {
+            let r1 = 19 + (p as u32) * 2;
+            self.buf.stp_pre(r1, r1 + 1, 31, -16);
+        }
+        for p in 0..ctx.saved_fpr_pairs {
+            let d1 = 8 + (p as u32) * 2;
+            self.buf.stp_d_pre(d1, d1 + 1, 31, -16);
+        }
+    }
+
+    pub(super) fn emit_fn_epilogue(&mut self, ctx: &FnCtx) {
         for p in (0..ctx.saved_fpr_pairs).rev() {
             let d1 = 8 + (p as u32) * 2;
             self.buf.ldp_d_post(d1, d1 + 1, 31, 16);
@@ -8588,7 +11435,7 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.ret();
     }
 
-    fn sub_sp(&mut self, mut bytes: u32) {
+    pub(super) fn sub_sp(&mut self, mut bytes: u32) {
         while bytes > 0 {
             let step = bytes.min(4080);
             self.buf.sub_imm64(31, 31, step);
@@ -8596,7 +11443,7 @@ impl<'a> AArch64Emitter<'a> {
         }
     }
 
-    fn store_var(&mut self, ctx: &FnCtx, var: VarId, reg: u32) {
+    pub(super) fn store_var(&mut self, ctx: &FnCtx, var: VarId, reg: u32) {
         if let Some(&r) = ctx.gprs.get(&var) {
             if r != reg {
                 self.buf.mov_reg(r, reg);
@@ -8618,7 +11465,7 @@ impl<'a> AArch64Emitter<'a> {
         }
     }
 
-    fn load_var(&mut self, ctx: &FnCtx, var: VarId, reg: u32) {
+    pub(super) fn load_var(&mut self, ctx: &FnCtx, var: VarId, reg: u32) {
         if let Some(&r) = ctx.gprs.get(&var) {
             if r != reg {
                 self.buf.mov_reg(reg, r);
@@ -8640,7 +11487,7 @@ impl<'a> AArch64Emitter<'a> {
     }
 
     /// Returns a GPR holding `op` without copying if `op` is already pinned in a GPR or hoisted int constant.
-    fn gpr_operand(&mut self, ctx: &FnCtx, op: &Operand, fallback: u32) -> u32 {
+    pub(super) fn gpr_operand(&mut self, ctx: &FnCtx, op: &Operand, fallback: u32) -> u32 {
         if let Operand::Var(v) = op
             && let Some(&r) = ctx.gprs.get(v)
         {
@@ -8716,7 +11563,7 @@ impl<'a> AArch64Emitter<'a> {
         }
     }
 
-    fn load_operand(&mut self, ctx: &FnCtx, op: &Operand, reg: u32) {
+    pub(super) fn load_operand(&mut self, ctx: &FnCtx, op: &Operand, reg: u32) {
         match op {
             Operand::Var(v) => self.load_var(ctx, *v, reg),
             Operand::Const(c) => match c {
@@ -8743,8 +11590,9 @@ impl<'a> AArch64Emitter<'a> {
         while idx < stmts.len() {
             // 0. Zero-list `Array.from_list(cons_builder(...))` stream fusion: calls the direct
             //    array-writing companion entry point instead of building + copying a linked list!
-            if let Some((cid, call_args, arr_dst, consumed)) =
-                match_array_from_list_call_fusion(f, stmts, idx, &ctx.use_counts)
+            if !stmt_has_control_edges(&f.stmts[stmts[idx]])
+                && let Some((cid, call_args, arr_dst, consumed)) =
+                    match_array_from_list_call_fusion(f, stmts, idx, &ctx.use_counts)
                 && let Some((flbl, fb)) = self.fused_array_labels.get(&cid).cloned()
                 && call_args_match_fused_builder(f, &stmts[..idx], &call_args, &fb)
             {
@@ -8755,11 +11603,37 @@ impl<'a> AArch64Emitter<'a> {
                 if let Some(d) = arr_dst {
                     self.store_var(ctx, d, 0);
                 }
+                if let Stmt::Let {
+                    dst: Some(list_v), ..
+                } = &f.stmts[stmts[idx]]
+                {
+                    // Zero out skipped list binding so any later `Stmt::Drop(list_v)` is a no-op.
+                    self.buf.movz(9, 0, 0);
+                    self.store_var(ctx, *list_v, 9);
+                    for &mid_sid in &stmts[idx + 1..idx + consumed - 1] {
+                        match &f.stmts[mid_sid] {
+                            Stmt::Drop(v) if v == list_v => {}
+                            Stmt::Dup(_) | Stmt::Drop(_) => {
+                                self.emit_stmt(f, ctx, mid_sid);
+                            }
+                            Stmt::Let { .. }
+                            | Stmt::If { .. }
+                            | Stmt::Switch { .. }
+                            | Stmt::Loop { .. }
+                            | Stmt::Block { .. }
+                            | Stmt::Protect { .. } => {
+                                unreachable!("fusion window contains only Dup/Drop")
+                            }
+                        }
+                    }
+                }
                 idx += consumed;
                 continue;
             }
             // 1. MADD fusion: `let t = a * b; let r = t + c` (or `c + t`) -> `madd r, a, b, c`!
             if idx + 1 < stmts.len()
+                && !stmt_has_control_edges(&f.stmts[stmts[idx]])
+                && !stmt_has_control_edges(&f.stmts[stmts[idx + 1]])
                 && let Stmt::Let {
                     dst: Some(mul_var),
                     value:
@@ -8855,26 +11729,32 @@ impl<'a> AArch64Emitter<'a> {
                     continue;
                 }
             }
-            // 2a. Perceus dynamic FBIP reuse: `Drop(old_v) ... pure scalar/field stmts ... Make(d)`
-            // of the same `block_rc_size_class` -> reuse `old_v` directly in-place when `rc == 1`!
-            if let Some(plan) = match_dynamic_perceus_reuse(&self.m.core, f, stmts, idx) {
+            // 2a. Perceus dynamic FBIP reuse on the universal 16-byte RC header:
+            // `Drop(old_v) ... pure scalar/field stmts ... Make(d)` of matching bin class and
+            // no `Repr::Ref` fields -> reuse `old_v` directly in place when `rc == 1 && bin == new_bin`!
+            if !ctx.has_control_edges
+                && let Some(plan) = match_dynamic_perceus_reuse(&self.m.core, f, stmts, idx)
+            {
                 let saved_ft = ctx.fallthrough_loop_lbl.take();
                 for &mid_sid in &stmts[idx + 1..plan.make_idx] {
                     self.emit_stmt(f, ctx, mid_sid);
                 }
+                let slow_drop = self.buf.new_label();
                 let slow_alloc = self.buf.new_label();
                 let init_fields = self.buf.new_label();
                 self.load_var(ctx, plan.old_v, 11);
                 self.buf.cbz(true, 11, slow_alloc);
+                self.buf.ldur32(10, 11, -16);
+                self.buf.cmp_imm(false, 10, 1);
+                self.buf.b_cond(Cond::Ne, slow_drop);
                 self.buf.ldur64(10, 11, -8);
-                self.buf.cmp_imm(true, 10, 1);
+                self.buf.lsr_imm64(10, 10, DESC_BIN_SHIFT);
+                self.buf.cmp_imm(true, 10, plan.new_bin as u32);
                 self.buf.b_cond(Cond::Eq, init_fields);
-                self.buf.cmp_imm(true, 10, 0);
-                self.buf.b_cond(Cond::Le, slow_alloc);
-                self.buf.sub_imm64(10, 10, 1);
-                self.buf.stur64(10, 11, -8);
+                self.buf.bind(slow_drop);
+                self.emit_inline_drop(11);
                 self.buf.bind(slow_alloc);
-                self.emit_inline_alloc_block_rc(plan.class, 11);
+                self.emit_inline_alloc_rc(plan.bytes, 0, 11);
 
                 self.buf.bind(init_fields);
                 if plan.variant == 0 {
@@ -8895,22 +11775,26 @@ impl<'a> AArch64Emitter<'a> {
             // 2b. Branchless Diamond `Recur` if-conversion (AArch64 `CSEL` / `FCSEL`):
             // Eliminates random loop-body branch mispredictions (e.g. pointcloud crop, tx dispatch)
             // while remaining 100% strict IEEE-754 bit-exact!
-            if let Some((hdr_lbl, loop_vars)) = ctx.loops.last().cloned()
+            if !ctx.has_control_edges
+                && let Some((hdr_lbl, loop_vars)) = ctx.loops.last().cloned()
                 && let Some(plan) = match_if_conv_recur(f, stmts, idx, &ctx.use_counts, &loop_vars)
             {
                 self.emit_if_conv_recur(f, ctx, &plan, &loop_vars, hdr_lbl);
                 return;
             }
-            // 2b. Branchless Value-producing `If` if-conversion (AArch64 `CSEL` / `FCSEL`):
+            // 2c. Branchless Value-producing `If` if-conversion (AArch64 `CSEL` / `FCSEL`):
             // Eliminates branch mispredictions in pure value selects (e.g. `abs`, `fee` tier dispatch).
-            if let Some(val_if) = match_if_conv_value(f, stmts, idx, &ctx.use_counts) {
+            if !ctx.has_control_edges
+                && let Some(val_if) = match_if_conv_value(f, stmts, idx, &ctx.use_counts)
+            {
                 self.emit_if_conv_value(f, ctx, &val_if);
                 idx += 2;
                 continue;
             }
-            // 2c. Fused compare-and-branch: `let c = a <cmp> b; if c { then } else { else_ }`
+            // 2d. Fused compare-and-branch: `let c = a <cmp> b; if c { then } else { else_ }`
             // when `c` is single-use: emits `cmp/fcmp + b.!cond else_lbl` directly!
             if idx + 1 < stmts.len()
+                && !stmt_has_control_edges(&f.stmts[stmts[idx]])
                 && let Stmt::Let {
                     dst: Some(cond_var),
                     value: Value::Prim { op, ty, args },
@@ -9406,7 +12290,6 @@ impl<'a> AArch64Emitter<'a> {
         }
 
         while !pending.is_empty() {
-            // Step A: Peel any move whose destination is not read by any other pending move.
             let ready = pending.iter().enumerate().position(|(i, (_, dst, _))| {
                 !pending
                     .iter()
@@ -9481,8 +12364,6 @@ impl<'a> AArch64Emitter<'a> {
                     },
                 }
             } else {
-                // Step B: All remaining moves form pure cycle(s). Save `pending[0].dst` into
-                // cycle-breaker scratch (`x10` or `d1`) and rewrite readers of it.
                 let (_, cycle_dst, _) = pending[0];
                 let replacement = match cycle_dst {
                     MoveLoc::Fpr(sd) => {
@@ -9538,7 +12419,6 @@ impl<'a> AArch64Emitter<'a> {
                 } else {
                     self.buf.movz(0, 0, 0);
                 }
-                self.buf.movz(1, 0, 0);
                 self.buf.b(ctx.epilogue);
             }
             Term::Break { label, value } => {
@@ -9573,19 +12453,10 @@ impl<'a> AArch64Emitter<'a> {
                     ));
                 }
             }
-            Term::Unwind => {
-                // Pending defect already reported by `RuntimeOp::Defect`; exit 101 if reached.
-                self.buf.movz(0, 101, 0);
-                self.buf.bl(self.exit_helper);
-            }
+            Term::Unwind | Term::Fail(_) => self.emit_m7_term(f, ctx, &seq.term),
             Term::Unreachable => {
                 self.buf.movz(0, 101, 0);
                 self.buf.bl(self.exit_helper);
-            }
-            Term::Fail(op) => {
-                self.load_operand(ctx, op, 1);
-                self.buf.movz(0, 0, 0);
-                self.buf.b(ctx.epilogue);
             }
             Term::Defect(op, _) => {
                 self.load_operand(ctx, op, 0);
@@ -9594,8 +12465,25 @@ impl<'a> AArch64Emitter<'a> {
         }
     }
 
-    fn emit_seq(&mut self, f: &Function, ctx: &mut FnCtx, seq_id: SeqId, yield_dst: Option<VarId>) {
+    pub(super) fn emit_seq(
+        &mut self,
+        f: &Function,
+        ctx: &mut FnCtx,
+        seq_id: SeqId,
+        yield_dst: Option<VarId>,
+    ) {
+        let saved_ft = if matches!(
+            f.seqs[seq_id].term,
+            Term::Unreachable | Term::Unwind | Term::Yield(None)
+        ) {
+            None
+        } else {
+            ctx.fallthrough_loop_lbl.take()
+        };
         self.emit_seq_stmts(f, ctx, seq_id);
+        if saved_ft.is_some() {
+            ctx.fallthrough_loop_lbl = saved_ft;
+        }
         self.emit_term(f, ctx, seq_id, yield_dst);
     }
 
@@ -9605,21 +12493,20 @@ impl<'a> AArch64Emitter<'a> {
             Stmt::Let {
                 dst,
                 value,
+                on_defect,
                 on_suspend,
-                ..
             } => {
-                if on_suspend.is_some() {
-                    self.errors.push(AsmError::new(
-                        AsmErrorKind::Unsupported,
-                        format!(
-                            "suspension in `{}` is not supported on target `asm` yet",
-                            f.name
-                        ),
-                    ));
-                    return;
-                }
                 let reuse_var = f.reuse.get(&sid).copied();
-                self.emit_value(f, ctx, *dst, value, reuse_var);
+                self.emit_m7_stmt_let(
+                    f,
+                    ctx,
+                    sid,
+                    *dst,
+                    value,
+                    *on_defect,
+                    on_suspend.as_ref(),
+                    reuse_var,
+                );
             }
             Stmt::If {
                 dst,
@@ -9629,12 +12516,15 @@ impl<'a> AArch64Emitter<'a> {
             } => {
                 let else_lbl = self.buf.new_label();
                 let end_lbl = self.buf.new_label();
+                let saved_ft = ctx.fallthrough_loop_lbl.take();
                 let cr = self.gpr_operand(ctx, cond, 9);
                 self.buf.cbz(false, cr, else_lbl);
                 self.emit_seq(f, ctx, *then, *dst);
                 self.buf.b(end_lbl);
                 self.buf.bind(else_lbl);
+                ctx.fallthrough_loop_lbl = saved_ft;
                 self.emit_seq(f, ctx, *else_, *dst);
+                ctx.fallthrough_loop_lbl = None;
                 self.buf.bind(end_lbl);
             }
             Stmt::Switch {
@@ -9681,6 +12571,7 @@ impl<'a> AArch64Emitter<'a> {
                 }
                 self.buf.b(default_lbl);
 
+                let saved_ft = ctx.fallthrough_loop_lbl.take();
                 for (case, &lbl) in cases.iter().zip(&case_labels) {
                     self.buf.bind(lbl);
                     self.emit_seq(f, ctx, case.body, *dst);
@@ -9688,7 +12579,9 @@ impl<'a> AArch64Emitter<'a> {
                 }
                 self.buf.bind(default_lbl);
                 if let Some(def_seq) = default {
+                    ctx.fallthrough_loop_lbl = saved_ft;
                     self.emit_seq(f, ctx, *def_seq, *dst);
+                    ctx.fallthrough_loop_lbl = None;
                 }
                 self.buf.bind(end_lbl);
             }
@@ -9698,6 +12591,7 @@ impl<'a> AArch64Emitter<'a> {
                 inits,
                 body,
             } => {
+                let saved_loop_ft = ctx.fallthrough_loop_lbl.take();
                 for (&v, init) in vars.iter().zip(inits) {
                     if f.vars[v].repr == Repr::F64 {
                         let d = self.f64_operand(ctx, init, 0);
@@ -9712,15 +12606,26 @@ impl<'a> AArch64Emitter<'a> {
                 if let Some(fb) = ctx.fused_builder.clone()
                     && fb.loop_body == *body
                 {
-                    // Allocate power-of-2 pooled array once (`[rc=1, len=n, elems...]`)!
-                    self.load_operand(ctx, &fb.limit, 0);
-                    self.buf.sxtw(0, 0);
-                    self.buf.cmp_imm(true, 0, 0);
-                    self.buf.csel(true, 0, 31, 0, Cond::Lt); // x0 = max(0, limit)
-                    self.buf.bl(self.alloc_array_helper);
+                    // Allocate `(max(0, limit) + 1) * 8` array once and write `[len = n]` into `acc`!
+                    self.load_operand(ctx, &fb.limit, 9);
+                    self.buf.sxtw(9, 9);
+                    self.buf.cmp_imm(true, 9, 0);
+                    self.buf.csel(true, 9, 31, 9, Cond::Lt); // x9 = max(0, limit) (x31=XZR!)
+                    self.buf.add_imm64(0, 9, 1);
+                    self.buf.lsl_imm64(0, 0, 3);
+                    self.buf
+                        .load_imm64(1, if fb.elem_is_ref { DESC_REF_ARRAY } else { 0 });
+                    self.buf.bl(self.alloc_rc_helper);
+                    self.load_operand(ctx, &fb.limit, 9);
+                    self.buf.sxtw(9, 9);
+                    self.buf.cmp_imm(true, 9, 0);
+                    self.buf.csel(true, 9, 31, 9, Cond::Lt);
+                    self.buf.str_uoff64(9, 0, 0); // arr.len = max(0, limit)
                     self.store_var(ctx, fb.acc, 0);
                 }
-                if let Some(gl) = match_guarded_array_loop(f, vars, *body, &ctx.use_counts) {
+                if !seq_has_control_edges(f, *body)
+                    && let Some(gl) = match_guarded_array_loop(f, vars, *body, &ctx.use_counts)
+                {
                     let exit_lbl = self.buf.new_label();
                     let slow_lbl = self.buf.new_label();
                     let fast4_lbl = self.buf.new_label();
@@ -9900,7 +12805,9 @@ impl<'a> AArch64Emitter<'a> {
                     self.emit_seq(f, ctx, gl.exit_seq, gl.if_dst);
                     self.emit_term(f, ctx, *body, *dst);
                     self.buf.bind(done_lbl);
-                } else if let Some(cl) = match_canonical_loop(f, *body, &ctx.use_counts) {
+                } else if !seq_has_control_edges(f, *body)
+                    && let Some(cl) = match_canonical_loop(f, *body, &ctx.use_counts)
+                {
                     let exit_lbl = self.buf.new_label();
                     // Initial loop entry guard: jump straight to exit if 0 iterations.
                     let entry_cond = self.emit_cmp_flags(ctx, cl.cmp_op, cl.cmp_ty, &cl.cmp_args);
@@ -9999,7 +12906,8 @@ impl<'a> AArch64Emitter<'a> {
                     self.buf.bind(exit_lbl);
                     self.emit_seq(f, ctx, cl.exit_seq, cl.if_dst);
                     self.emit_term(f, ctx, *body, *dst);
-                } else if let Some(bl) = match_branching_array_loop(f, vars, *body, &ctx.use_counts)
+                } else if !seq_has_control_edges(f, *body)
+                    && let Some(bl) = match_branching_array_loop(f, vars, *body, &ctx.use_counts)
                 {
                     let exit_lbl = self.buf.new_label();
                     let slow_lbl = self.buf.new_label();
@@ -10177,7 +13085,9 @@ impl<'a> AArch64Emitter<'a> {
                     self.emit_seq(f, ctx, bl.exit_seq, bl.if_dst);
                     self.emit_term(f, ctx, *body, *dst);
                     self.buf.bind(done_lbl);
-                } else if let Some(bt) = match_branching_tail_loop(f, *body, &ctx.use_counts) {
+                } else if !seq_has_control_edges(f, *body)
+                    && let Some(bt) = match_branching_tail_loop(f, *body, &ctx.use_counts)
+                {
                     let exit_lbl = self.buf.new_label();
                     let body_hdr = self.buf.new_label();
                     let loop_check = self.buf.new_label();
@@ -10216,6 +13126,7 @@ impl<'a> AArch64Emitter<'a> {
                     self.emit_seq(f, ctx, *body, *dst);
                     ctx.loops.pop();
                 }
+                ctx.fallthrough_loop_lbl = saved_loop_ft;
             }
             Stmt::Block { dst, label, body } => {
                 let exit_lbl = self.buf.new_label();
@@ -10224,8 +13135,18 @@ impl<'a> AArch64Emitter<'a> {
                 self.buf.bind(exit_lbl);
                 ctx.blocks.remove(label);
             }
-            Stmt::Dup(v) => self.emit_rc_dup(f, ctx, *v),
-            Stmt::Drop(v) => self.emit_rc_drop(f, ctx, *v),
+            Stmt::Dup(v) => {
+                if f.vars[*v].repr == Repr::Ref {
+                    let r = self.gpr_operand(ctx, &Operand::Var(*v), 9);
+                    self.emit_inline_dup(r);
+                }
+            }
+            Stmt::Drop(v) => {
+                if f.vars[*v].repr == Repr::Ref {
+                    let r = self.gpr_operand(ctx, &Operand::Var(*v), 9);
+                    self.emit_inline_drop(r);
+                }
+            }
             Stmt::Protect { .. } => {
                 self.errors.push(AsmError::new(
                     AsmErrorKind::Internal,
@@ -10238,7 +13159,7 @@ impl<'a> AArch64Emitter<'a> {
         }
     }
 
-    fn emit_value(
+    pub(super) fn emit_value(
         &mut self,
         f: &Function,
         ctx: &mut FnCtx,
@@ -10260,99 +13181,71 @@ impl<'a> AArch64Emitter<'a> {
                 }
             }
             Value::Prim { op, ty, args } => self.emit_prim(ctx, dst, *op, *ty, args),
-            Value::Call {
-                callee,
-                args,
-                on_fail,
-                ..
-            } => {
-                let mut did_call = false;
-                match callee {
-                    Callee::Direct(target_id) => {
-                        let extra = args.len().saturating_sub(8);
-                        let stack_bytes = (((extra * 8) + 15) & !15) as u32;
-                        if stack_bytes > 0 {
-                            self.sub_sp(stack_bytes);
-                            for (k, arg) in args[8..].iter().enumerate() {
-                                self.load_operand(ctx, arg, 9);
-                                self.buf.str_uoff64(9, 31, (k * 8) as u32);
-                            }
+            Value::Call { callee, args, .. } => match callee {
+                Callee::Direct(target_id) => {
+                    let extra = args.len().saturating_sub(8);
+                    let stack_bytes = (((extra * 8) + 15) & !15) as u32;
+                    if stack_bytes > 0 {
+                        self.sub_sp(stack_bytes);
+                        for (k, arg) in args[8..].iter().enumerate() {
+                            self.load_operand(ctx, arg, 9);
+                            self.buf.str_uoff64(9, 31, (k * 8) as u32);
                         }
-                        for (i, arg) in args.iter().take(8).enumerate() {
-                            self.load_operand(ctx, arg, i as u32);
-                        }
-                        let lbl = self.fn_labels[target_id];
-                        self.buf.bl(lbl);
-                        if stack_bytes > 0 {
-                            let mut rem = stack_bytes;
-                            while rem > 0 {
-                                let step = rem.min(4080);
-                                self.buf.add_imm64(31, 31, step);
-                                rem -= step;
-                            }
-                        }
-                        did_call = true;
                     }
-                    Callee::Indirect(cls_var) => {
-                        let extra = args.len().saturating_sub(7);
-                        let stack_bytes = (((extra * 8) + 15) & !15) as u32;
-                        if stack_bytes > 0 {
-                            self.sub_sp(stack_bytes);
-                            for (k, arg) in args[7..].iter().enumerate() {
-                                self.load_operand(ctx, arg, 9);
-                                self.buf.str_uoff64(9, 31, (k * 8) as u32);
-                            }
-                        }
-                        self.load_var(ctx, *cls_var, 0);
-                        for (i, arg) in args.iter().take(7).enumerate() {
-                            self.load_operand(ctx, arg, (i + 1) as u32);
-                        }
-                        // Closure object layout: [fn_ptr, capture_0, capture_1, ...]
-                        self.buf.ldr_uoff64(16, 0, 0);
-                        self.buf.blr(16);
-                        if stack_bytes > 0 {
-                            let mut rem = stack_bytes;
-                            while rem > 0 {
-                                let step = rem.min(4080);
-                                self.buf.add_imm64(31, 31, step);
-                                rem -= step;
-                            }
-                        }
-                        did_call = true;
+                    for (i, arg) in args.iter().take(8).enumerate() {
+                        self.load_operand(ctx, arg, i as u32);
                     }
-                    Callee::Op { .. } => {
-                        self.errors.push(AsmError::new(
-                            AsmErrorKind::Unsupported,
-                            format!(
-                                "effect call in `{}` is not supported on target `asm` yet",
-                                f.name
-                            ),
-                        ));
-                    }
-                }
-                if did_call {
-                    if let Some(fail_edge) = on_fail {
-                        match fail_edge {
-                            emela_lir::OnFail::Handle { error, body } => {
-                                let ok_lbl = self.buf.new_label();
-                                self.buf.cbz(true, 1, ok_lbl);
-                                self.store_var(ctx, *error, 1);
-                                self.emit_seq(f, ctx, *body, None);
-                                self.buf.bind(ok_lbl);
-                            }
-                            emela_lir::OnFail::Break(_) | emela_lir::OnFail::Propagate => {
-                                self.errors.push(AsmError::new(
-                                    AsmErrorKind::Internal,
-                                    format!("unlowered Flow IR failure edge in `{}`", f.name),
-                                ));
-                            }
+                    let lbl = self.fn_labels[target_id];
+                    self.buf.bl(lbl);
+                    if stack_bytes > 0 {
+                        let mut rem = stack_bytes;
+                        while rem > 0 {
+                            let step = rem.min(4080);
+                            self.buf.add_imm64(31, 31, step);
+                            rem -= step;
                         }
                     }
                     if let Some(d) = dst {
                         self.store_var(ctx, d, 0);
                     }
                 }
-            }
+                Callee::Indirect(cls_var) => {
+                    let extra = args.len().saturating_sub(7);
+                    let stack_bytes = (((extra * 8) + 15) & !15) as u32;
+                    if stack_bytes > 0 {
+                        self.sub_sp(stack_bytes);
+                        for (k, arg) in args[7..].iter().enumerate() {
+                            self.load_operand(ctx, arg, 9);
+                            self.buf.str_uoff64(9, 31, (k * 8) as u32);
+                        }
+                    }
+                    self.load_var(ctx, *cls_var, 0);
+                    for (i, arg) in args.iter().take(7).enumerate() {
+                        self.load_operand(ctx, arg, (i + 1) as u32);
+                    }
+                    // Closure object layout: [fn_ptr, capture_0, capture_1, ...]
+                    self.buf.ldr_uoff64(16, 0, 0);
+                    self.buf.blr(16);
+                    if stack_bytes > 0 {
+                        let mut rem = stack_bytes;
+                        while rem > 0 {
+                            let step = rem.min(4080);
+                            self.buf.add_imm64(31, 31, step);
+                            rem -= step;
+                        }
+                    }
+                    if let Some(d) = dst {
+                        self.store_var(ctx, d, 0);
+                    }
+                }
+                Callee::Op {
+                    handler,
+                    effect,
+                    op,
+                } => {
+                    self.emit_m7_callee_op(f, ctx, dst, *handler, *effect, *op, args);
+                }
+            },
             Value::Runtime { op, args } => match op {
                 RuntimeOp::DebugPrint => {
                     if let Some(arg) = args.first() {
@@ -10363,20 +13256,10 @@ impl<'a> AArch64Emitter<'a> {
                         self.buf.bl(self.write_stderr_helper);
                     }
                 }
-                RuntimeOp::Defect | RuntimeOp::DefectAt => {
-                    if let Some(arg) = args.first() {
-                        self.load_operand(ctx, arg, 0);
-                        self.buf.b(self.defect_str_helper);
-                    }
-                }
                 RuntimeOp::ShowString => {
                     if let (Some(d), Some(arg)) = (dst, args.first()) {
-                        let q = self.intern_string("\"");
-                        self.buf.adr(0, q);
-                        self.load_operand(ctx, arg, 1);
-                        self.buf.bl(self.concat2_helper);
-                        self.buf.adr(1, q);
-                        self.buf.bl(self.concat2_helper);
+                        self.load_operand(ctx, arg, 0);
+                        self.buf.bl(self.show_string_helper);
                         self.store_var(ctx, d, 0);
                     }
                 }
@@ -10388,7 +13271,6 @@ impl<'a> AArch64Emitter<'a> {
                             self.buf.bl(self.concat2_helper);
                             self.store_var(ctx, d, 0);
                         } else if args.len() > 2 {
-                            // One-shot N-part concatenation: single allocation + single copy pass!
                             let stack_bytes = (((args.len() * 8) + 15) & !15) as u32;
                             self.sub_sp(stack_bytes);
                             for (k, arg) in args.iter().enumerate() {
@@ -10407,97 +13289,98 @@ impl<'a> AArch64Emitter<'a> {
                             self.store_var(ctx, d, 0);
                         } else if let Some(first) = args.first() {
                             self.load_operand(ctx, first, 9);
+                            self.emit_inline_dup(9);
                             self.store_var(ctx, d, 9);
                         }
                     }
                 }
-                RuntimeOp::Retire
+                RuntimeOp::Defect
+                | RuntimeOp::DefectAt
+                | RuntimeOp::Retire
                 | RuntimeOp::DefectTake
                 | RuntimeOp::DefectResume
                 | RuntimeOp::Hold
                 | RuntimeOp::Unhold
                 | RuntimeOp::Yield
                 | RuntimeOp::YieldPerform => {
-                    self.errors.push(AsmError::new(
-                        AsmErrorKind::Unsupported,
-                        format!(
-                            "runtime operation `{}` in `{}` is not supported on target `asm` yet",
-                            op.name(),
-                            f.name
-                        ),
-                    ));
+                    self.emit_m7_runtime_op(f, ctx, dst, *op, args);
                 }
             },
             Value::Builtin { op, args } => self.emit_builtin(f, ctx, dst, *op, args),
             Value::Make { ctor, args } => {
                 if let Some(d) = dst {
+                    let is_error = self.m.core.enums[ctor.enum_id].error;
                     if f.vars[d].repr != Repr::Ref {
                         // Unit-only enum (all variants have 0 fields): immediate integer tag.
                         self.buf.load_imm64(9, ctor.variant as u64);
                         self.store_var(ctx, d, 9);
+                    } else if args.is_empty() {
+                        // Nullary boxed constructor: static immortal rodata object (`rc = 0`).
+                        let lbl = if is_error {
+                            self.emit_m7_static_error_ctor(*ctor)
+                        } else {
+                            self.intern_static_ctor(ctor.variant as u32)
+                        };
+                        self.buf.adr(9, lbl);
+                        self.store_var(ctx, d, 9);
                     } else {
                         // Heap enum/record object: [u64 tag, field_0, field_1, ...]
-                        let shallow =
-                            shallow_rc_fields(&self.m.core, &self.deep_drop_plans, f.vars[d].ty);
-                        let has_deep = self.deep_drop_plans.contains_key(&f.vars[d].ty);
                         if let Some(old_v) = reuse_var {
-                            // Perceus static constructor reuse (`LirRules::reuse`): release old
-                            // RC fields using `old_v`'s exact type before overwriting!
-                            debug_assert_eq!(f.vars[old_v].ty, f.vars[d].ty);
+                            // Perceus static constructor reuse (`LirRules::reuse`): drop every old
+                            // `Repr::Ref` field in slot order BEFORE overwriting the slots, and
+                            // keep `old_v` in a 16-byte aligned stack temp so `d` never clobbers
+                            // coalesced operand reads before all fields are written.
+                            self.buf.sub_imm64(31, 31, 16);
                             self.load_var(ctx, old_v, 11);
-                            if let Some(old_fields) = shallow_rc_fields(
-                                &self.m.core,
-                                &self.deep_drop_plans,
-                                f.vars[old_v].ty,
-                            ) && !old_fields.is_empty()
-                            {
-                                self.buf.mov_reg(16, 11);
-                                self.emit_drop_shallow_fields_x16(&old_fields);
-                                self.buf.mov_reg(11, 16);
-                            } else if let Some(plan) = self.deep_drop_plans.get(&f.vars[old_v].ty)
-                                && let Some(v_fields) = plan.variants.get(ctor.variant)
-                                && !v_fields.is_empty()
-                            {
-                                let v_fields = v_fields.clone();
-                                self.buf.stp_pre(11, 31, 31, -16);
-                                for (off, act) in v_fields {
-                                    self.buf.ldr_uoff64(11, 31, 0);
-                                    self.emit_drop_field_action_from_reg(11, off, act);
+                            self.buf.str_uoff64(11, 31, 0);
+                            for (i, arg) in args.iter().enumerate() {
+                                if operand_repr(f, arg) == Repr::Ref {
+                                    self.buf.ldr_uoff64(10, 31, 0);
+                                    self.buf.ldr_uoff64(9, 10, ((i + 1) * 8) as u32);
+                                    self.emit_inline_drop(9);
                                 }
-                                self.buf.ldp_post(11, 10, 31, 16);
                             }
-                        } else if let Some(class) = rc_block_size_class(&self.m.core, f.vars[d].ty)
-                        {
-                            self.emit_inline_alloc_block_rc(class, 11);
+                            self.buf.ldr_uoff64(11, 31, 0);
+                            self.buf.add_imm64(31, 31, 16);
+                            if ctor.variant == 0 {
+                                self.buf.str_uoff64(31, 11, 0);
+                            } else {
+                                self.buf.load_imm64(9, ctor.variant as u64);
+                                self.buf.str_uoff64(9, 11, 0);
+                            }
+                            for (i, arg) in args.iter().enumerate() {
+                                self.load_operand(ctx, arg, 9);
+                                self.buf.str_uoff64(9, 11, ((i + 1) * 8) as u32);
+                            }
+                            self.store_var(ctx, d, 11);
                         } else {
                             let bytes = ((1 + args.len()) * 8) as u32;
-                            self.emit_inline_alloc(bytes, 11);
-                        }
-                        self.store_var(ctx, d, 11);
-                        let tag_word = if self.m.core.enums[ctor.enum_id].error {
-                            ((u32::from(ctor.enum_id.into_raw()) as u64) << 32)
-                                | (ctor.variant as u64)
-                        } else {
-                            ctor.variant as u64
-                        };
-                        if tag_word == 0 {
-                            self.buf.str_uoff64(31, 11, 0);
-                        } else {
-                            self.buf.load_imm64(9, tag_word);
-                            self.buf.str_uoff64(9, 11, 0);
-                        }
-                        let pin_fields = shallow.is_none() && !has_deep;
-                        for (i, arg) in args.iter().enumerate() {
-                            if pin_fields && self.is_rc_tracked_operand(f, arg) {
-                                self.load_operand(ctx, arg, 9);
-                                self.emit_pin_rc_shared_reg(9);
-                                let obj_r = self.gpr_operand(ctx, &Operand::Var(d), 10);
-                                self.buf.str_uoff64(9, obj_r, ((i + 1) * 8) as u32);
+                            if let Some(mask) = compute_ref_mask_bits(f, 1, args) {
+                                self.emit_inline_alloc_rc(bytes, mask, 11);
                             } else {
-                                let ar = self.gpr_operand(ctx, arg, 9);
-                                let obj_r = self.gpr_operand(ctx, &Operand::Var(d), 10);
-                                self.buf.str_uoff64(ar, obj_r, ((i + 1) * 8) as u32);
+                                let ext_lbl =
+                                    self.intern_ext_desc_blob(build_ext_mask_blob(f, 1, args));
+                                self.buf.load_imm64(0, bytes as u64);
+                                self.buf.adr(1, ext_lbl);
+                                self.buf.load_imm64(9, DESC_EXT);
+                                self.buf.orr_reg(true, 1, 1, 9);
+                                self.buf.bl(self.alloc_rc_helper);
+                                self.buf.mov_reg(11, 0);
                             }
+                            if is_error {
+                                self.emit_m7_tag_error_obj(ctor.enum_id, 11);
+                            }
+                            if ctor.variant == 0 {
+                                self.buf.str_uoff64(31, 11, 0);
+                            } else {
+                                self.buf.load_imm64(9, ctor.variant as u64);
+                                self.buf.str_uoff64(9, 11, 0);
+                            }
+                            for (i, arg) in args.iter().enumerate() {
+                                self.load_operand(ctx, arg, 9);
+                                self.buf.str_uoff64(9, 11, ((i + 1) * 8) as u32);
+                            }
+                            self.store_var(ctx, d, 11);
                         }
                     }
                 }
@@ -10521,7 +13404,6 @@ impl<'a> AArch64Emitter<'a> {
                     self.load_var(ctx, *v, 9);
                     if f.vars[*v].repr == Repr::Ref {
                         self.buf.ldr_uoff64(9, 9, 0);
-                        self.buf.and_low_bits_mask(true, 9, 9, 32);
                     }
                     self.store_var(ctx, d, 9);
                 }
@@ -10538,25 +13420,24 @@ impl<'a> AArch64Emitter<'a> {
                         self.buf.movz(9, 0, 0);
                         self.store_var(ctx, d, 9);
                     } else {
-                        if let Some(class) = rc_block_size_class(&self.m.core, f.vars[d].ty) {
-                            self.emit_inline_alloc_block_rc(class, 11);
+                        let bytes = (elems.len() * 8) as u32;
+                        if let Some(mask) = compute_ref_mask_bits(f, 0, elems) {
+                            self.emit_inline_alloc_rc(bytes, mask, 11);
                         } else {
-                            let bytes = (elems.len() * 8) as u32;
-                            self.emit_inline_alloc(bytes, 11);
+                            let ext_lbl =
+                                self.intern_ext_desc_blob(build_ext_mask_blob(f, 0, elems));
+                            self.buf.load_imm64(0, bytes as u64);
+                            self.buf.adr(1, ext_lbl);
+                            self.buf.load_imm64(9, DESC_EXT);
+                            self.buf.orr_reg(true, 1, 1, 9);
+                            self.buf.bl(self.alloc_rc_helper);
+                            self.buf.mov_reg(11, 0);
                         }
-                        self.store_var(ctx, d, 11);
-                        let pin_fields =
-                            shallow_rc_fields(&self.m.core, &self.deep_drop_plans, f.vars[d].ty)
-                                .is_none()
-                                && !self.deep_drop_plans.contains_key(&f.vars[d].ty);
                         for (i, elem) in elems.iter().enumerate() {
                             self.load_operand(ctx, elem, 9);
-                            if pin_fields && self.is_rc_tracked_operand(f, elem) {
-                                self.emit_pin_rc_shared_reg(9);
-                            }
-                            let obj_r = self.gpr_operand(ctx, &Operand::Var(d), 10);
-                            self.buf.str_uoff64(9, obj_r, (i * 8) as u32);
+                            self.buf.str_uoff64(9, 11, (i * 8) as u32);
                         }
+                        self.store_var(ctx, d, 11);
                     }
                 }
             }
@@ -10579,13 +13460,6 @@ impl<'a> AArch64Emitter<'a> {
                         self.buf.sub_reg(false, 10, lim_r, iv_r);
                         let arr_r = self.gpr_operand(ctx, &Operand::Var(fb.acc), 11);
                         self.load_operand(ctx, &elems[0], 9);
-                        if !matches!(
-                            list_drop_mode(&self.m.core, &self.deep_drop_plans, f.vars[d].ty),
-                            ListDropMode::DeepElem(_)
-                        ) && self.is_rc_tracked_operand(f, &elems[0])
-                        {
-                            self.emit_pin_rc_shared_reg(9);
-                        }
                         self.buf.str_reg_lsl3(9, arr_r, 10);
                         self.store_var(ctx, d, arr_r);
                         return;
@@ -10596,21 +13470,23 @@ impl<'a> AArch64Emitter<'a> {
                     } else {
                         self.buf.movz(9, 0, 0);
                     }
-                    self.store_var(ctx, d, 9);
-                    let pin_elems = matches!(
-                        list_drop_mode(&self.m.core, &self.deep_drop_plans, f.vars[d].ty),
-                        ListDropMode::Plain
-                    );
-                    for elem in elems.iter().rev() {
-                        self.emit_inline_alloc_block_rc(1, 11);
-                        self.load_operand(ctx, elem, 9);
-                        if pin_elems && self.is_rc_tracked_operand(f, elem) {
-                            self.emit_pin_rc_shared_reg(9);
+                    if elems.is_empty() {
+                        self.store_var(ctx, d, 9);
+                    } else {
+                        self.buf.sub_imm64(31, 31, 16);
+                        self.buf.str_uoff64(9, 31, 0);
+                        for elem in elems.iter().rev() {
+                            let mask = 0b10u64 | u64::from(operand_repr(f, elem) == Repr::Ref);
+                            self.emit_inline_alloc_rc(16, mask, 11);
+                            self.load_operand(ctx, elem, 9);
+                            self.buf.ldr_uoff64(10, 31, 0);
+                            self.buf.str_uoff64(9, 11, 0);
+                            self.buf.str_uoff64(10, 11, 8);
+                            self.buf.str_uoff64(11, 31, 0);
                         }
-                        self.load_var(ctx, d, 10);
-                        self.buf.str_uoff64(9, 11, 0);
-                        self.buf.str_uoff64(10, 11, 8);
-                        self.store_var(ctx, d, 11);
+                        self.buf.ldr_uoff64(9, 31, 0);
+                        self.buf.add_imm64(31, 31, 16);
+                        self.store_var(ctx, d, 9);
                     }
                 }
             }
@@ -10641,19 +13517,25 @@ impl<'a> AArch64Emitter<'a> {
                     // Closure layout: [fn_ptr: u64, capture_0, capture_1, ...]
                     let bytes = ((1 + captures.len()) * 8) as u64;
                     self.buf.load_imm64(0, bytes);
-                    self.buf.bl(self.alloc_helper);
-                    self.store_var(ctx, d, 0);
+                    if let Some(mask) = compute_capture_mask_bits(f, 1, captures) {
+                        self.buf.load_imm64(1, mask);
+                    } else {
+                        let ext_lbl =
+                            self.intern_ext_desc_blob(build_ext_capture_mask_blob(f, 1, captures));
+                        self.buf.adr(1, ext_lbl);
+                        self.buf.load_imm64(9, DESC_EXT);
+                        self.buf.orr_reg(true, 1, 1, 9);
+                    }
+                    self.buf.bl(self.alloc_rc_helper);
+                    self.buf.mov_reg(11, 0);
                     let fn_lbl = self.fn_labels[function];
                     self.buf.adr(9, fn_lbl);
-                    self.buf.str_uoff64(9, 0, 0);
+                    self.buf.str_uoff64(9, 11, 0);
                     for (i, &cap) in captures.iter().enumerate() {
                         self.load_var(ctx, cap, 9);
-                        if self.is_rc_tracked_var(f, cap) {
-                            self.emit_pin_rc_shared_reg(9);
-                        }
-                        self.load_var(ctx, d, 10);
-                        self.buf.str_uoff64(9, 10, ((i + 1) * 8) as u32);
+                        self.buf.str_uoff64(9, 11, ((i + 1) * 8) as u32);
                     }
+                    self.store_var(ctx, d, 11);
                 }
             }
             Value::EnvGet { env, index } => {
@@ -10670,35 +13552,19 @@ impl<'a> AArch64Emitter<'a> {
                     self.store_var(ctx, d, 9);
                 }
             }
-            Value::IsError { error, enum_id } => {
-                if let Some(d) = dst {
-                    self.load_var(ctx, *error, 9);
-                    self.buf.ldr_uoff64(9, 9, 0);
-                    self.buf.lsr_imm64(9, 9, 32);
-                    self.buf
-                        .load_imm64(10, u32::from(enum_id.into_raw()) as u64);
-                    self.buf.cmp_reg(true, 9, 10);
-                    let d_reg = Self::gpr_dst(ctx, Some(d), 9);
-                    self.buf.cset(d_reg, Cond::Eq);
-                    self.finish_gpr_dst(ctx, Some(d), d_reg);
-                }
-            }
-            Value::AsError { error, .. } => {
-                if let Some(d) = dst {
-                    let r = self.gpr_operand(ctx, &Operand::Var(*error), 9);
-                    self.finish_gpr_dst(ctx, Some(d), r);
-                }
-            }
-            Value::FnRef(_)
-            | Value::Closure(_)
-            | Value::EvLookup { .. }
+            Value::EvLookup { .. }
             | Value::EvExtend { .. }
             | Value::Handler { .. }
-            | Value::Fiber { .. } => {
+            | Value::Fiber { .. }
+            | Value::IsError { .. }
+            | Value::AsError { .. } => {
+                self.emit_m7_value(f, ctx, dst, value);
+            }
+            Value::FnRef(_) | Value::Closure(_) => {
                 self.errors.push(AsmError::new(
                     AsmErrorKind::Unsupported,
                     format!(
-                        "effect construct in `{}` is not supported on target `asm` yet",
+                        "unconverted closure construct in `{}` is not supported on target `asm`",
                         f.name
                     ),
                 ));
@@ -10774,10 +13640,63 @@ impl<'a> AArch64Emitter<'a> {
             return;
         }
         if ty == PrimTy::String {
-            self.errors.push(AsmError::new(
-                AsmErrorKind::Unsupported,
-                "string primitive comparison is not supported on target `asm` yet",
-            ));
+            match op {
+                PrimOp::Eq => {
+                    self.load_operand(ctx, &args[0], 0);
+                    self.load_operand(ctx, &args[1], 1);
+                    self.buf.bl(self.str_eq_helper);
+                    if let Some(d) = dst {
+                        self.store_var(ctx, d, 0);
+                    }
+                }
+                PrimOp::Ne => {
+                    self.load_operand(ctx, &args[0], 0);
+                    self.load_operand(ctx, &args[1], 1);
+                    self.buf.bl(self.str_eq_helper);
+                    self.buf.cmp_imm(false, 0, 0);
+                    self.buf.cset(0, Cond::Eq);
+                    if let Some(d) = dst {
+                        self.store_var(ctx, d, 0);
+                    }
+                }
+                PrimOp::Lt | PrimOp::Le | PrimOp::Gt | PrimOp::Ge => {
+                    self.load_operand(ctx, &args[0], 0);
+                    self.load_operand(ctx, &args[1], 1);
+                    self.buf.bl(self.str_cmp_helper);
+                    self.buf.cmp_imm(true, 0, 0);
+                    let cond = match op {
+                        PrimOp::Lt => Cond::Lt,
+                        PrimOp::Le => Cond::Le,
+                        PrimOp::Gt => Cond::Gt,
+                        PrimOp::Ge => Cond::Ge,
+                        PrimOp::Add
+                        | PrimOp::Sub
+                        | PrimOp::Mul
+                        | PrimOp::Div
+                        | PrimOp::Rem
+                        | PrimOp::Neg
+                        | PrimOp::Not
+                        | PrimOp::Eq
+                        | PrimOp::Ne => unreachable!(),
+                    };
+                    self.buf.cset(0, cond);
+                    if let Some(d) = dst {
+                        self.store_var(ctx, d, 0);
+                    }
+                }
+                PrimOp::Add
+                | PrimOp::Sub
+                | PrimOp::Mul
+                | PrimOp::Div
+                | PrimOp::Rem
+                | PrimOp::Neg
+                | PrimOp::Not => {
+                    self.errors.push(AsmError::new(
+                        AsmErrorKind::Unsupported,
+                        format!("string primitive `{op:?}` is not supported on target `asm`"),
+                    ));
+                }
+            }
             return;
         }
         let is64 = matches!(ty, PrimTy::I64 | PrimTy::U64);
@@ -11011,7 +13930,19 @@ impl<'a> AArch64Emitter<'a> {
                 self.buf.cset(d_reg, cond);
                 self.finish_gpr_dst(ctx, dst, d_reg);
             }
-            PrimOp::Rem | PrimOp::Not => {
+            PrimOp::Rem => {
+                let d0 = self.f64_operand(ctx, &args[0], 0);
+                if d0 != 0 {
+                    self.buf.fmov_d(0, d0);
+                }
+                let d1 = self.f64_operand(ctx, &args[1], 1);
+                if d1 != 1 {
+                    self.buf.fmov_d(1, d1);
+                }
+                self.buf.bl(self.fmod_helper);
+                self.finish_f64_dst(ctx, dst, 0);
+            }
+            PrimOp::Not => {
                 self.errors.push(AsmError::new(
                     AsmErrorKind::Unsupported,
                     format!(
@@ -11202,10 +14133,11 @@ impl<'a> AArch64Emitter<'a> {
                 }
                 self.load_operand(ctx, &args[1], 10);
                 // Spec [target.number]: negative shift count -> defect!
-                self.buf.cmp_imm(false, 10, 0);
-                self.buf.b_cond(Cond::Lt, self.defect_shift);
+                let raise_shift = self.buf.new_label();
                 let clamped = self.buf.new_label();
                 let done = self.buf.new_label();
+                self.buf.cmp_imm(false, 10, 0);
+                self.buf.b_cond(Cond::Lt, raise_shift);
                 self.buf.cmp_imm(false, 10, width);
                 self.buf.b_cond(Cond::Ge, clamped);
                 if is_left {
@@ -11224,6 +14156,12 @@ impl<'a> AArch64Emitter<'a> {
                     self.buf.movz(11, (width - 1) as u16, 0);
                     self.buf.asrv_reg(is64, 9, 9, 11);
                 } else {
+                    self.buf.movz(9, 0, 0);
+                }
+                self.buf.b(done);
+                self.buf.bind(raise_shift);
+                self.emit_neg_shift_defect(ctx, &args[1]);
+                if self.effect_needs.needs_rt_state {
                     self.buf.movz(9, 0, 0);
                 }
                 self.buf.bind(done);
@@ -11247,8 +14185,10 @@ impl<'a> AArch64Emitter<'a> {
                 //    to i64::MIN / i64::MAX.
                 // 3. `sxtw x10, w9; cmp x9, x10; b.ne defect` holds iff `x9 in [i32::MIN, i32::MAX]`!
                 let d_in = self.f64_operand(ctx, &args[0], 0);
+                let raise_float = self.buf.new_label();
+                let done_float = self.buf.new_label();
                 self.buf.fcmp_d(d_in, d_in);
-                self.buf.b_cond(Cond::Vs, self.defect_float_range);
+                self.buf.b_cond(Cond::Vs, raise_float);
                 let out = Self::gpr_dst(ctx, dst, 9);
                 if op == Builtin::FloatFloor {
                     self.buf.fcvtms_from_d(true, out, d_in);
@@ -11261,7 +14201,14 @@ impl<'a> AArch64Emitter<'a> {
                 }
                 self.buf.sxtw(10, out);
                 self.buf.cmp_reg(true, out, 10);
-                self.buf.b_cond(Cond::Ne, self.defect_float_range);
+                self.buf.b_cond(Cond::Ne, raise_float);
+                self.buf.b(done_float);
+                self.buf.bind(raise_float);
+                self.emit_float_range_defect(ctx, &args[0]);
+                if self.effect_needs.needs_rt_state {
+                    self.buf.movz(out, 0, 0);
+                }
+                self.buf.bind(done_float);
                 self.finish_gpr_dst(ctx, dst, out);
             }
             Builtin::StringByteSize => {
@@ -11269,6 +14216,91 @@ impl<'a> AArch64Emitter<'a> {
                 self.buf.ldr_uoff64(9, 9, 0);
                 if let Some(d) = dst {
                     self.store_var(ctx, d, 9);
+                }
+            }
+            Builtin::StringLength => {
+                self.load_operand(ctx, &args[0], 0);
+                self.buf.bl(self.string_length_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, 0);
+                }
+            }
+            Builtin::StringChars => {
+                self.load_operand(ctx, &args[0], 0);
+                self.buf.bl(self.string_chars_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, 0);
+                }
+            }
+            Builtin::StringSplit => {
+                self.load_operand(ctx, &args[0], 0);
+                self.load_operand(ctx, &args[1], 1);
+                self.buf.bl(self.string_split_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, 0);
+                }
+            }
+            Builtin::StringContains => {
+                self.load_operand(ctx, &args[0], 0);
+                self.load_operand(ctx, &args[1], 1);
+                self.buf.bl(self.string_contains_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, 0);
+                }
+            }
+            Builtin::StringStartsWith => {
+                self.load_operand(ctx, &args[0], 0);
+                self.load_operand(ctx, &args[1], 1);
+                self.buf.bl(self.string_starts_with_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, 0);
+                }
+            }
+            Builtin::StringEndsWith => {
+                self.load_operand(ctx, &args[0], 0);
+                self.load_operand(ctx, &args[1], 1);
+                self.buf.bl(self.string_ends_with_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, 0);
+                }
+            }
+            Builtin::StringTrim => {
+                self.load_operand(ctx, &args[0], 0);
+                self.buf.bl(self.string_trim_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, 0);
+                }
+            }
+            Builtin::StringCodePoints => {
+                self.load_operand(ctx, &args[0], 0);
+                self.buf.bl(self.string_code_points_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, 0);
+                }
+            }
+            Builtin::StringFromCodePoint => {
+                self.load_operand(ctx, &args[0], 0);
+                self.buf.bl(self.string_from_code_point_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, 0);
+                }
+            }
+            Builtin::StringAsciiLower => {
+                self.load_operand(ctx, &args[0], 0);
+                self.buf.movz(1, u16::from(b'A'), 0);
+                self.buf.movz(2, u16::from(b'Z'), 0);
+                self.buf.bl(self.ascii_case_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, 0);
+                }
+            }
+            Builtin::StringAsciiUpper => {
+                self.load_operand(ctx, &args[0], 0);
+                self.buf.movz(1, u16::from(b'a'), 0);
+                self.buf.movz(2, u16::from(b'z'), 0);
+                self.buf.bl(self.ascii_case_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, 0);
                 }
             }
             Builtin::StringAppend => {
@@ -11288,42 +14320,11 @@ impl<'a> AArch64Emitter<'a> {
                 }
             }
             Builtin::ArrayFromList => {
+                let is_ref = dst.is_some_and(|d| array_elem_is_ref(&self.m.core, f.vars[d].ty));
                 self.load_operand(ctx, &args[0], 0);
+                self.buf.movz(1, u16::from(is_ref), 0);
                 self.buf.bl(self.array_from_list_helper);
                 if let Some(d) = dst {
-                    if array_deep_elem(&self.m.core, &self.deep_drop_plans, f.vars[d].ty).is_some()
-                    {
-                        // Array owns a reference to each copied deep-drop element: dup `1..=len`!
-                        self.buf.ldr_uoff64(11, 0, 0); // len
-                        self.buf.movz(16, 1, 0);
-                        let dup_lp = self.buf.new_label();
-                        let dup_done = self.buf.new_label();
-                        self.buf.bind(dup_lp);
-                        self.buf.cmp_reg(true, 16, 11);
-                        self.buf.b_cond(Cond::Gt, dup_done);
-                        self.buf.ldr_reg_lsl3(9, 0, 16);
-                        self.emit_rc_dup_reg(9);
-                        self.buf.add_imm64(16, 16, 1);
-                        self.buf.b(dup_lp);
-                        self.buf.bind(dup_done);
-                    } else if let emela_core::Type::Array(inner) = self.m.core.ty(f.vars[d].ty)
-                        && self.is_rc_tracked_type(*inner)
-                    {
-                        // Pin RC-tracked elements copied from List so dropping the List never frees them!
-                        // Uses scratch-only regs (x9, x10, x11, x16) so x12..=x15 locals stay intact!
-                        self.buf.ldr_uoff64(11, 0, 0); // len
-                        self.buf.movz(16, 1, 0);
-                        let pin_lp = self.buf.new_label();
-                        let pin_done = self.buf.new_label();
-                        self.buf.bind(pin_lp);
-                        self.buf.cmp_reg(true, 16, 11);
-                        self.buf.b_cond(Cond::Gt, pin_done);
-                        self.buf.ldr_reg_lsl3(9, 0, 16);
-                        self.emit_pin_rc_shared_reg(9);
-                        self.buf.add_imm64(16, 16, 1);
-                        self.buf.b(pin_lp);
-                        self.buf.bind(pin_done);
-                    }
                     self.store_var(ctx, d, 0);
                 }
             }
@@ -11331,22 +14332,6 @@ impl<'a> AArch64Emitter<'a> {
                 self.load_operand(ctx, &args[0], 0);
                 self.buf.bl(self.array_to_list_helper);
                 if let Some(d) = dst {
-                    if matches!(
-                        list_drop_mode(&self.m.core, &self.deep_drop_plans, f.vars[d].ty),
-                        ListDropMode::DeepElem(_)
-                    ) {
-                        // Returned List owns its deep-drop elements: dup every head!
-                        self.buf.mov_reg(11, 0);
-                        let dl_lp = self.buf.new_label();
-                        let dl_done = self.buf.new_label();
-                        self.buf.bind(dl_lp);
-                        self.buf.cbz(true, 11, dl_done);
-                        self.buf.ldr_uoff64(9, 11, 0);
-                        self.emit_rc_dup_reg(9);
-                        self.buf.ldr_uoff64(11, 11, 8);
-                        self.buf.b(dl_lp);
-                        self.buf.bind(dl_done);
-                    }
                     self.store_var(ctx, d, 0);
                 }
             }
@@ -11362,17 +14347,6 @@ impl<'a> AArch64Emitter<'a> {
                 self.load_operand(ctx, &args[1], 1);
                 self.buf.bl(self.array_get_helper);
                 if let Some(d) = dst {
-                    if let Operand::Var(arr_v) = &args[0]
-                        && array_deep_elem(&self.m.core, &self.deep_drop_plans, f.vars[*arr_v].ty)
-                            .is_some()
-                    {
-                        let ag_none = self.buf.new_label();
-                        self.buf.ldr_uoff64(9, 0, 0); // tag: 0 = Some, 1 = None
-                        self.buf.cbnz(true, 9, ag_none);
-                        self.buf.ldr_uoff64(9, 0, 8); // elem
-                        self.emit_rc_dup_reg(9);
-                        self.buf.bind(ag_none);
-                    }
                     self.store_var(ctx, d, 0);
                 }
             }
@@ -11404,11 +14378,6 @@ impl<'a> AArch64Emitter<'a> {
                     } else {
                         let out = Self::gpr_dst(ctx, dst, 9);
                         self.buf.ldr_reg_lsl3(out, arr, eff_idx);
-                        if array_deep_elem(&self.m.core, &self.deep_drop_plans, f.vars[*arr_v].ty)
-                            .is_some()
-                        {
-                            self.emit_rc_dup_reg(out);
-                        }
                         self.finish_gpr_dst(ctx, dst, out);
                     }
                     return;
@@ -11440,11 +14409,8 @@ impl<'a> AArch64Emitter<'a> {
                     self.buf.bind(oob);
                     self.load_operand(ctx, &args[2], out);
                     self.buf.bind(done);
-                    if let Operand::Var(arr_v) = &args[0]
-                        && array_deep_elem(&self.m.core, &self.deep_drop_plans, f.vars[*arr_v].ty)
-                            .is_some()
-                    {
-                        self.emit_rc_dup_reg(out);
+                    if dst.is_some_and(|d| f.vars[d].repr == Repr::Ref) {
+                        self.emit_inline_dup(out);
                     }
                     self.finish_gpr_dst(ctx, dst, out);
                 }
@@ -11479,11 +14445,8 @@ impl<'a> AArch64Emitter<'a> {
                 } else {
                     let out = Self::gpr_dst(ctx, dst, 9);
                     self.buf.ldr_reg_lsl3(out, arr, eff_idx);
-                    if let Operand::Var(arr_v) = &args[0]
-                        && array_deep_elem(&self.m.core, &self.deep_drop_plans, f.vars[*arr_v].ty)
-                            .is_some()
-                    {
-                        self.emit_rc_dup_reg(out);
+                    if dst.is_some_and(|d| f.vars[d].repr == Repr::Ref) {
+                        self.emit_inline_dup(out);
                     }
                     self.finish_gpr_dst(ctx, dst, out);
                 }
@@ -11492,19 +14455,7 @@ impl<'a> AArch64Emitter<'a> {
                 self.load_operand(ctx, &args[0], 0);
                 self.load_operand(ctx, &args[1], 1);
                 self.load_operand(ctx, &args[2], 2);
-                if let Operand::Var(arr_v) = &args[0]
-                    && let Some(elem_ty) =
-                        array_deep_elem(&self.m.core, &self.deep_drop_plans, f.vars[*arr_v].ty)
-                {
-                    let drop_lbl = self.deep_drop_labels[&elem_ty];
-                    self.buf.adr(3, drop_lbl);
-                    self.buf.bl(self.array_set_rc_helper);
-                } else {
-                    if self.is_rc_tracked_operand(f, &args[2]) {
-                        self.emit_pin_rc_shared_reg(2);
-                    }
-                    self.buf.bl(self.array_set_helper);
-                }
+                self.buf.bl(self.array_set_helper);
                 if let Some(d) = dst {
                     self.store_var(ctx, d, 0);
                 }
@@ -11515,71 +14466,26 @@ impl<'a> AArch64Emitter<'a> {
                 self.load_operand(ctx, &args[2], 2);
                 self.buf.bl(self.array_slice_helper);
                 if let Some(d) = dst {
-                    if array_deep_elem(&self.m.core, &self.deep_drop_plans, f.vars[d].ty).is_some()
-                    {
-                        self.buf.ldr_uoff64(11, 0, 0);
-                        self.buf.movz(16, 1, 0);
-                        let dup_lp = self.buf.new_label();
-                        let dup_done = self.buf.new_label();
-                        self.buf.bind(dup_lp);
-                        self.buf.cmp_reg(true, 16, 11);
-                        self.buf.b_cond(Cond::Gt, dup_done);
-                        self.buf.ldr_reg_lsl3(9, 0, 16);
-                        self.emit_rc_dup_reg(9);
-                        self.buf.add_imm64(16, 16, 1);
-                        self.buf.b(dup_lp);
-                        self.buf.bind(dup_done);
-                    }
                     self.store_var(ctx, d, 0);
                 }
             }
             Builtin::ArrayConcat => {
+                let is_ref = dst.is_some_and(|d| array_elem_is_ref(&self.m.core, f.vars[d].ty));
                 self.load_operand(ctx, &args[0], 0);
+                self.buf.movz(1, u16::from(is_ref), 0);
                 self.buf.bl(self.array_concat_helper);
                 if let Some(d) = dst {
-                    if array_deep_elem(&self.m.core, &self.deep_drop_plans, f.vars[d].ty).is_some()
-                    {
-                        self.buf.ldr_uoff64(11, 0, 0);
-                        self.buf.movz(16, 1, 0);
-                        let dup_lp = self.buf.new_label();
-                        let dup_done = self.buf.new_label();
-                        self.buf.bind(dup_lp);
-                        self.buf.cmp_reg(true, 16, 11);
-                        self.buf.b_cond(Cond::Gt, dup_done);
-                        self.buf.ldr_reg_lsl3(9, 0, 16);
-                        self.emit_rc_dup_reg(9);
-                        self.buf.add_imm64(16, 16, 1);
-                        self.buf.b(dup_lp);
-                        self.buf.bind(dup_done);
-                    }
                     self.store_var(ctx, d, 0);
                 }
             }
             Builtin::ArrayMapRange => {
+                let is_ref = dst.is_some_and(|d| array_elem_is_ref(&self.m.core, f.vars[d].ty));
                 self.load_operand(ctx, &args[0], 0);
                 self.load_operand(ctx, &args[1], 1);
                 self.load_operand(ctx, &args[2], 2);
+                self.buf.movz(3, u16::from(is_ref), 0);
                 self.buf.bl(self.array_map_range_helper);
                 if let Some(d) = dst {
-                    if array_deep_elem(&self.m.core, &self.deep_drop_plans, f.vars[d].ty).is_none()
-                        && let emela_core::Type::Array(inner) = self.m.core.ty(f.vars[d].ty)
-                        && self.is_rc_tracked_type(*inner)
-                    {
-                        // Array of untracked RC elements (`Array[Array[_]]` / `Array[Point]`):
-                        // pin each element as sticky-shared using scratch-only regs (x9, x10, x11, x16)!
-                        self.buf.ldr_uoff64(11, 0, 0); // len
-                        self.buf.movz(16, 1, 0);
-                        let pin_lp = self.buf.new_label();
-                        let pin_done = self.buf.new_label();
-                        self.buf.bind(pin_lp);
-                        self.buf.cmp_reg(true, 16, 11);
-                        self.buf.b_cond(Cond::Gt, pin_done);
-                        self.buf.ldr_reg_lsl3(9, 0, 16);
-                        self.emit_pin_rc_shared_reg(9);
-                        self.buf.add_imm64(16, 16, 1);
-                        self.buf.b(pin_lp);
-                        self.buf.bind(pin_done);
-                    }
                     self.store_var(ctx, d, 0);
                 }
             }
@@ -11614,6 +14520,13 @@ impl<'a> AArch64Emitter<'a> {
                     self.store_var(ctx, d, 0);
                 }
             }
+            Builtin::FloatToString => {
+                self.load_operand(ctx, &args[0], 0);
+                self.buf.bl(self.float_to_str_helper);
+                if let Some(d) = dst {
+                    self.store_var(ctx, d, 0);
+                }
+            }
             Builtin::UInt64ToString => {
                 self.load_operand(ctx, &args[0], 0);
                 self.buf.bl(self.uint_to_str_helper);
@@ -11621,20 +14534,23 @@ impl<'a> AArch64Emitter<'a> {
                     self.store_var(ctx, d, 0);
                 }
             }
-            // Explicit burndown list of not-yet-implemented builtins (no `_` wildcard allowed!).
-            Builtin::StringLength
-            | Builtin::StringContains
-            | Builtin::StringStartsWith
-            | Builtin::StringEndsWith
-            | Builtin::StringSplit
-            | Builtin::StringChars
-            | Builtin::StringTrim
-            | Builtin::StringCodePoints
-            | Builtin::StringFromCodePoint
-            | Builtin::StringAsciiLower
-            | Builtin::StringAsciiUpper
-            | Builtin::ShowNested
-            | Builtin::IntParse
+            Builtin::BytesFromList
+            | Builtin::BytesToList
+            | Builtin::BytesSize
+            | Builtin::BytesGet
+            | Builtin::BytesSlice
+            | Builtin::BytesConcat
+            | Builtin::BytesEncodeUtf8
+            | Builtin::BytesDecodeValidUtf8 => {
+                self.emit_bytes_builtin(f, ctx, dst, op, args);
+            }
+            Builtin::CellNew | Builtin::CellGet | Builtin::CellSet => {
+                self.emit_cell_builtin(f, ctx, dst, op, args);
+            }
+            Builtin::Panic | Builtin::Todo | Builtin::AssertFail => {
+                self.emit_m7_builtin_defect(f, ctx, op, args);
+            }
+            Builtin::IntParse
             | Builtin::IntCheckedAdd
             | Builtin::IntCheckedSub
             | Builtin::Int64CheckedAdd
@@ -11653,26 +14569,15 @@ impl<'a> AArch64Emitter<'a> {
             | Builtin::UInt64Parse
             | Builtin::UInt64CheckedAdd
             | Builtin::UInt64CheckedSub
-            | Builtin::FloatToString
-            | Builtin::FloatParse
-            | Builtin::BytesFromList
-            | Builtin::BytesToList
-            | Builtin::BytesSize
-            | Builtin::BytesGet
-            | Builtin::BytesSlice
-            | Builtin::BytesConcat
-            | Builtin::BytesEncodeUtf8
-            | Builtin::BytesDecodeValidUtf8
-            | Builtin::Panic
-            | Builtin::Todo
+            | Builtin::FloatParse => {
+                self.emit_numeric_builtin(f, ctx, dst, op, args);
+            }
+            // Explicit burndown list of not-yet-implemented builtins (no `_` wildcard allowed!).
+            Builtin::ShowNested
             | Builtin::Dbg
             | Builtin::Inspect
-            | Builtin::CellNew
-            | Builtin::CellGet
-            | Builtin::CellSet
             | Builtin::ShowString
-            | Builtin::DebugPrint
-            | Builtin::AssertFail => {
+            | Builtin::DebugPrint => {
                 self.errors.push(AsmError::new(
                     AsmErrorKind::Unsupported,
                     format!(
@@ -11680,6 +14585,100 @@ impl<'a> AArch64Emitter<'a> {
                         f.name
                     ),
                 ));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod demand_tests {
+    use super::{
+        collect_bytes_runtime_needs, collect_effect_runtime_needs, collect_host_runtime_needs,
+        collect_numeric_runtime_needs,
+    };
+    use crate::{Entry, compile_for_platform, platform::Platform};
+
+    #[test]
+    fn numeric_only_module_excludes_bytes_and_m7_helpers() {
+        let mut core = emela_core::Module::default();
+        core.functions.alloc(emela_core::Function {
+            name: "main".to_owned(),
+            exported: true,
+            host_exports: Vec::new(),
+            type_params: 0,
+            set_params: Vec::new(),
+            params: Vec::new(),
+            ret: emela_core::TypeId::INT,
+            fails: false,
+            suspends: false,
+            constant: false,
+            external: None,
+            sets: None,
+            body: emela_core::Expr::Binary {
+                op: emela_core::BinOp::Add,
+                ty: emela_core::OpTy::Int,
+                lhs: Box::new(emela_core::Expr::Lit(emela_core::Lit::Int(1))),
+                rhs: Box::new(emela_core::Expr::Lit(emela_core::Lit::Int(2))),
+            },
+        });
+
+        let opts = emela_lir::opt::Options::default();
+        let mut lir = emela_lir::from_core(core.clone()).expect("lower to Flow IR");
+        emela_lir::to_heap_with_options(&mut lir, true, opts);
+
+        let bytes_needs = collect_bytes_runtime_needs(&lir);
+        assert!(
+            !bytes_needs.from_list
+                && !bytes_needs.to_list
+                && !bytes_needs.get
+                && !bytes_needs.slice
+                && !bytes_needs.concat,
+            "numeric-only module unexpectedly requested Bytes helpers: {bytes_needs:?}"
+        );
+
+        let effect_needs = collect_effect_runtime_needs(&lir);
+        assert!(
+            !effect_needs.needs_rt_state
+                && !effect_needs.needs_effects_runtime
+                && !effect_needs.needs_ev_helpers
+                && !effect_needs.needs_defect_resume,
+            "numeric-only module unexpectedly requested M7 helpers: {effect_needs:?}"
+        );
+
+        let numeric_needs = collect_numeric_runtime_needs(&lir);
+        assert!(
+            !numeric_needs.any(),
+            "numeric-only module unexpectedly requested numeric parse helpers: {numeric_needs:?}"
+        );
+
+        let host_needs = collect_host_runtime_needs(&lir);
+        assert!(
+            !host_needs.uses_args
+                && !host_needs.uses_stdout
+                && !host_needs.uses_stderr
+                && host_needs.const_count == 0
+                && !host_needs.uses_shift_defect
+                && !host_needs.uses_float_int_defect,
+            "numeric-only module unexpectedly requested host/const helpers: {host_needs:?}"
+        );
+
+        let contains = |hay: &[u8], needle: &[u8]| {
+            !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
+        };
+        for plat in [Platform::MacOsArm64, Platform::LinuxX86_64] {
+            let out = compile_for_platform(&core, &Entry::Main, plat, true, opts)
+                .expect("compile numeric-only");
+            for marker in [
+                &b"resume was already called"[..],
+                &b"interrupted"[..],
+                &b"unhandled error"[..],
+            ] {
+                assert!(
+                    !contains(&out.executable, marker),
+                    "{} numeric-only binary unexpectedly embedded {:?}",
+                    plat.name(),
+                    String::from_utf8_lossy(marker)
+                );
             }
         }
     }
