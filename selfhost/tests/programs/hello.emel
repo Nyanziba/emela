@@ -1,0 +1,10 @@
+import Std.Process.{Args, Stdout, SystemArgs, SystemStdout}
+
+fn main() {
+  with SystemStdout, SystemArgs {
+    args <- Args
+    out <- Stdout
+    out.print_line("hello, #{1 + 2 * 3}")
+    out.print_line("#{List.length(args.list())} #{args.get(0) == None}")
+  }
+}

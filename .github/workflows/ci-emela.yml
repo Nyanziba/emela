@@ -70,6 +70,41 @@ jobs:
         run: |
           "$GITHUB_WORKSPACE/bin/emela" test --target js
 
+  # The compiler written in Emela (selfhost/). A compiler made here through C writes itself for
+  # Linux on arm64, and what the test programs have to write is recorded.
+  selfhost-seed:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: emela-linux
+          path: bin
+      - run: chmod +x bin/emela
+      - run: selfhost/bin/ci seed bin/emela
+      # An archive keeps the executable bits.
+      - run: tar -czf selfhost-build.tar.gz -C selfhost build
+      - uses: actions/upload-artifact@v7
+        with:
+          name: selfhost-build
+          path: selfhost-build.tar.gz
+          compression-level: 0
+          retention-days: 1
+
+  # That compiler reproduces itself, and its programs do what those of the compiler above do.
+  selfhost:
+    needs: selfhost-seed
+    if: github.event_name != 'push'
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: selfhost-build
+      - run: tar -xzf selfhost-build.tar.gz -C selfhost
+      - run: selfhost/bin/ci linux
+
   # The compiler for the browser (crates/emela-playground), which the playground of the docs
   # site runs: it still builds for wasm32, and what it compiles runs without node.
   playground:

@@ -359,6 +359,10 @@ fn try_lower_rooted_lowered_lang(
                     }
                     LowerError::WasmExport { name, span } => (format!("wasm export {name}"), span),
                     LowerError::HttpServiceOnC { span } => ("HTTP service on c".to_owned(), span),
+                    LowerError::AsmExport { name, span } => (format!("asm export {name}"), span),
+                    LowerError::HttpServiceOnAsm { span } => {
+                        ("HTTP service on asm".to_owned(), span)
+                    }
                 };
                 let Some(span) = span else {
                     return format!("<no span> {what}");

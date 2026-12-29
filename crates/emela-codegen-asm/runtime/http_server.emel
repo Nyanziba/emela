@@ -1,0 +1,216 @@
+# Pure-Emela Self-Hosted Standalone HTTP/1.1 Server (`--target asm`)
+#
+# Compiled directly into standalone AArch64 / x86_64 machine code with ZERO C, ZERO libc,
+# ZERO LLVM, and ZERO external runtime. Exercises:
+# - Raw OS TCP socket intrinsics (`__asm_rt_tcp_listen`, `__asm_rt_tcp_accept`, `__asm_rt_os_read`,
+#   `__asm_rt_os_write`, `__asm_rt_os_close`)
+# - Zero-leak scratch buffer recycling (`__asm_rt_alloc_scratch` / `__asm_rt_free_scratch`)
+# - Self-hosted pure-Emela `String.*` & `Float.to_string` runtimes in live HTTP responses!
+
+@external(c, "__asm_rt_string_to_ptr")
+fn rt_string_to_ptr(s: String) -> Int64 uses {}
+
+@external(c, "__asm_rt_ptr_to_string")
+fn rt_ptr_to_string(addr: Int64) -> String uses {}
+
+@external(c, "__asm_rt_alloc_string")
+fn rt_alloc_string(len: Int) -> Int64 uses {}
+
+@external(c, "__asm_rt_alloc_scratch")
+fn rt_alloc_scratch() -> Int64 uses {}
+
+@external(c, "__asm_rt_free_scratch")
+fn rt_free_scratch(ptr: Int64) -> () uses {}
+
+@external(c, "__asm_rt_mem_load64")
+fn rt_mem_load64(addr: Int64, off: Int) -> Int64 uses {}
+
+@external(c, "__asm_rt_mem_load8")
+fn rt_mem_load8(addr: Int64, off: Int) -> Int uses {}
+
+@external(c, "__asm_rt_mem_store8")
+fn rt_mem_store8(addr: Int64, off: Int, val: Int) -> () uses {}
+
+@external(c, "__asm_rt_os_write")
+fn rt_os_write(fd: Int, buf: Int64, len: Int) -> Int uses {}
+
+@external(c, "__asm_rt_tcp_read")
+fn rt_tcp_read(fd: Int, buf: Int64, len: Int) -> Int uses {}
+
+@external(c, "__asm_rt_tcp_write")
+fn rt_tcp_write(fd: Int, buf: Int64, len: Int) -> Int uses {}
+
+@external(c, "__asm_rt_tcp_close")
+fn rt_tcp_close(fd: Int) -> Int uses {}
+
+@external(c, "__asm_rt_tcp_listen")
+fn rt_tcp_listen(port: Int) -> Int uses {}
+
+@external(c, "__asm_rt_tcp_accept")
+fn rt_tcp_accept(listen_fd: Int) -> Int uses {}
+
+const SERVER_PORT: Int = 18765
+const MAX_REQUESTS: Int = 4
+const REQ_BUF_CAP: Int = 1024
+
+fn write_all_fd(fd: Int, s: String, is_socket: Bool) -> Int {
+  p = rt_string_to_ptr(s)
+  total = Int64.to_int(rt_mem_load64(p, 0))
+  base = p + Int64.from_int(8)
+  loop send_lp(sent: 0) {
+    if sent >= total {
+      sent
+    } else {
+      n = if is_socket {
+        rt_tcp_write(fd, base + Int64.from_int(sent), total - sent)
+      } else {
+        rt_os_write(fd, base + Int64.from_int(sent), total - sent)
+      }
+      if n == -4 {
+        send_lp(sent)
+      } else if n <= 0 {
+        sent
+      } else {
+        send_lp(sent + n)
+      }
+    }
+  }
+}
+
+fn has_header_end(buf: Int64, n: Int) -> Bool {
+  if n < 4 {
+    False
+  } else {
+    limit = n - 4
+    loop scan(i: 0) {
+      if i > limit {
+        False
+      } else if (rt_mem_load8(buf, i) == 13 &&
+        rt_mem_load8(buf, i + 1) == 10 &&
+        rt_mem_load8(buf, i + 2) == 13 &&
+        rt_mem_load8(buf, i + 3) == 10) {
+        True
+      } else {
+        scan(i + 1)
+      }
+    }
+  }
+}
+
+# Reads HTTP request bytes until `\r\n\r\n`, EOF, or buffer capacity, retrying on EINTR.
+fn read_http_request(fd: Int, buf: Int64) -> Int {
+  loop recv_lp(got: 0) {
+    if got >= REQ_BUF_CAP || has_header_end(buf, got) {
+      got
+    } else {
+      n = rt_tcp_read(fd, buf + Int64.from_int(got), REQ_BUF_CAP - got)
+      if n == -4 {
+        recv_lp(got)
+      } else if n <= 0 {
+        got
+      } else {
+        recv_lp(got + n)
+      }
+    }
+  }
+}
+
+# Copies request target bytes into a valid UTF-8 Emela String (printable ASCII; others -> `?`).
+fn slice_buf_to_string(buf: Int64, start: Int, end: Int) -> String {
+  len = if end > start { end - start } else { 0 }
+  out = rt_alloc_string(len)
+  _ = loop cp(i: 0) {
+    if i >= len {
+      0
+    } else {
+      b = rt_mem_load8(buf, start + i)
+      safe = if b >= 33 && b <= 126 { b } else { 63 }
+      rt_mem_store8(out, 8 + i, safe)
+      cp(i + 1)
+    }
+  }
+  rt_ptr_to_string(out)
+}
+
+# Extracts the request path from `METHOD <path> HTTP/1.1\r\n...`.
+fn parse_request_path(buf: Int64, n: Int) -> String {
+  sp1 = loop find_sp1(i: 0) {
+    if i >= n {
+      n
+    } else if rt_mem_load8(buf, i) == 32 {
+      i
+    } else {
+      find_sp1(i + 1)
+    }
+  }
+  path_start = sp1 + 1
+  sp2 = loop find_sp2(i: path_start) {
+    if i >= n {
+      n
+    } else {
+      b = rt_mem_load8(buf, i)
+      if b == 32 || b == 13 || b == 10 { i } else { find_sp2(i + 1) }
+    }
+  }
+  slice_buf_to_string(buf, path_start, sp2)
+}
+
+fn fib(n: Int) -> Int {
+  if n <= 1 { n } else { fib(n - 1) + fib(n - 2) }
+}
+
+fn http_response(status: String, body: String) -> String {
+  blen = String.byte_size(body)
+  "HTTP/1.1 #{status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: #{blen}\r\nConnection: close\r\n\r\n#{body}"
+}
+
+fn route_request(path: String) -> String {
+  if path == "/health" {
+    http_response("200 OK", "ok")
+  } else if path == "/fib20" {
+    http_response("200 OK", "fib(20)=#{fib(20)}")
+  } else if path == "/runtime" {
+    # Exercises both Ryu Float.to_string & Unicode 17.0.0 String.length!
+    g = String.length("👍日本語")
+    http_response("200 OK", "pi=#{3.14} len=#{g}")
+  } else {
+    http_response("404 Not Found", "not found: #{path}")
+  }
+}
+
+fn main() {
+  listen_fd = rt_tcp_listen(SERVER_PORT)
+  if listen_fd < 0 {
+    _ = dbg("listen failed: #{listen_fd}")
+    ()
+  } else {
+    _ = write_all_fd(1, "READY\n", False)
+    buf = rt_alloc_scratch()
+    _ = loop serve(handled: 0) {
+      if handled >= MAX_REQUESTS {
+        handled
+      } else {
+        client_fd = rt_tcp_accept(listen_fd)
+        if client_fd == -4 || client_fd == -53 || client_fd == -103 {
+          serve(handled)
+        } else if client_fd < 0 {
+          handled
+        } else {
+          n = read_http_request(client_fd, buf)
+          _ = if n > 0 {
+            path = parse_request_path(buf, n)
+            resp = route_request(path)
+            write_all_fd(client_fd, resp, True)
+          } else {
+            0
+          }
+          _ = rt_tcp_close(client_fd)
+          serve(handled + 1)
+        }
+      }
+    }
+    rt_free_scratch(buf)
+    _ = rt_tcp_close(listen_fd)
+    ()
+  }
+}

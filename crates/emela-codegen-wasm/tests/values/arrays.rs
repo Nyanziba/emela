@@ -124,6 +124,7 @@ fn aggregate_arrays_with_by_value_locals_agree() {
         WasmOptions {
             values: true,
             aggregate_arrays: true,
+            ..WasmOptions::default()
         },
     );
     wasmparser::validate(&output.module).expect("the module is valid");

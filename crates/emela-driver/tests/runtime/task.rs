@@ -45,7 +45,7 @@ fn c_backend() -> Option<CoreC> {
 fn host_program(target: Target) -> PathBuf {
     match target {
         Target::Wasm => emela_driver::wasmtime_program(),
-        Target::Js | Target::Native => emela_driver::js_host_program(),
+        Target::Js | Target::Native | Target::Asm => emela_driver::js_host_program(),
     }
 }
 
@@ -100,6 +100,7 @@ fn run_main_on(name: &str, main: &str, target: Target) -> (i32, String, String) 
                 |_, _| {},
             )
         }
+        Target::Asm => unreachable!("the task tests run js, c, and wasm"),
     };
     let _ = std::fs::remove_dir_all(&options.out_dir);
     // The programs may still write `use E` as an expression (W4401, deprecated).
@@ -185,6 +186,7 @@ fn run_tests_on(name: &str, main: &str, target: Target) -> Vec<(String, TestOutc
             |_| {},
             &mut out,
         ),
+        Target::Asm => unreachable!("the task tests run js, c, and wasm"),
     };
     let _ = std::fs::remove_dir_all(&options.out_dir);
     // The programs still write `use E` as an expression (W4401, deprecated).

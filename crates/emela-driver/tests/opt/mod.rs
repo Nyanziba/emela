@@ -10,3 +10,4 @@ mod opt_diff;
 mod prune;
 mod record_sra;
 mod reuse;
+mod scalar_inline;

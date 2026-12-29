@@ -1,0 +1,8 @@
+#!/bin/sh
+# Runs a command in Linux for arm64, in a container without a network, at the root of the project.
+#
+#   bin/linux COMMAND ARGUMENT..
+set -eu
+here=$(cd "$(dirname "$0")/.." && pwd)
+exec docker run --rm --platform linux/arm64 --network none --user "$(id -u):$(id -g)" \
+  --volume "$here:/project" --workdir /project alpine:latest "$@"

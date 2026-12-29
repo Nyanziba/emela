@@ -111,18 +111,32 @@ pub(crate) fn wait_child(child: &mut Child, deadline: Option<Deadline>) -> io::R
     }
 }
 
+/// Retries a process launch briefly on `ETXTBSY` (`ExecutableFileBusy`), which can happen on
+/// Linux when a parallel test thread holds an inherited write fd across `fork` before `exec`.
+fn retry_etxtbsy<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for attempt in 0..10 {
+        match f() {
+            Err(err) if err.kind() == io::ErrorKind::ExecutableFileBusy && attempt < 9 => {
+                std::thread::sleep(Duration::from_millis(5 * (attempt + 1)));
+            }
+            result => return result,
+        }
+    }
+    unreachable!()
+}
+
 /// Runs `command` to the end, through emela's stdio with [`Output::Inherit`] or capturing stdout
 /// and stderr with [`Output::Capture`], within the program timeout if there is one.
 fn run_child(command: &mut Command, output: Output) -> io::Result<RunOutput> {
     let Some(deadline) = Deadline::start() else {
         return match output {
-            Output::Inherit => command.status().map(|status| RunOutput {
+            Output::Inherit => retry_etxtbsy(|| command.status()).map(|status| RunOutput {
                 code: exit_code(status),
                 stdout: Vec::new(),
                 stderr: Vec::new(),
                 profile: None,
             }),
-            Output::Capture => command.output().map(|out| RunOutput {
+            Output::Capture => retry_etxtbsy(|| command.output()).map(|out| RunOutput {
                 code: exit_code(out.status),
                 stdout: out.stdout,
                 stderr: out.stderr,
@@ -133,7 +147,7 @@ fn run_child(command: &mut Command, output: Output) -> io::Result<RunOutput> {
     if let Output::Capture = output {
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
     }
-    let child = command.spawn()?;
+    let child = retry_etxtbsy(|| command.spawn())?;
     wait_output(child, Some(deadline))
 }
 

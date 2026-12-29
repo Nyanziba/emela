@@ -1,0 +1,3 @@
+fn main() {
+  _ = if True { 1 } else { "one" }
+}

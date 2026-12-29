@@ -162,6 +162,17 @@ impl Diagnostic {
                     .with_code(code::HTTP_SERVICE_ON_C),
                 span,
             ),
+            emela_core::LowerError::AsmExport { name, span } => (
+                Diagnostic::error(format!(
+                    "exported function `{name}` has an `asm` export, which target `asm` does not support"
+                )),
+                span,
+            ),
+            emela_core::LowerError::HttpServiceOnAsm { span } => (
+                Diagnostic::error("HTTP services are not supported on target `asm` yet")
+                    .with_code(code::HTTP_SERVICE_ON_C),
+                span,
+            ),
             emela_core::LowerError::MissingCoreFile { path, span } => (
                 Diagnostic::error(format!(
                     "internal error: the bundled core has no file `{path}`"

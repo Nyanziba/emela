@@ -48,7 +48,7 @@ use la_arena::Arena;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::ir::{
-    Callee, FnId, Function, Module, Operand, SeqId, Stmt, SwitchOn, Term, Value, VarId,
+    Callee, Const, FnId, Function, Module, Operand, SeqId, Stmt, SwitchOn, Term, Value, VarId,
 };
 
 /// A sequence of statements in a function: a function body or a closure body nested in it.
@@ -578,7 +578,20 @@ pub fn prune_functions(m: &mut Module, roots: &[FnId], reach: &Reachability) -> 
             .expect("a reachable name refers only to a kept function");
     };
     for (_, f) in kept.iter_mut() {
-        for (_, stmt) in f.stmts.iter_mut() {
+        // A pass that moves or deletes code leaves the old statements in the arena, where they may
+        // still name a function nothing reaches. The statement IDs are keys of `drop_kinds` and
+        // `reuse`, so such a statement keeps its place and loses its value.
+        let live: FxHashSet<_> = crate::opt::switch::reachable_seqs(f)
+            .into_iter()
+            .flat_map(|seq| f.seqs[seq].stmts.iter().copied())
+            .collect();
+        for (id, stmt) in f.stmts.iter_mut() {
+            if !live.contains(&id) {
+                if let Stmt::Let { value, .. } = stmt {
+                    *value = Value::Const(Const::Unit);
+                }
+                continue;
+            }
             match stmt {
                 Stmt::Let { value, .. } => remap_value(value, &remap),
                 Stmt::Dup(_) | Stmt::Drop(_) => {}

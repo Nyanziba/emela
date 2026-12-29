@@ -1,0 +1,22 @@
+# The names of the Prelude that belong to no other module.
+
+## The type without values. An expression of this type fits every type.
+@intrinsic
+pub type Never
+
+## Writes to a file descriptor.
+@intrinsic
+fn write(to: Int, text: String) -> ()
+
+## Ends the process.
+@intrinsic
+fn exit(code: Int) -> Never
+
+## Raises a defect whose description is `message`. The runtime calls it too, for the defects of the
+## operators.
+pub fn panic(message: String) -> Never {
+  write(2, "defect: ")
+  write(2, message)
+  write(2, "\n")
+  exit(101)
+}

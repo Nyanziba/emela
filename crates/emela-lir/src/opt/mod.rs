@@ -106,7 +106,9 @@ pub(crate) mod escape;
 pub mod frame_prune;
 mod rc;
 pub mod reuse;
+pub mod scalar_inline;
 mod sra;
+pub use sra::records::scalarize_record_calls;
 pub mod switch;
 
 #[cfg(test)]
@@ -182,6 +184,17 @@ pub struct Stats {
     /// Constructors that [`reuse`] lets write into the cell of a value released before them, one
     /// per statement. Whether one does is decided at run time.
     pub reuse: u32,
+    /// Candidate pairs [`reuse`] left as a drop and an allocation, one per adjacent `drop` and
+    /// `Make` of the same constructor whose conditions did not hold.
+    pub reuse_deopts: u32,
+    /// Small pure leaf calls inlined by [`scalar_inline`].
+    pub inlined_calls: u32,
+    /// Constant-divisor function specializations created by [`scalar_inline`].
+    pub specialized_const_divs: u32,
+    /// `Make` -> `Switch Tag` deforestation rounds applied by [`scalar_inline`].
+    pub deforested_switches: u32,
+    /// Common constant-divisor sinking rounds applied by [`scalar_inline`].
+    pub sunk_const_divs: u32,
     /// `drop`s that [`reuse`] made move slots out of the value instead of counting them.
     pub unpacked: u32,
     /// `dup`/`drop` pairs of a view that disappeared when [`defer`] moved the `dup` down.
@@ -214,6 +227,11 @@ impl Stats {
         self.drop_specialized += other.drop_specialized;
         self.drop_deopts += other.drop_deopts;
         self.reuse += other.reuse;
+        self.reuse_deopts += other.reuse_deopts;
+        self.inlined_calls += other.inlined_calls;
+        self.specialized_const_divs += other.specialized_const_divs;
+        self.deforested_switches += other.deforested_switches;
+        self.sunk_const_divs += other.sunk_const_divs;
         self.unpacked += other.unpacked;
         self.rc_deferred += other.rc_deferred;
     }
@@ -294,6 +312,11 @@ pub struct LirRules {
     /// operation that a reachable closure record names stays (referenced, not called), and the
     /// backend emits a stub body for it as before.
     pub prune: bool,
+    /// Scalar leaf inlining, constant-divisor specialization, `Make` -> `Switch Tag` deforestation,
+    /// and common constant-divisor sinking at [`run_heap`] ([`scalar_inline`]). Off by default so
+    /// existing WASM byte pins and default snapshots stay unchanged; enabled by `--target asm` and
+    /// opt-in for `--target native` / `--target wasm`.
+    pub scalar_inline: bool,
 }
 
 impl LirRules {
@@ -313,6 +336,7 @@ impl LirRules {
             reuse: true,
             switch: true,
             prune: true,
+            scalar_inline: true,
         }
     }
 
@@ -332,6 +356,7 @@ impl LirRules {
             reuse: false,
             switch: false,
             prune: false,
+            scalar_inline: false,
         }
     }
 }
@@ -365,6 +390,7 @@ impl Default for LirRules {
             reuse: true,
             switch: true,
             prune: false,
+            scalar_inline: false,
         }
     }
 }
@@ -559,6 +585,10 @@ pub fn run_heap_with(m: &mut Module, options: Options) -> Stats {
         stats.merge(switch::run(m));
         check(m);
     }
+    if options.rules.scalar_inline {
+        stats.merge(scalar_inline::run(m));
+        check(m);
+    }
     // The first half of reuse moves the references of views down to where they are needed, which is
     // next to the `drop` of their base ([`defer`]).
     if options.rules.reuse {
@@ -749,10 +779,15 @@ mod tests {
             drop_specialized: 2,
             drop_deopts: 1,
             reuse: 1,
+            reuse_deopts: 1,
             unpacked: 2,
             rc_deferred: 1,
             switch_cases_merged: 1,
             switch_direct: 1,
+            inlined_calls: 2,
+            specialized_const_divs: 1,
+            deforested_switches: 3,
+            sunk_const_divs: 1,
         });
         total.merge(Stats {
             array_loops: 4,
@@ -776,10 +811,15 @@ mod tests {
             drop_specialized: 3,
             drop_deopts: 2,
             reuse: 4,
+            reuse_deopts: 2,
             unpacked: 1,
             rc_deferred: 2,
             switch_cases_merged: 1,
             switch_direct: 2,
+            inlined_calls: 4,
+            specialized_const_divs: 2,
+            deforested_switches: 1,
+            sunk_const_divs: 2,
         });
         total.merge(Stats::default());
         assert_eq!(total.array_loops, 7);
@@ -803,10 +843,15 @@ mod tests {
         assert_eq!(total.dce, 8);
         assert_eq!(total.dce_deopts, 3);
         assert_eq!(total.reuse, 5);
+        assert_eq!(total.reuse_deopts, 3);
         assert_eq!(total.unpacked, 3);
         assert_eq!(total.rc_deferred, 3);
         assert_eq!(total.switch_cases_merged, 2);
         assert_eq!(total.switch_direct, 3);
+        assert_eq!(total.inlined_calls, 6);
+        assert_eq!(total.specialized_const_divs, 3);
+        assert_eq!(total.deforested_switches, 4);
+        assert_eq!(total.sunk_const_divs, 3);
     }
 
     /// `LirRules::all` turns every flag on; `none` turns every flag off. The default turns on the

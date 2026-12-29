@@ -1,0 +1,6 @@
+import Std.Process.{Stdout}
+
+fn main() {
+  out <- Stdout
+  out.print_line("hello")
+}

@@ -1,0 +1,3 @@
+fn main() {
+  _ = List.reverse_onto([1], [])
+}

@@ -1,0 +1,48 @@
+import Std.Process.{Stdout, SystemStdout}
+
+const LOWEST: Int = -2147483647 - 1
+const HIGHEST = 2147483647
+
+fn show_all(name: String, ns: List[Int]) -> String {
+  "#{name}: #{List.join(List.map(ns, |n| "#{n}"), " ")}"
+}
+
+fn operations(a: Int, b: Int) -> List[Int] {
+  divided = if b == 0 { [] } else { [a / b, a % b] }
+  shift = Int.bit_and(b, 31)
+  List.flatten([
+    [a + b, a - b, a * b, -a],
+    divided,
+    [Int.bit_and(a, b), Int.bit_or(a, b), Int.bit_xor(a, b), Int.bit_not(a)],
+    [Int.shift_left(a, shift), Int.shift_right(a, shift), Int.shift_right_unsigned(a, shift)],
+    [Int.max(a, b), Int.min(a, b), Int.abs(a)],
+  ])
+}
+
+fn relations(a: Int, b: Int) -> String {
+  [a == b, a != b, a < b, a <= b, a > b, a >= b]
+    |> List.map(|x| if x { "T" } else { "F" })
+    |> List.join("")
+}
+
+fn main() {
+  with SystemStdout {
+    out <- Stdout
+    numbers = [0, 1, -1, 7, -7, 31, 4095, 4096, -4096, 65535, 65536, 305419896, LOWEST, HIGHEST]
+    List.each(numbers, |a| {
+      List.each(numbers, |b| {
+        out.print_line(show_all("#{a} #{b}", operations(a, b)))
+        out.print_line(relations(a, b))
+      })
+    })
+    out.print_line("#{LOWEST / -1} #{LOWEST % -1} #{HIGHEST + 1} #{0x7FFFFFFF}")
+    out.print_line(show_all("by a const", [
+      Int.shift_left(-3, 4),
+      Int.shift_right(-300, 4),
+      Int.shift_right_unsigned(-300, 4),
+      Int.shift_left(1, 31),
+    ]))
+    out.print_line(show_all("far", [1, 31, 32, 33, 63] |> List.map(|n| Int.shift_right(LOWEST, n))))
+    out.print_line(show_all("left", [1, 31, 32, 33, 63] |> List.map(|n| Int.shift_left(-1, n))))
+  }
+}

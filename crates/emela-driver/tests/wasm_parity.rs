@@ -1888,7 +1888,7 @@ fn run_on_with_wasm_options(
             &options,
             |_, _| {},
         ),
-        Target::Native => unreachable!("parity compares js and wasm"),
+        Target::Native | Target::Asm => unreachable!("parity compares js and wasm"),
     };
     let _ = std::fs::remove_dir_all(&options.out_dir);
     match output {

@@ -1,0 +1,42 @@
+# Array: elements by position. The Eq and Ord of the runtime compare the elements in order.
+
+@intrinsic
+pub type Array[A] derive Eq, Ord
+
+@intrinsic
+pub fn from_list[A](xs: List[A]) -> Array[A]
+
+@intrinsic
+pub fn size[A](a: Array[A]) -> Int
+
+## The element at `index`, which is in the range.
+@intrinsic
+fn item_at[A](a: Array[A], index: Int) -> A
+
+pub fn empty[A]() -> Array[A] {
+  from_list([])
+}
+
+pub fn is_empty[A](a: Array[A]) -> Bool {
+  size(a) == 0
+}
+
+pub fn get[A](a: Array[A], index: Int) -> Option[A] {
+  if index >= 0 && index < size(a) { Some(item_at(a, index)) } else { None }
+}
+
+pub fn to_list[A](a: Array[A]) -> List[A] {
+  loop go(i: size(a), acc: []) {
+    if i == 0 { acc } else { go(i - 1, [item_at(a, i - 1), ..acc]) }
+  }
+}
+
+pub fn map[A, B](a: Array[A], f: fn(A) -> B) -> Array[B] {
+  from_list(List.map(to_list(a), f))
+}
+
+pub fn fold[A, B](a: Array[A], from: B, f: fn(B, A) -> B) -> B {
+  loop go(i: 0, acc: from) {
+    if i == size(a) { acc } else { go(i + 1, f(acc, item_at(a, i))) }
+  }
+}

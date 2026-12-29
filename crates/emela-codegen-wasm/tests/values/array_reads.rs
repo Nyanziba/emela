@@ -94,6 +94,7 @@ fn build(name: &str, src: &str, optimize: bool, values: bool, aggregate_arrays: 
         WasmOptions {
             values,
             aggregate_arrays,
+            ..WasmOptions::default()
         },
     )
     .unwrap_or_else(|e| panic!("{name}: WASM compilation failed: {e:#?}"));

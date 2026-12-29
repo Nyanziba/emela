@@ -54,6 +54,8 @@ pub const NATIVE_TEST_OUT_DIR: &str = "target/emela/test-native";
 /// The default WASM output directory for tests (`--target wasm`), relative like
 /// [`JS_TEST_OUT_DIR`].
 pub const WASM_TEST_OUT_DIR: &str = "target/emela/test-wasm";
+/// The default direct machine-code output directory for tests (`--target asm`).
+pub const ASM_TEST_OUT_DIR: &str = "target/emela/test-asm";
 
 /// The file name of the test entry module, which node runs.
 pub const JS_TEST_ENTRY_FILE: &str = "emela_test.mjs";
@@ -68,6 +70,7 @@ pub fn default_test_out_dir_for(input: &Input, target: Target) -> PathBuf {
         Target::Js => input.base.join(JS_TEST_OUT_DIR),
         Target::Native => input.base.join(NATIVE_TEST_OUT_DIR),
         Target::Wasm => input.base.join(WASM_TEST_OUT_DIR),
+        Target::Asm => input.base.join(ASM_TEST_OUT_DIR),
     }
 }
 

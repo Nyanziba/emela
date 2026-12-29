@@ -1,0 +1,657 @@
+name: CI / Direct Native (asm)
+
+# Verifies `emela-codegen-asm` and `emela --target asm` natively on all four target platforms
+# using GitHub-hosted public-repository runners (zero external C compiler, assembler, linker,
+# or code signer required for `--target asm`).
+on:
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/emela-core/**"
+      - "crates/emela-lir/**"
+      - "crates/emela-codegen-asm/**"
+      - "crates/emela-codegen-wasm/**"
+      - "crates/emela-driver/**"
+      - "crates/emela-cli/**"
+      - ".github/workflows/ci-asm.yml"
+  push:
+    branches: [main, "feat/target-asm"]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-asm-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  asm-matrix:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-arm64
+            os: macos-latest
+          - name: linux-aarch64
+            os: ubuntu-24.04-arm
+          - name: linux-x86_64
+            os: ubuntu-latest
+          - name: windows-x86_64
+            os: windows-latest
+    name: asm (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+      - uses: bytecodealliance/actions/wasmtime/setup@v1
+        with:
+          version: 49.0.3
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: asm-${{ matrix.name }}
+
+      - name: Lint emela-core, emela-lir, emela-codegen-asm, emela-codegen-wasm, and asm parity tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo clippy --no-deps -p emela-core -p emela-lir -p emela-codegen-asm -p emela-codegen-wasm -p emela-cli --all-targets --locked -- -D warnings -A clippy::result_large_err
+          cargo clippy --no-deps -p emela-driver --test asm_parity --test asm_bytes_parity --test asm_numeric_parity --test asm_host_const_parity --test asm_effects_parity --test asm_fiber_parity --test asm_http_server --test runtime_layers --test thumb2_stm32 --locked -- -D warnings -A clippy::result_large_err
+
+      - name: Test emela-codegen-asm crate (including clang bit-exact cross-check)
+        run: cargo test -p emela-codegen-asm --locked
+
+      - name: Differential parity, strict XFAIL ledger, and proptest fuzzer (JS oracle vs asm)
+        run: cargo test -p emela-driver --test asm_parity --locked
+
+      - name: Std.Bytes and Cell parity (JS oracle vs asm)
+        run: cargo test -p emela-driver --test asm_bytes_parity --locked
+
+      - name: Numeric builtins and IEEE-754 Float remainder parity (JS oracle vs asm)
+        run: cargo test -p emela-driver --test asm_numeric_parity --locked
+
+      - name: Host boundary, const eval, and defect wording parity (JS oracle vs asm)
+        run: cargo test -p emela-driver --test asm_host_const_parity --locked
+
+      - name: Effects, handlers, suspend, @test, and C conformance corpus parity (JS oracle vs asm)
+        run: cargo test -p emela-driver --test asm_effects_parity --locked
+
+      - name: Fiber / Std.Task / Exit.attempt parity (JS oracle vs asm)
+        run: cargo test -p emela-driver --test asm_fiber_parity --locked
+
+      - name: Pure-Emela standalone HTTP/1.1 server (4-platform cross-compile + live TCP E2E with leak_check)
+        run: cargo test -p emela-driver --test asm_http_server --locked
+
+      - name: Selectable 4-layer runtime profiles across asm and wasm
+        run: cargo test -p emela-driver --test runtime_layers --locked
+
+      - name: Thumb-2 / STM32G473RC embedded backend checks
+        run: cargo test -p emela-driver --test thumb2_stm32 --locked
+
+      - name: Build emela CLI
+        run: cargo build -p emela-cli --locked
+
+      - name: Verify emela doctor --target asm requires zero external tools
+        shell: bash
+        run: |
+          EMELA="./target/debug/emela"
+          [ -f "./target/debug/emela.exe" ] && EMELA="./target/debug/emela.exe"
+          "$EMELA" doctor --target asm
+
+      - name: E2E build, run, defect, and test on --target asm
+        shell: bash
+        run: |
+          set -euo pipefail
+          EMELA="$(pwd)/target/debug/emela"
+          [ -f "$(pwd)/target/debug/emela.exe" ] && EMELA="$(pwd)/target/debug/emela.exe"
+          TMP="$(mktemp -d)"
+          mkdir -p "$TMP/src" "$TMP/test"
+          cat > "$TMP/Pome.toml" <<'EOF'
+          [pome]
+          name = "asm_ci_e2e"
+          version = "0.1.0"
+          emela = "0.29.3"
+          EOF
+          cat > "$TMP/src/main.emel" <<'EOF'
+          import Std.Process.{ExitCode, exit_code}
+
+          fn fib(n: Int) -> Int {
+            if n <= 1 { n } else { fib(n - 1) + fib(n - 2) }
+          }
+
+          fn sum_to(n: Int) -> Int {
+            loop go(i: 1, acc: 0) {
+              if i > n { acc } else { go(i + 1, acc + i) }
+            }
+          }
+
+          fn main() -> ExitCode {
+            a = fib(10)
+            b = sum_to(5)
+            _ = dbg("asm-ok: fib(10)=#{a} sum_to(5)=#{b}")
+            exit_code(a + b)
+          }
+          EOF
+          cat > "$TMP/src/div0.emel" <<'EOF'
+          fn div_it(a: Int, b: Int) -> Int {
+            a / b
+          }
+
+          fn main() {
+            _ = div_it(10, 0)
+            ()
+          }
+          EOF
+          cat > "$TMP/test/asm_test.emel" <<'EOF'
+          fn fib(n: Int) -> Int {
+            if n <= 1 { n } else { fib(n - 1) + fib(n - 2) }
+          }
+
+          fn sum_loop(n: Int) -> Int {
+            loop go(i: 0, acc: 0) {
+              if i > n { acc } else { go(i + 1, acc + i) }
+            }
+          }
+
+          @test
+          fn core_semantics_pass_on_asm() {
+            int_min = -2147483647 - 1
+            assert fib(10) == 55
+            assert sum_loop(100) == 5050
+            assert (int_min / -1) == int_min
+            assert (int_min % -1) == 0
+            assert Float.round(2.5) == 3
+            assert Float.round(-2.5) == -3
+            assert Float.floor(-2.1) == -3
+            assert Float.ceil(2.1) == 3
+            assert Int.shift_left(1, 31) == int_min
+            assert Int.shift_left(1, 32) == 0
+          }
+          EOF
+
+          cd "$TMP"
+          "$EMELA" build --target asm
+
+          # Inspect emitted machine code & binary container per platform (zero external assembler/linker)
+          if [ "${{ matrix.name }}" = "macos-arm64" ]; then
+            codesign --verify --verbose=4 target/emela/asm/main
+            otool -tV target/emela/asm/main | head -n 40
+            if otool -tV target/emela/asm/main | grep -qE $'\t(udf|\\.long)\t'; then
+              echo "::error::invalid instruction found in Mach-O __TEXT,__text"
+              exit 1
+            fi
+          elif [ "${{ matrix.name }}" = "linux-x86_64" ] || [ "${{ matrix.name }}" = "linux-aarch64" ]; then
+            readelf -h -l target/emela/asm/main
+            objdump -D -b binary -m $([ "${{ matrix.name }}" = "linux-x86_64" ] && echo "i386:x86-64" || echo "aarch64") --start-address=0x80 --stop-address=0x160 target/emela/asm/main | head -n 45
+          elif [ "${{ matrix.name }}" = "windows-x86_64" ]; then
+            ls -la target/emela/asm/main.exe
+            if command -v objdump >/dev/null 2>&1; then
+              objdump -f -p target/emela/asm/main.exe | head -n 45
+              objdump -d target/emela/asm/main.exe | head -n 45
+            fi
+          fi
+
+          set +e
+          OUT="$("$EMELA" run --target asm 2>&1)"
+          RC=$?
+          set -e
+          echo "$OUT"
+          echo "main exit code: $RC"
+          test "$RC" -eq 70
+          echo "$OUT" | grep -q "asm-ok: fib(10)=55 sum_to(5)=15"
+
+          set +e
+          DIV_OUT="$("$EMELA" run --target asm --no-opt src/div0.emel 2>&1)"
+          DIV_RC=$?
+          set -e
+          echo "$DIV_OUT"
+          echo "div0 exit code: $DIV_RC"
+          test "$DIV_RC" -eq 101
+          echo "$DIV_OUT" | grep -q "defect: division by zero"
+
+          "$EMELA" test --target asm --no-opt --reporter plain
+
+      - name: Benchmark --target asm vs --target native (C -O2)
+        shell: bash
+        run: |
+          set -euo pipefail
+          EMELA="$(pwd)/target/debug/emela"
+          [ -f "$(pwd)/target/debug/emela.exe" ] && EMELA="$(pwd)/target/debug/emela.exe"
+          PY=python3
+          command -v python3 >/dev/null 2>&1 || PY=python
+          "$PY" - "$EMELA" "${{ matrix.name }}" <<'PY'
+          import os, platform, statistics, subprocess, sys, tempfile, time
+
+          emela, runner = sys.argv[1], sys.argv[2]
+          exe = ".exe" if os.name == "nt" else ""
+
+          benches = {
+              "bench_lcg": """
+          fn run(n: Int, a: Int, c: Int) -> Int {
+            loop go(i: 0, x: 1, acc: 0) {
+              if i < n {
+                nx = x * a + c
+                go(i + 1, nx, acc + nx)
+              } else {
+                acc
+              }
+            }
+          }
+          fn main() {
+            r = run(50000000, 1664525, 1013904223)
+            _ = dbg("lcg=#{r}")
+            ()
+          }
+          """,
+              "bench_array": """
+          import Std.Array.{Array}
+
+          fn build_list(n: Int) -> List[Float] {
+            loop go(i: 0, acc: []) {
+              if i < n {
+                go(i + 1, [Float.from_int(i % 97) * 0.125, ..acc])
+              } else {
+                acc
+              }
+            }
+          }
+
+          fn dot(xs: Array[Float], ys: Array[Float], n: Int) -> Float {
+            loop go(i: 0, acc: 0.0) {
+              if i < n {
+                a = Array.get(xs, i).or(0.0)
+                b = Array.get(ys, i).or(0.0)
+                go(i + 1, acc + a * b)
+              } else {
+                acc
+              }
+            }
+          }
+
+          fn main() {
+            xs = Array.from_list(build_list(4096))
+            ys = Array.from_list(build_list(4096))
+            r = loop rep(k: 0, acc: 0.0) {
+              if k < 4883 {
+                rep(k + 1, acc + dot(xs, ys, 4096))
+              } else {
+                acc
+              }
+            }
+            _ = dbg("dot=#{Float.round(r)}")
+            ()
+          }
+          """,
+              "bench_array_match": """
+          import Std.Array.{Array}
+
+          fn build_list(n: Int) -> List[Float] {
+            loop go(i: 0, acc: []) {
+              if i < n {
+                go(i + 1, [Float.from_int(i % 97) * 0.125, ..acc])
+              } else {
+                acc
+              }
+            }
+          }
+
+          fn dot(xs: Array[Float], ys: Array[Float], n: Int) -> Float {
+            loop go(i: 0, acc: 0.0) {
+              if i < n {
+                Array.get(xs, i) match {
+                  None -> acc
+                  Some(a) -> Array.get(ys, i) match {
+                    None -> acc
+                    Some(b) -> go(i + 1, acc + a * b)
+                  }
+                }
+              } else {
+                acc
+              }
+            }
+          }
+
+          fn main() {
+            xs = Array.from_list(build_list(4096))
+            ys = Array.from_list(build_list(4096))
+            r = loop rep(k: 0, acc: 0.0) {
+              if k < 4883 {
+                rep(k + 1, acc + dot(xs, ys, 4096))
+              } else {
+                acc
+              }
+            }
+            _ = dbg("dot_match=#{Float.round(r)}")
+            ()
+          }
+          """,
+              "bench_alloc": """
+          import Std.Array.{Array}
+
+          fn make_list(n: Int) -> List[Int] {
+            loop go(i: 0, acc: []) {
+              if i < n {
+                go(i + 1, [i, ..acc])
+              } else {
+                acc
+              }
+            }
+          }
+
+          fn sum_arr(xs: Array[Int], n: Int) -> Int {
+            loop go(i: 0, acc: 0) {
+              if i < n {
+                go(i + 1, acc + Array.get(xs, i).or(0))
+              } else {
+                acc
+              }
+            }
+          }
+
+          fn main() {
+            xs = Array.from_list(make_list(200000))
+            s = sum_arr(xs, 200000)
+            _ = dbg("alloc=#{s}")
+            ()
+          }
+          """,
+              "bench_fib": r"""
+          fn fib(n: Int) -> Int {
+            if n <= 1 {
+              n
+            } else {
+              fib(n - 1) + fib(n - 2)
+            }
+          }
+
+          fn main() {
+            k = String.byte_size(String.join(["a", "b"], ""))
+            r = fib(34 + k)
+            _ = dbg("fib=#{r}")
+            ()
+          }
+          """,
+              "bench_tree": r"""
+          enum Tree {
+            Leaf(Int)
+            Node(Int, Tree, Tree)
+          }
+
+          fn build(depth: Int, seed: Int) -> Tree {
+            if depth <= 0 {
+              Leaf(seed)
+            } else {
+              next = seed * 1664525 + 1013904223
+              Node(seed % 97, build(depth - 1, next), build(depth - 1, next + 1))
+            }
+          }
+
+          fn sum_tree(t: Tree) -> Int {
+            t match {
+              Leaf(v) -> v
+              Node(v, l, r) -> v + sum_tree(l) + sum_tree(r)
+            }
+          }
+
+          fn main() {
+            k = String.byte_size(String.join(["a", "b"], ""))
+            t = build(15 + k, 1)
+            s = loop rep(i: 0, acc: 0) {
+              if i < 40 {
+                rep(i + 1, acc + sum_tree(t))
+              } else {
+                acc
+              }
+            }
+            _ = dbg("tree=#{s}")
+            ()
+          }
+          """,
+              "bench_pointcloud": r"""
+          import Std.Array.{Array}
+
+          fn gen_coord(n: Int, seed0: Int) -> List[Float] {
+            loop go(i: 0, s: seed0, acc: []) {
+              if i < n {
+                ns = s * 1664525 + 1013904223
+                v = Float.from_int((ns % 2000) - 1000) * 0.05
+                go(i + 1, ns, [v, ..acc])
+              } else {
+                acc
+              }
+            }
+          }
+
+          fn pc_transform_crop(xs: Array[Float], ys: Array[Float], zs: Array[Float], n: Int) -> Float {
+            loop go(i: 0, sx: 0.0, sy: 0.0, sz: 0.0, cnt: 0) {
+              if i < n {
+                x = Array.get(xs, i).or(0.0)
+                y = Array.get(ys, i).or(0.0)
+                z = Array.get(zs, i).or(0.0)
+                tx = 0.8660254 * x - 0.5 * y + 1.25
+                ty = 0.5 * x + 0.8660254 * y - 0.75
+                tz = z + 0.4
+                d2 = tx * tx + ty * ty + tz * tz
+                if d2 < 1225.0 {
+                  go(i + 1, sx + tx, sy + ty, sz + tz, cnt + 1)
+                } else {
+                  go(i + 1, sx, sy, sz, cnt)
+                }
+              } else {
+                sx + sy + sz + Float.from_int(cnt)
+              }
+            }
+          }
+
+          fn pc_voxel_hash(xs: Array[Float], ys: Array[Float], zs: Array[Float], n: Int) -> Int {
+            loop go(i: 0, h: 0) {
+              if i < n {
+                x = Array.get(xs, i).or(0.0)
+                y = Array.get(ys, i).or(0.0)
+                z = Array.get(zs, i).or(0.0)
+                vx = Float.floor(x * 4.0)
+                vy = Float.floor(y * 4.0)
+                vz = Float.floor(z * 4.0)
+                key = vx * 73856093 + vy * 19349663 + vz * 83492791
+                go(i + 1, Int.bit_xor(h * 31 + key, key))
+              } else {
+                h
+              }
+            }
+          }
+
+          fn main() {
+            n = 100000
+            xs = Array.from_list(gen_coord(n, 11))
+            ys = Array.from_list(gen_coord(n, 29))
+            zs = Array.from_list(gen_coord(n, 47))
+            c = loop rep(k: 0, acc: 0.0) {
+              if k < 40 {
+                rep(k + 1, acc + pc_transform_crop(xs, ys, zs, n))
+              } else {
+                acc
+              }
+            }
+            vh = loop rep(k: 0, acc: 0) {
+              if k < 20 {
+                rep(k + 1, acc + pc_voxel_hash(xs, ys, zs, n))
+              } else {
+                acc
+              }
+            }
+            _ = dbg("pc=#{Float.round(c)}:#{vh}")
+            ()
+          }
+          """,
+              "bench_transaction": r"""
+          import Std.Array.{Array}
+
+          enum TxOutcome {
+            Committed(Int, Int)
+            Rejected(Int)
+          }
+
+          fn gen_ints(n: Int, seed0: Int, modulus: Int) -> List[Int] {
+            loop go(i: 0, s: seed0, acc: []) {
+              if i < n {
+                ns = s * 1664525 + 1013904223
+                raw = ns % modulus
+                v = if raw < 0 { 0 - raw } else { raw }
+                go(i + 1, ns, [v, ..acc])
+              } else {
+                acc
+              }
+            }
+          }
+
+          fn eval_tx(balance: Int, amount: Int, risk_tier: Int) -> TxOutcome {
+            if amount <= 0 {
+              Rejected(1)
+            } else {
+              fee = if risk_tier == 0 {
+                amount / 100
+              } else if risk_tier == 1 {
+                (amount * 2) / 100 + 5
+              } else {
+                (amount * 3) / 100 + 15
+              }
+              total = amount + fee
+              if total > balance {
+                Rejected(2)
+              } else if total > 50000 {
+                Rejected(3)
+              } else {
+                Committed(balance - total, fee)
+              }
+            }
+          }
+
+          fn process_batch(
+            balances: Array[Int],
+            from_ids: Array[Int],
+            amounts: Array[Int],
+            tiers: Array[Int],
+            n_tx: Int,
+          ) -> Int {
+            loop go(i: 0, ok_cnt: 0, rej_cnt: 0, fee_sum: 0, audit: 0) {
+              if i < n_tx {
+                acct = Array.get(from_ids, i).or(0)
+                bal = Array.get(balances, acct).or(0)
+                amt = Array.get(amounts, i).or(0)
+                tier = Array.get(tiers, i).or(0)
+                eval_tx(bal, amt, tier) match {
+                  Committed(rem, fee) -> go(
+                    i + 1,
+                    ok_cnt + 1,
+                    rej_cnt,
+                    fee_sum + fee,
+                    Int.bit_xor(audit * 33 + rem, fee),
+                  )
+                  Rejected(code) -> go(
+                    i + 1,
+                    ok_cnt,
+                    rej_cnt + 1,
+                    fee_sum,
+                    Int.bit_xor(audit * 31 + code, i),
+                  )
+                }
+              } else {
+                ok_cnt * 1000003 + rej_cnt * 9176 + fee_sum + audit
+              }
+            }
+          }
+
+          fn main() {
+            balances = Array.from_list(gen_ints(1024, 7, 100000))
+            n_tx = 200000
+            from_ids = Array.from_list(gen_ints(n_tx, 13, 1024))
+            amounts = Array.from_list(gen_ints(n_tx, 37, 60000))
+            tiers = Array.from_list(gen_ints(n_tx, 71, 3))
+            r = loop rep(k: 0, acc: 0) {
+              if k < 10 {
+                rep(k + 1, acc + process_batch(balances, from_ids, amounts, tiers, n_tx))
+              } else {
+                acc
+              }
+            }
+            _ = dbg("tx=#{r}")
+            ()
+          }
+          """,
+              "bench_web_log": r"""
+          fn build_rows(n: Int) -> List[String] {
+            loop go(i: 0, acc: []) {
+              if i < n {
+                status = if i % 17 == 0 { 422 } else { 200 }
+                ms = (i * 37) % 250
+                row = "{\"id\":#{i},\"status\":#{status},\"ms\":#{ms}}"
+                go(i + 1, [row, ..acc])
+              } else {
+                acc
+              }
+            }
+          }
+
+          fn main() {
+            rows = build_rows(20000)
+            body = String.join(rows, "\n")
+            _ = dbg("web_bytes=#{String.byte_size(body)}")
+            ()
+          }
+          """,
+          }
+
+          header = f"### Benchmark ({runner} / {platform.machine()})"
+          print(header)
+          print(f"{'Bench':<18} | {'asm med(min)':>16} | {'nat med(min)':>16} | {'ratio(nat/asm)':>14} | {'parity'}")
+          print("-" * 80)
+          summary_lines = [
+              header,
+              "",
+              "| Bench | `--target asm` med (min) | `--target native` med (min) | Speedup (`nat/asm`) | Parity |",
+              "|---|---:|---:|---:|:---:|",
+          ]
+
+          for name, src in benches.items():
+              with tempfile.TemporaryDirectory() as tmp:
+                  os.makedirs(os.path.join(tmp, "src"))
+                  with open(os.path.join(tmp, "Pome.toml"), "w") as f:
+                      f.write('[pome]\nname = "bench"\nversion = "0.1.0"\nemela = "0.29.3"\n')
+                  with open(os.path.join(tmp, "src", "main.emel"), "w") as f:
+                      f.write(src)
+
+                  subprocess.run([emela, "build", "--target", "asm"], cwd=tmp, check=True)
+                  asm_bin = os.path.join(tmp, "target", "emela", "asm", f"main{exe}")
+                  out_asm = subprocess.run([asm_bin], capture_output=True, text=True, check=True).stderr.strip()
+
+                  nat_ok = subprocess.run([emela, "build", "--target", "native"], cwd=tmp, capture_output=True, text=True).returncode == 0
+                  nat_bin = os.path.join(tmp, "target", "emela", "native", f"main{exe}")
+                  out_nat = subprocess.run([nat_bin], capture_output=True, text=True, check=True).stderr.strip() if nat_ok and os.path.exists(nat_bin) else None
+
+                  asm_t, nat_t = [], []
+                  for _ in range(5):
+                      t0 = time.perf_counter()
+                      subprocess.run([asm_bin], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+                      asm_t.append((time.perf_counter() - t0) * 1000)
+                      if out_nat is not None:
+                          t0 = time.perf_counter()
+                          subprocess.run([nat_bin], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+                          nat_t.append((time.perf_counter() - t0) * 1000)
+
+                  am, amin = statistics.median(asm_t), min(asm_t)
+                  if out_nat is not None:
+                      assert out_asm == out_nat, f"{name} mismatch: asm={out_asm!r} vs nat={out_nat!r}"
+                      nm, nmin = statistics.median(nat_t), min(nat_t)
+                      ratio = nm / am
+                      tag = "WIN" if am < nm else "behind"
+                      print(f"{name:<18} | {am:6.2f} ({amin:5.2f})ms | {nm:6.2f} ({nmin:5.2f})ms | {ratio:6.2f}x {tag:<6} | OK ({out_asm})")
+                      summary_lines.append(f"| `{name}` | {am:.2f} ms ({amin:.2f} ms) | {nm:.2f} ms ({nmin:.2f} ms) | **{ratio:.2f}x** ({tag}) | OK |")
+                  else:
+                      print(f"{name:<18} | {am:6.2f} ({amin:5.2f})ms | {'(native N/A)':>16} | {'-':>14} | {out_asm}")
+                      summary_lines.append(f"| `{name}` | {am:.2f} ms ({amin:.2f} ms) | N/A | - | {out_asm} |")
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a") as sf:
+                  sf.write("\n".join(summary_lines) + "\n\n")
+          PY

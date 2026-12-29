@@ -1,0 +1,14 @@
+enum Kind {
+  First
+  Second
+}
+
+fn f(e: Kind) -> Int {
+  e match {
+    First -> 1
+  }
+}
+
+fn main() {
+  _ = f(First)
+}

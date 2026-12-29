@@ -1,0 +1,965 @@
+# Tokens to a syntax tree (`[grammar]`). Every function takes the tokens left and returns what it
+# read together with the tokens after it.
+
+import Lexer.{
+  CompileError,
+  End,
+  Lexeme,
+  Lower,
+  Newline,
+  Number,
+  Shout,
+  Symbol,
+  Text,
+  TextHead,
+  TextMid,
+  TextTail,
+  Token,
+  Upper,
+  Word,
+  skip_newlines,
+}
+import Syntax.{
+  Alias,
+  Arg,
+  Arm,
+  Arrow,
+  Assert,
+  Binary,
+  Bind,
+  Binder,
+  Block,
+  Call,
+  ConstPattern,
+  Constant,
+  ConstantDecl,
+  Constructor,
+  ConstructorPattern,
+  Data,
+  DataDecl,
+  Decl,
+  Do,
+  EnumKind,
+  ErrorKind,
+  Escape,
+  Expr,
+  Fail,
+  Field,
+  Function,
+  FunctionDecl,
+  If,
+  Import,
+  IntLit,
+  IntPattern,
+  Interpolate,
+  Kind,
+  Lambda,
+  ListOf,
+  ListPattern,
+  LocalFn,
+  Loop,
+  Match,
+  Method,
+  Module,
+  Name,
+  Named,
+  Negate,
+  Not,
+  Param,
+  Pattern,
+  RecordKind,
+  Statement,
+  TextLit,
+  TextPattern,
+  Tuple,
+  TupleOf,
+  TuplePattern,
+  TypeExpr,
+  TypeParam,
+  Update,
+  Variable,
+  Variant,
+  Wildcard,
+  With,
+}
+
+pub fn parse(name: String, source: String) -> Module fails CompileError {
+  tokens = skip_newlines(Lexer.lex(source))
+  (imports, after) = import_list(tokens, [])
+  Module(name, imports, declarations(after, []))
+}
+
+# ---- Tokens ----
+
+fn at(ts: List[Lexeme]) -> Int {
+  ts match {
+    [t, ..] -> t.at
+    []      -> 0
+  }
+}
+
+fn describe(ts: List[Lexeme]) -> String {
+  ts match {
+    [] -> "the end of the file"
+    [t, ..] -> t.token match {
+      Number(n)   -> "`#{n}`"
+      Text(_)     -> "a string"
+      TextHead(_) -> "a string"
+      TextMid(_)  -> "the end of an interpolation"
+      TextTail(_) -> "the end of an interpolation"
+      Lower(s)    -> "`#{s}`"
+      Upper(s)    -> "`#{s}`"
+      Shout(s)    -> "`#{s}`"
+      Word(s)     -> "`#{s}`"
+      Symbol(s)   -> "`#{s}`"
+      Newline     -> "a line break"
+      End         -> "the end of the file"
+    }
+  }
+}
+
+fn unexpected(ts: List[Lexeme], wanted: String) -> CompileError {
+  CompileError(at(ts), "expected #{wanted}, found #{describe(ts)}")
+}
+
+fn is_symbol(ts: List[Lexeme], symbol: String) -> Bool {
+  ts match {
+    [Lexeme(Symbol(s), _), ..] -> s == symbol
+    _                          -> False
+  }
+}
+
+fn is_word(ts: List[Lexeme], word: String) -> Bool {
+  ts match {
+    [Lexeme(Word(s), _), ..] -> s == word
+    _                        -> False
+  }
+}
+
+fn is_lower(ts: List[Lexeme], name: String) -> Bool {
+  ts match {
+    [Lexeme(Lower(s), _), ..] -> s == name
+    _                         -> False
+  }
+}
+
+fn symbol(ts: List[Lexeme], s: String) -> List[Lexeme] fails CompileError {
+  if is_symbol(ts, s) { List.drop(ts, 1) } else { fail unexpected(ts, "`#{s}`") }
+}
+
+fn lower_name(ts: List[Lexeme]) -> (String, List[Lexeme]) fails CompileError {
+  ts match {
+    [Lexeme(Lower(s), _), ..rest] -> (s, rest)
+    _                             -> fail unexpected(ts, "a lowercase name")
+  }
+}
+
+fn type_name(ts: List[Lexeme]) -> (String, List[Lexeme]) fails CompileError {
+  ts match {
+    [Lexeme(Upper(s), _), ..rest] -> (s, rest)
+    _                             -> fail unexpected(ts, "a type name")
+  }
+}
+
+## Skips a `,`. The token after a list element is a `,` or `close`.
+fn separator(ts: List[Lexeme], close: String) -> List[Lexeme] fails CompileError {
+  if is_symbol(ts, ",") {
+    List.drop(ts, 1)
+  } else if is_symbol(ts, close) {
+    ts
+  } else {
+    fail unexpected(ts, "`,` or `#{close}`")
+  }
+}
+
+fn end_of_statement(ts: List[Lexeme], what: String) -> List[Lexeme] fails CompileError {
+  ts match {
+    [Lexeme(Newline, _), ..] -> skip_newlines(ts)
+    [Lexeme(End, _), ..]     -> ts
+    _                        -> fail unexpected(ts, "a line break after the #{what}")
+  }
+}
+
+# ---- Imports ----
+
+fn import_list(ts: List[Lexeme], acc: List[Import]) -> (List[Import], List[Lexeme])
+  fails CompileError {
+  if is_word(ts, "import") {
+    (path, rest) = import_path(List.drop(ts, 1), "")
+    (items, after) = if is_symbol(rest, ".") {
+      import_items(symbol(List.drop(rest, 1), "{"), [])
+    } else {
+      ([], rest)
+    }
+    import_list(end_of_statement(after, "import"), [Import(path, items, at(ts)), ..acc])
+  } else {
+    (List.reverse(acc), ts)
+  }
+}
+
+fn import_path(ts: List[Lexeme], before: String) -> (String, List[Lexeme]) fails CompileError {
+  (name, rest) = type_name(ts)
+  path = "#{before}#{name}"
+  rest match {
+    [Lexeme(Symbol("."), _), Lexeme(Upper(_), _), ..] -> import_path(List.drop(rest, 1), "#{path}.")
+    _                                                 -> (path, rest)
+  }
+}
+
+# Line breaks inside the braces of an import separate nothing.
+fn import_items(tokens: List[Lexeme], acc: List[String]) -> (List[String], List[Lexeme])
+  fails CompileError {
+  ts = skip_newlines(tokens)
+  if is_symbol(ts, "}") {
+    (List.reverse(acc), List.drop(ts, 1))
+  } else {
+    (name, rest) = ts match {
+      [Lexeme(Lower(s), _), ..rest] -> (s, rest)
+      [Lexeme(Upper(s), _), ..rest] -> (s, rest)
+      [Lexeme(Shout(s), _), ..rest] -> (s, rest)
+      _                             -> fail unexpected(ts, "a name")
+    }
+    import_items(separator(skip_newlines(rest), "}"), [name, ..acc])
+  }
+}
+
+# ---- Declarations ----
+
+## The attributes and modifiers before a declaration.
+type Marks(is_pub: Bool, is_opaque: Bool, is_test: Bool, is_intrinsic: Bool)
+
+fn declarations(ts: List[Lexeme], acc: List[Decl]) -> List[Decl] fails CompileError {
+  ts match {
+    [Lexeme(End, _), ..] -> List.reverse(acc)
+    _ -> {
+      (decl, rest) = declaration(ts, Marks(False, False, False, False))
+      declarations(end_of_statement(rest, "declaration"), [decl, ..acc])
+    }
+  }
+}
+
+fn declaration(ts: List[Lexeme], marks: Marks) -> (Decl, List[Lexeme]) fails CompileError {
+  rest = List.drop(ts, 1)
+  ts match {
+    [Lexeme(Symbol("@"), _), Lexeme(Lower("test"), _), ..after] -> {
+      declaration(skip_newlines(after), Marks(is_test: True, ..marks))
+    }
+    [Lexeme(Symbol("@"), _), Lexeme(Lower("intrinsic"), _), ..after] -> {
+      declaration(skip_newlines(after), Marks(is_intrinsic: True, ..marks))
+    }
+    [Lexeme(Word("pub"), _), ..]    -> declaration(rest, Marks(is_pub: True, ..marks))
+    [Lexeme(Word("opaque"), _), ..] -> declaration(rest, Marks(is_opaque: True, ..marks))
+    [Lexeme(Word("fn"), _), ..] -> {
+      (f, after) = function(rest, marks)
+      (FunctionDecl(f), after)
+    }
+    [Lexeme(Word("type"), _), ..]   -> record(rest, RecordKind, marks)
+    [Lexeme(Word("error"), _), ..]  -> record(rest, ErrorKind, marks)
+    [Lexeme(Word("enum"), _), ..]   -> enumeration(rest, marks)
+    [Lexeme(Word("const"), _), ..]  -> constant(rest, marks)
+    _                               -> fail unexpected(ts, "a declaration of the supported subset")
+  }
+}
+
+fn constant(ts: List[Lexeme], marks: Marks) -> (Decl, List[Lexeme]) fails CompileError {
+  (name, rest) = ts match {
+    [Lexeme(Shout(s), _), ..rest] -> (s, rest)
+    _                             -> fail unexpected(ts, "an uppercase name")
+  }
+  (ty, after_type) = if is_symbol(rest, ":") {
+    (t, after) = type_expr(List.drop(rest, 1))
+    (Some(t), after)
+  } else {
+    (None, rest)
+  }
+  (value, after) = expr(symbol(after_type, "="))
+  (ConstantDecl(Constant(name, ty, value, marks.is_pub, at(ts))), after)
+}
+
+## A `type` or `error`: a type with one constructor of the same name.
+fn record(ts: List[Lexeme], kind: Kind, marks: Marks) -> (Decl, List[Lexeme])
+  fails CompileError {
+  (name, rest) = type_name(ts)
+  (type_params, after_params) = type_param_list(rest)
+  (fields, after_fields) = if is_symbol(after_params, "(") {
+    field_list(List.drop(after_params, 1), [])
+  } else {
+    ([], after_params)
+  }
+  if List.any(fields, |f| f.name == "") {
+    fail CompileError(at(after_params), "every field of a type or an error has a name")
+  }
+  (derives, after) = derive_list(after_fields)
+  variants = if marks.is_intrinsic { [] } else { [Variant(name, fields)] }
+  (
+    DataDecl(
+      Data(name, kind, type_params, variants, derives, marks.is_pub, marks.is_opaque, at(ts)),
+    ),
+    after,
+  )
+}
+
+fn enumeration(ts: List[Lexeme], marks: Marks) -> (Decl, List[Lexeme]) fails CompileError {
+  (name, rest) = type_name(ts)
+  (type_params, after_params) = type_param_list(rest)
+  (variants, after_variants) = variant_list(symbol(after_params, "{"), [])
+  (derives, after) = derive_list(after_variants)
+  (
+    DataDecl(
+      Data(name, EnumKind, type_params, variants, derives, marks.is_pub, marks.is_opaque, at(ts)),
+    ),
+    after,
+  )
+}
+
+fn variant_list(tokens: List[Lexeme], acc: List[Variant]) -> (List[Variant], List[Lexeme])
+  fails CompileError {
+  ts = skip_newlines(tokens)
+  if is_symbol(ts, "}") {
+    (List.reverse(acc), List.drop(ts, 1))
+  } else {
+    (name, rest) = type_name(ts)
+    (fields, after) = if is_symbol(rest, "(") {
+      field_list(List.drop(rest, 1), [])
+    } else {
+      ([], rest)
+    }
+    next = if is_symbol(after, ",") { List.drop(after, 1) } else { after }
+    variant_list(next, [Variant(name, fields), ..acc])
+  }
+}
+
+## The fields up to `)`. A field without a name has the name "".
+fn field_list(ts: List[Lexeme], acc: List[Param]) -> (List[Param], List[Lexeme])
+  fails CompileError {
+  ts match {
+    [Lexeme(Symbol(")"), _), ..rest] -> (List.reverse(acc), rest)
+    [Lexeme(Lower(name), _), Lexeme(Symbol(":"), _), ..rest] -> {
+      (ty, after) = type_expr(rest)
+      field_list(separator(after, ")"), [Param(name, ty), ..acc])
+    }
+    _ -> {
+      (ty, after) = type_expr(ts)
+      field_list(separator(after, ")"), [Param("", ty), ..acc])
+    }
+  }
+}
+
+fn derive_list(ts: List[Lexeme]) -> (List[String], List[Lexeme]) fails CompileError {
+  next = skip_newlines(ts)
+  if is_lower(next, "derive") { derives_onto(List.drop(next, 1), []) } else { ([], ts) }
+}
+
+fn derives_onto(ts: List[Lexeme], acc: List[String]) -> (List[String], List[Lexeme])
+  fails CompileError {
+  (name, rest) = type_name(ts)
+  if is_symbol(rest, ",") {
+    derives_onto(List.drop(rest, 1), [name, ..acc])
+  } else {
+    (List.reverse([name, ..acc]), rest)
+  }
+}
+
+fn type_param_list(ts: List[Lexeme]) -> (List[TypeParam], List[Lexeme]) fails CompileError {
+  if is_symbol(ts, "[") { type_params_onto(List.drop(ts, 1), []) } else { ([], ts) }
+}
+
+fn type_params_onto(ts: List[Lexeme], acc: List[TypeParam]) -> (List[TypeParam], List[Lexeme])
+  fails CompileError {
+  if is_symbol(ts, "]") {
+    (List.reverse(acc), List.drop(ts, 1))
+  } else {
+    (name, rest) = ts match {
+      [Lexeme(Upper(s), _), ..rest] -> (s, rest)
+      [Lexeme(Shout(s), _), ..rest] -> (s, rest)
+      _                             -> fail unexpected(ts, "a type parameter")
+    }
+    (bounds, after) = if is_symbol(rest, ":") {
+      bounds_onto(List.drop(rest, 1), [])
+    } else {
+      ([], rest)
+    }
+    type_params_onto(separator(after, "]"), [TypeParam(name, bounds), ..acc])
+  }
+}
+
+fn bounds_onto(ts: List[Lexeme], acc: List[String]) -> (List[String], List[Lexeme])
+  fails CompileError {
+  (name, rest) = type_name(ts)
+  if is_symbol(rest, "+") {
+    bounds_onto(List.drop(rest, 1), [name, ..acc])
+  } else {
+    ([name, ..acc], rest)
+  }
+}
+
+## A function from its name on.
+fn function(ts: List[Lexeme], marks: Marks) -> (Function, List[Lexeme]) fails CompileError {
+  (name, rest) = lower_name(ts)
+  (type_params, after_type_params) = type_param_list(rest)
+  (params, after_params) = param_list(symbol(after_type_params, "("), [])
+  (returns, errors, after) = signature(after_params)
+  (body, end) = if marks.is_intrinsic {
+    (None, after)
+  } else {
+    (block, end) = block_expr(after)
+    (Some(block), end)
+  }
+  (
+    Function(name, type_params, params, returns, errors, body, marks.is_pub, marks.is_test, at(ts)),
+    end,
+  )
+}
+
+fn param_list(ts: List[Lexeme], acc: List[Param]) -> (List[Param], List[Lexeme])
+  fails CompileError {
+  if is_symbol(ts, ")") {
+    (List.reverse(acc), List.drop(ts, 1))
+  } else {
+    (name, rest) = lower_name(ts)
+    (ty, after) = type_expr(symbol(rest, ":"))
+    param_list(separator(after, ")"), [Param(name, ty), ..acc])
+  }
+}
+
+## `-> T fails E1 | E2`. In this subset, a function without `->` returns `()`.
+fn signature(ts: List[Lexeme]) -> (TypeExpr, List[Name], List[Lexeme]) fails CompileError {
+  if is_symbol(ts, "->") {
+    (returns, rest) = type_expr(List.drop(ts, 1))
+    if is_lower(rest, "fails") {
+      (errors, after) = names(List.drop(rest, 1), "|", [])
+      (returns, errors, after)
+    } else {
+      (returns, [], rest)
+    }
+  } else {
+    (TupleOf([]), [], ts)
+  }
+}
+
+fn names(ts: List[Lexeme], between: String, acc: List[Name]) -> (List[Name], List[Lexeme])
+  fails CompileError {
+  (name, rest) = qualified_type(ts)
+  if is_symbol(rest, between) {
+    names(List.drop(rest, 1), between, [name, ..acc])
+  } else {
+    (List.reverse([name, ..acc]), rest)
+  }
+}
+
+# ---- Types ----
+
+fn qualified_type(ts: List[Lexeme]) -> (Name, List[Lexeme]) fails CompileError {
+  ts match {
+    [Lexeme(Upper(m), _), Lexeme(Symbol("."), _), Lexeme(Upper(s), _), ..rest] -> (Name(m, s), rest)
+    [Lexeme(Upper(s), _), ..rest] -> (Name("", s), rest)
+    [Lexeme(Shout(s), _), ..rest] -> (Name("", s), rest)
+    _                             -> fail unexpected(ts, "a type")
+  }
+}
+
+fn type_expr(ts: List[Lexeme]) -> (TypeExpr, List[Lexeme]) fails CompileError {
+  ts match {
+    [Lexeme(Symbol("("), _), ..rest] -> {
+      (types, after) = type_list(rest, ")", [])
+      types match {
+        [single] -> (single, after)
+        _        -> (TupleOf(types), after)
+      }
+    }
+    [Lexeme(Word("fn"), _), ..rest] -> {
+      (params, after) = type_list(symbol(rest, "("), ")", [])
+      (returns, end) = type_expr(symbol(after, "->"))
+      if is_lower(end, "fails") {
+        fail CompileError(at(end), "function types with `fails` are outside the supported subset")
+      }
+      (Arrow(params, returns), end)
+    }
+    _ -> {
+      (name, rest) = qualified_type(ts)
+      if is_symbol(rest, "[") {
+        (args, after) = type_list(List.drop(rest, 1), "]", [])
+        (Named(name, args, at(ts)), after)
+      } else {
+        (Named(name, [], at(ts)), rest)
+      }
+    }
+  }
+}
+
+fn type_list(ts: List[Lexeme], close: String, acc: List[TypeExpr]) -> (List[TypeExpr], List[Lexeme])
+  fails CompileError {
+  if is_symbol(ts, close) {
+    (List.reverse(acc), List.drop(ts, 1))
+  } else {
+    (ty, rest) = type_expr(ts)
+    type_list(separator(rest, close), close, [ty, ..acc])
+  }
+}
+
+# ---- Expressions ----
+
+pub fn expr(ts: List[Lexeme]) -> (Expr, List[Lexeme]) fails CompileError {
+  if is_word(ts, "fail") {
+    (e, rest) = expr(List.drop(ts, 1))
+    (Expr(Fail(e), at(ts)), rest)
+  } else if is_word(ts, "assert") {
+    (e, rest) = expr(List.drop(ts, 1))
+    (Expr(Assert(e), at(ts)), rest)
+  } else {
+    (e, rest) = pipe(ts)
+    arms_after(e, rest)
+  }
+}
+
+fn arms_after(e: Expr, ts: List[Lexeme]) -> (Expr, List[Lexeme]) fails CompileError {
+  if is_word(ts, "match") {
+    (arms, rest) = arm_list(symbol(List.drop(ts, 1), "{"), [])
+    arms_after(Expr(Match(e, arms), at(ts)), rest)
+  } else if is_word(ts, "escape") {
+    (arms, rest) = arm_list(symbol(List.drop(ts, 1), "{"), [])
+    arms_after(Expr(Escape(e, arms), at(ts)), rest)
+  } else {
+    (e, ts)
+  }
+}
+
+fn arm_list(tokens: List[Lexeme], acc: List[Arm]) -> (List[Arm], List[Lexeme])
+  fails CompileError {
+  ts = skip_newlines(tokens)
+  if is_symbol(ts, "}") {
+    (List.reverse(acc), List.drop(ts, 1))
+  } else {
+    (p, rest) = pattern(ts)
+    (guard, after) = if is_word(rest, "where") {
+      (g, after) = expr(List.drop(rest, 1))
+      (Some(g), after)
+    } else {
+      (None, rest)
+    }
+    (body, end) = expr(symbol(after, "->"))
+    next = if is_symbol(end, "}") { end } else { end_of_statement(end, "arm") }
+    arm_list(next, [Arm(p, guard, body), ..acc])
+  }
+}
+
+fn pipe(ts: List[Lexeme]) -> (Expr, List[Lexeme]) fails CompileError {
+  (e, rest) = binary(ts, 1)
+  pipe_after(e, rest)
+}
+
+## `x |> f(a)` is `f(x, a)` and `x |> f` is `f(x)`.
+fn pipe_after(e: Expr, ts: List[Lexeme]) -> (Expr, List[Lexeme]) fails CompileError {
+  if is_symbol(ts, "|>") {
+    (right, rest) = binary(List.drop(ts, 1), 1)
+    call = right.node match {
+      Call(callee, args) -> Call(callee, [Arg("", e), ..args])
+      _                  -> Call(right, [Arg("", e)])
+    }
+    pipe_after(Expr(call, right.at), rest)
+  } else {
+    (e, ts)
+  }
+}
+
+## The precedence of a binary operator, or 0.
+fn level_of(ts: List[Lexeme]) -> Int {
+  ts match {
+    [Lexeme(Symbol(s), _), ..] -> s match {
+      "||" -> 1
+      "&&" -> 2
+      "==" -> 3
+      "!=" -> 3
+      "<"  -> 3
+      "<=" -> 3
+      ">"  -> 3
+      ">=" -> 3
+      "+"  -> 4
+      "-"  -> 4
+      "*"  -> 5
+      "/"  -> 5
+      "%"  -> 5
+      _    -> 0
+    }
+    _ -> 0
+  }
+}
+
+fn binary(ts: List[Lexeme], level: Int) -> (Expr, List[Lexeme]) fails CompileError {
+  if level > 5 {
+    unary(ts)
+  } else {
+    (left, rest) = binary(ts, level + 1)
+    binary_after(left, rest, level)
+  }
+}
+
+fn binary_after(left: Expr, ts: List[Lexeme], level: Int) -> (Expr, List[Lexeme])
+  fails CompileError {
+  ts match {
+    [Lexeme(Symbol(op), op_at), ..rest] where level_of(ts) == level -> {
+      (right, after) = binary(rest, level + 1)
+      e = Expr(Binary(op, left, right), op_at)
+      if level == 3 {
+        if level_of(after) == 3 {
+          fail CompileError(at(after), "comparison operators do not associate")
+        }
+        (e, after)
+      } else {
+        binary_after(e, after, level)
+      }
+    }
+    _ -> (left, ts)
+  }
+}
+
+fn unary(ts: List[Lexeme]) -> (Expr, List[Lexeme]) fails CompileError {
+  ts match {
+    [Lexeme(Symbol("-"), _), ..rest] -> {
+      (e, after) = unary(rest)
+      e.node match {
+        IntLit(n) -> (Expr(IntLit(-n), at(ts)), after)
+        _         -> (Expr(Negate(e), at(ts)), after)
+      }
+    }
+    [Lexeme(Symbol("!"), _), ..rest] -> {
+      (e, after) = unary(rest)
+      (Expr(Not(e), at(ts)), after)
+    }
+    [Lexeme(Symbol("||"), _), ..rest] -> {
+      (body, after) = expr(rest)
+      (Expr(Lambda([], body), at(ts)), after)
+    }
+    [Lexeme(Symbol("|"), _), ..rest] -> {
+      (params, after_params) = lambda_params(rest, [])
+      (body, after) = expr(after_params)
+      (Expr(Lambda(params, body), at(ts)), after)
+    }
+    _ -> {
+      (e, rest) = primary(ts)
+      postfix(e, rest)
+    }
+  }
+}
+
+fn lambda_params(ts: List[Lexeme], acc: List[Pattern]) -> (List[Pattern], List[Lexeme])
+  fails CompileError {
+  if is_symbol(ts, "|") {
+    (List.reverse(acc), List.drop(ts, 1))
+  } else {
+    (p, rest) = pattern(ts)
+    lambda_params(separator(rest, "|"), [p, ..acc])
+  }
+}
+
+fn postfix(e: Expr, ts: List[Lexeme]) -> (Expr, List[Lexeme]) fails CompileError {
+  ts match {
+    [Lexeme(Symbol("("), _), ..rest] -> {
+      (args, base, after) = arg_list(rest, [])
+      node = (base, e.node) match {
+        (None, _) -> Call(e, args)
+        (Some(b), Constructor(name)) -> Update(name, args, b)
+        _         -> fail CompileError(at(ts), "`..` is only for the arguments of a constructor")
+      }
+      postfix(Expr(node, e.at), after)
+    }
+    [Lexeme(Symbol("."), _), Lexeme(Lower(name), name_at), Lexeme(Symbol("("), _), ..rest] -> {
+      (args, base, after) = arg_list(rest, [])
+      if Option.is_some(base) {
+        fail CompileError(name_at, "`..` is only for the arguments of a constructor")
+      }
+      postfix(Expr(Method(e, name, args), name_at), after)
+    }
+    [Lexeme(Symbol("."), _), Lexeme(Lower(name), name_at), ..rest] -> {
+      postfix(Expr(Field(e, name), name_at), rest)
+    }
+    _ -> (e, ts)
+  }
+}
+
+## The arguments up to `)`, with the expression after `..` if there is one.
+fn arg_list(ts: List[Lexeme], acc: List[Arg]) -> (List[Arg], Option[Expr], List[Lexeme])
+  fails CompileError {
+  ts match {
+    [Lexeme(Symbol(")"), _), ..rest] -> (List.reverse(acc), None, rest)
+    [Lexeme(Symbol(".."), _), ..rest] -> {
+      (base, after) = expr(rest)
+      (List.reverse(acc), Some(base), symbol(separator(after, ")"), ")"))
+    }
+    [Lexeme(Lower(label), label_at), Lexeme(Symbol(":"), _), ..rest] -> {
+      if is_symbol(rest, ",") || is_symbol(rest, ")") {
+        value = Expr(Variable(Name("", label)), label_at)
+        arg_list(separator(rest, ")"), [Arg(label, value), ..acc])
+      } else {
+        (value, after) = expr(rest)
+        arg_list(separator(after, ")"), [Arg(label, value), ..acc])
+      }
+    }
+    _ -> {
+      if List.any(acc, |a| a.label != "") {
+        fail CompileError(at(ts), "a positional argument cannot follow a named one")
+      }
+      (value, after) = expr(ts)
+      arg_list(separator(after, ")"), [Arg("", value), ..acc])
+    }
+  }
+}
+
+fn primary(ts: List[Lexeme]) -> (Expr, List[Lexeme]) fails CompileError {
+  here = at(ts)
+  rest = List.drop(ts, 1)
+  ts match {
+    [Lexeme(Number(n), _), ..]   -> (Expr(IntLit(n), here), rest)
+    [Lexeme(Text(s), _), ..]     -> (Expr(TextLit(s), here), rest)
+    [Lexeme(TextHead(s), _), ..] -> interpolation(rest, here, [Expr(TextLit(s), here)])
+    [Lexeme(Lower(s), _), ..]    -> (Expr(Variable(Name("", s)), here), rest)
+    [Lexeme(Shout(s), _), ..]    -> (Expr(Variable(Name("", s)), here), rest)
+    [Lexeme(Upper(m), _), Lexeme(Symbol("."), _), Lexeme(token, _), ..after] -> token match {
+      Lower(s) -> (Expr(Variable(Name(m, s)), here), after)
+      Shout(s) -> (Expr(Variable(Name(m, s)), here), after)
+      Upper(s) -> (Expr(Constructor(Name(m, s)), here), after)
+      _        -> fail unexpected(List.drop(ts, 2), "a name")
+    }
+    [Lexeme(Upper(s), _), ..]    -> (Expr(Constructor(Name("", s)), here), rest)
+    [Lexeme(Symbol("("), _), ..] -> {
+      (es, after) = expr_list(rest, ")", [])
+      es match {
+        [single] -> (single, after)
+        _        -> (Expr(Tuple(es), here), after)
+      }
+    }
+    [Lexeme(Symbol("["), _), ..] -> list_literal(rest, here, [])
+    [Lexeme(Symbol("{"), _), ..] -> block_expr(ts)
+    [Lexeme(Word("if"), _), ..]  -> if_expr(ts)
+    [Lexeme(Word("loop"), _), ..] -> {
+      (name, after_name) = lower_name(rest)
+      (args, base, after) = arg_list(symbol(after_name, "("), [])
+      if Option.is_some(base) || List.any(args, |a| a.label == "") {
+        fail CompileError(here, "a loop parameter is written `name: value`")
+      }
+      (body, end) = block_expr(after)
+      (Expr(Loop(name, args, body), here), end)
+    }
+    [Lexeme(Word("with"), _), ..] -> {
+      (handlers, after) = names(rest, ",", [])
+      (body, end) = block_expr(after)
+      (Expr(With(handlers, body), here), end)
+    }
+    _                            -> fail unexpected(ts, "an expression")
+  }
+}
+
+fn interpolation(ts: List[Lexeme], start: Int, acc: List[Expr]) -> (Expr, List[Lexeme])
+  fails CompileError {
+  (e, rest) = expr(ts)
+  rest match {
+    [Lexeme(TextMid(s), here), ..after] -> {
+      interpolation(after, start, [Expr(TextLit(s), here), e, ..acc])
+    }
+    [Lexeme(TextTail(s), here), ..after] -> {
+      parts = List.reverse([Expr(TextLit(s), here), e, ..acc])
+      (Expr(Interpolate(parts), start), after)
+    }
+    _ -> fail unexpected(rest, "`}`")
+  }
+}
+
+fn expr_list(ts: List[Lexeme], close: String, acc: List[Expr]) -> (List[Expr], List[Lexeme])
+  fails CompileError {
+  if is_symbol(ts, close) {
+    (List.reverse(acc), List.drop(ts, 1))
+  } else {
+    (e, rest) = expr(ts)
+    expr_list(separator(rest, close), close, [e, ..acc])
+  }
+}
+
+fn list_literal(ts: List[Lexeme], start: Int, acc: List[Expr]) -> (Expr, List[Lexeme])
+  fails CompileError {
+  if is_symbol(ts, "]") {
+    (Expr(ListOf(List.reverse(acc), None), start), List.drop(ts, 1))
+  } else if is_symbol(ts, "..") && !List.is_empty(acc) {
+    (tail, rest) = expr(List.drop(ts, 1))
+    end = symbol(separator(rest, "]"), "]")
+    (Expr(ListOf(List.reverse(acc), Some(tail)), start), end)
+  } else {
+    (e, rest) = expr(ts)
+    list_literal(separator(rest, "]"), start, [e, ..acc])
+  }
+}
+
+fn if_expr(ts: List[Lexeme]) -> (Expr, List[Lexeme]) fails CompileError {
+  (condition, rest) = expr(List.drop(ts, 1))
+  (yes, after) = block_expr(rest)
+  if is_word(after, "else") {
+    other = List.drop(after, 1)
+    (no, end) = if is_word(other, "if") { if_expr(other) } else { block_expr(other) }
+    (Expr(If(condition, yes, Some(no)), at(ts)), end)
+  } else {
+    (Expr(If(condition, yes, None), at(ts)), after)
+  }
+}
+
+# ---- Blocks ----
+
+fn block_expr(ts: List[Lexeme]) -> (Expr, List[Lexeme]) fails CompileError {
+  (statements, rest) = statement_list(symbol(ts, "{"), [])
+  (Expr(Block(statements), at(ts)), rest)
+}
+
+fn statement_list(tokens: List[Lexeme], acc: List[Statement]) -> (List[Statement], List[Lexeme])
+  fails CompileError {
+  ts = skip_newlines(tokens)
+  if is_symbol(ts, "}") {
+    (List.reverse(acc), List.drop(ts, 1))
+  } else {
+    (s, rest) = statement(ts)
+    next = if is_symbol(rest, "}") { rest } else { end_of_statement(rest, "statement") }
+    statement_list(next, [s, ..acc])
+  }
+}
+
+fn statement(ts: List[Lexeme]) -> (Statement, List[Lexeme]) fails CompileError {
+  ts match {
+    [Lexeme(Word("fn"), _), ..rest] -> {
+      (f, after) = function(rest, Marks(False, False, False, False))
+      (LocalFn(f), after)
+    }
+    [Lexeme(Lower(name), _), Lexeme(Symbol("<-"), _), ..rest] -> {
+      (effect_name, after) = qualified_type(rest)
+      (Alias(name, effect_name, at(ts)), after)
+    }
+    _ -> binding(ts) match {
+      Some((p, rest)) -> {
+        (ty, after) = if is_symbol(rest, ":") {
+          (t, after) = type_expr(List.drop(rest, 1))
+          (Some(t), after)
+        } else {
+          (None, rest)
+        }
+        (value, end) = expr(symbol(after, "="))
+        (Bind(p, ty, value), end)
+      }
+      None -> {
+        (e, rest) = expr(ts)
+        (Do(e), rest)
+      }
+    }
+  }
+}
+
+## The pattern of a binding: tokens that read as a pattern, right before `=` or `:`.
+fn binding(ts: List[Lexeme]) -> Option[(Pattern, List[Lexeme])] {
+  starts = ts match {
+    [Lexeme(Lower(_), _), Lexeme(Symbol(s), _), ..] -> s == "=" || s == ":"
+    [Lexeme(Upper(_), _), ..]                       -> True
+    [Lexeme(Symbol(s), _), ..]                      -> s == "(" || s == "["
+    _                                               -> False
+  }
+  if starts {
+    found = Some(pattern(ts)) escape {
+      CompileError(..) -> None
+    }
+    found match {
+      Some((p, rest)) -> if is_symbol(rest, "=") || is_symbol(rest, ":") {
+        Some((p, rest))
+      } else {
+        None
+      }
+      None -> None
+    }
+  } else {
+    None
+  }
+}
+
+# ---- Patterns ----
+
+fn pattern(ts: List[Lexeme]) -> (Pattern, List[Lexeme]) fails CompileError {
+  here = at(ts)
+  ts match {
+    [Lexeme(Lower("_"), _), ..rest]  -> (Wildcard, rest)
+    [Lexeme(Lower(s), _), ..rest]    -> (Binder(s, here), rest)
+    [Lexeme(Number(n), _), ..rest]   -> (IntPattern(n), rest)
+    [Lexeme(Text(s), _), ..rest]     -> (TextPattern(s), rest)
+    [Lexeme(Symbol("-"), _), Lexeme(Number(n), _), ..rest] -> (IntPattern(-n), rest)
+    [Lexeme(Shout(s), _), ..rest]    -> (ConstPattern(Name("", s), here), rest)
+    [Lexeme(Symbol("("), _), ..rest] -> {
+      (ps, after) = pattern_list(rest, [])
+      ps match {
+        [single] -> (single, after)
+        _        -> (TuplePattern(ps), after)
+      }
+    }
+    [Lexeme(Symbol("["), _), ..rest] -> list_pattern(rest, [])
+    [Lexeme(Upper(m), _), Lexeme(Symbol("."), _), Lexeme(Shout(s), _), ..rest] -> (
+      ConstPattern(Name(m, s), here),
+      rest,
+    )
+    [Lexeme(Upper(_), _), ..] -> {
+      (name, rest) = qualified_type(ts)
+      if is_symbol(rest, "(") {
+        (args, open, after) = pattern_args(List.drop(rest, 1), [])
+        (ConstructorPattern(name, args, open, here), after)
+      } else {
+        (ConstructorPattern(name, [], False, here), rest)
+      }
+    }
+    _                                -> fail unexpected(ts, "a pattern")
+  }
+}
+
+fn pattern_list(ts: List[Lexeme], acc: List[Pattern]) -> (List[Pattern], List[Lexeme])
+  fails CompileError {
+  if is_symbol(ts, ")") {
+    (List.reverse(acc), List.drop(ts, 1))
+  } else {
+    (p, rest) = pattern(ts)
+    pattern_list(separator(rest, ")"), [p, ..acc])
+  }
+}
+
+fn list_pattern(ts: List[Lexeme], acc: List[Pattern]) -> (Pattern, List[Lexeme])
+  fails CompileError {
+  if is_symbol(ts, "]") {
+    (ListPattern(List.reverse(acc), None), List.drop(ts, 1))
+  } else if is_symbol(ts, "..") && !List.is_empty(acc) {
+    after = List.drop(ts, 1)
+    (rest_pattern, end) = after match {
+      [Lexeme(Lower(s), here), ..end] -> (Binder(s, here), end)
+      _                               -> (Wildcard, after)
+    }
+    close = symbol(separator(end, "]"), "]")
+    (ListPattern(List.reverse(acc), Some(rest_pattern)), close)
+  } else {
+    (p, rest) = pattern(ts)
+    list_pattern(separator(rest, "]"), [p, ..acc])
+  }
+}
+
+fn pattern_args(
+  ts: List[Lexeme],
+  acc: List[(String, Pattern)],
+) -> (List[(String, Pattern)], Bool, List[Lexeme])
+  fails CompileError {
+  ts match {
+    [Lexeme(Symbol(")"), _), ..rest] -> (List.reverse(acc), False, rest)
+    [Lexeme(Symbol(".."), _), ..rest] -> (
+      List.reverse(acc),
+      True,
+      symbol(separator(rest, ")"), ")"),
+    )
+    [Lexeme(Lower(label), here), Lexeme(Symbol(":"), _), ..rest] -> {
+      if is_symbol(rest, ",") || is_symbol(rest, ")") {
+        pattern_args(separator(rest, ")"), [(label, Binder(label, here)), ..acc])
+      } else {
+        (p, after) = pattern(rest)
+        pattern_args(separator(after, ")"), [(label, p), ..acc])
+      }
+    }
+    _ -> {
+      (p, after) = pattern(ts)
+      pattern_args(separator(after, ")"), [("", p), ..acc])
+    }
+  }
+}

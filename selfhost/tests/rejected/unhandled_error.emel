@@ -1,0 +1,13 @@
+error Kind
+
+fn f() -> Int fails Kind {
+  fail Kind
+}
+
+fn g() -> Int {
+  f()
+}
+
+fn main() {
+  _ = g()
+}

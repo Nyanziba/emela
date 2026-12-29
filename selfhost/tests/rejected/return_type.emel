@@ -1,0 +1,7 @@
+fn f() -> String {
+  1
+}
+
+fn main() {
+  _ = f()
+}

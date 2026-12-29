@@ -1,0 +1,51 @@
+# Functions on Int (32-bit signed). Overflow wraps in two's complement.
+
+import Std.Bytes
+
+@intrinsic
+pub type Int derive Eq, Ord, Show
+
+@intrinsic
+pub fn bit_and(a: Int, b: Int) -> Int
+
+@intrinsic
+pub fn bit_or(a: Int, b: Int) -> Int
+
+@intrinsic
+pub fn bit_xor(a: Int, b: Int) -> Int
+
+@intrinsic
+pub fn bit_not(n: Int) -> Int
+
+@intrinsic
+pub fn shift_left(n: Int, by: Int) -> Int
+
+@intrinsic
+pub fn shift_right(n: Int, by: Int) -> Int
+
+@intrinsic
+pub fn shift_right_unsigned(n: Int, by: Int) -> Int
+
+pub fn max(a: Int, b: Int) -> Int {
+  if a < b { b } else { a }
+}
+
+pub fn min(a: Int, b: Int) -> Int {
+  if b < a { b } else { a }
+}
+
+pub fn abs(n: Int) -> Int {
+  if n < 0 { -n } else { n }
+}
+
+## Decimal digits, with `-` if negative.
+pub fn to_string(n: Int) -> String {
+  # The digits come from a number that is not positive, since the smallest Int has no opposite.
+  digits = digits_onto(if n < 0 { n } else { -n }, [])
+  Bytes.text_of(if n < 0 { [0x2D, ..digits] } else { digits })
+}
+
+fn digits_onto(n: Int, acc: List[Int]) -> List[Int] {
+  digit = 0x30 - n % 10
+  if n > -10 { [digit, ..acc] } else { digits_onto(n / 10, [digit, ..acc]) }
+}

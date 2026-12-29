@@ -1,0 +1,9 @@
+pub enum Bool {
+  False
+  True
+}
+  derive Eq, Ord, Show
+
+pub fn to_string(b: Bool) -> String {
+  if b { "True" } else { "False" }
+}

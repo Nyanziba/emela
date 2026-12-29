@@ -86,6 +86,10 @@ pub enum LowerError {
     /// `@entry(Http.serve)` on the native target (E5203, `[target.native.unsupported]`). `span` is the
     /// `@entry`.
     HttpServiceOnC { span: Option<Span> },
+    /// An `@export(asm, ...)` written by a user, on the `asm` target (`[target.asm.external]`).
+    AsmExport { name: String, span: Option<Span> },
+    /// `@entry(Http.serve)` on the `asm` target (E5203, `[target.asm.external]`).
+    HttpServiceOnAsm { span: Option<Span> },
 }
 
 /// Which fns lowering starts from.

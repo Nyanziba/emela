@@ -1,0 +1,335 @@
+# AArch64 machine code: instructions with symbolic targets, and the encoding of the others
+# (`Op`). Registers are numbers; 31 is `sp` or the zero register, as the instruction has it.
+
+pub enum Ins {
+  ## An encoded instruction.
+  Op(Int)
+  ## The place of a label of the function.
+  Mark(Int)
+  Goto(Int)
+  GotoIf(condition: Int, label: Int)
+  ## On the 64 bits of the register.
+  IfZero(register: Int, label: Int)
+  IfNotZero(register: Int, label: Int)
+  CallTo(String)
+  JumpTo(String)
+  ## The address of a function, in two instructions.
+  AddressOf(register: Int, name: String)
+  ## The address of the object of a constant string, in two instructions.
+  TextAt(register: Int, text: String)
+}
+  derive Eq
+
+pub const EQ = 0
+pub const NE = 1
+pub const HS = 2
+pub const LO = 3
+pub const HI = 8
+pub const LS = 9
+pub const GE = 10
+pub const LT = 11
+pub const GT = 12
+pub const LE = 13
+
+pub const SP = 31
+pub const ZERO = 31
+
+## The condition that holds when `condition` does not.
+pub fn inverse(condition: Int) -> Int {
+  Int.bit_xor(condition, 1)
+}
+
+pub fn word(high: Int, low: Int) -> Int {
+  Int.bit_or(Int.shift_left(high, 16), low)
+}
+
+fn at(value: Int, bit: Int) -> Int {
+  Int.shift_left(value, bit)
+}
+
+fn rrr(base: Int, d: Int, n: Int, m: Int) -> Ins {
+  Op(Int.bit_or(base, at(m, 16) + at(n, 5) + d))
+}
+
+## `imm` in 12 bits.
+fn rri(base: Int, d: Int, n: Int, imm: Int) -> Ins {
+  if imm < 0 || imm > 4095 { panic("an immediate is out of range: #{imm}") }
+  Op(Int.bit_or(base, at(imm, 10) + at(n, 5) + d))
+}
+
+# ---- Moves ----
+
+pub fn mov(d: Int, n: Int) -> Ins {
+  rrr(word(0xAA00, 0x0000), d, 31, n)
+}
+
+pub fn movz(d: Int, imm: Int, lane: Int) -> Ins {
+  Op(Int.bit_or(word(0xD280, 0), at(lane, 21) + at(imm, 5) + d))
+}
+
+pub fn movk(d: Int, imm: Int, lane: Int) -> Ins {
+  Op(Int.bit_or(word(0xF280, 0), at(lane, 21) + at(imm, 5) + d))
+}
+
+## The Int `n`, with the upper half of the register zero.
+pub fn load_int(d: Int, n: Int) -> List[Ins] {
+  high = Int.shift_right_unsigned(n, 16)
+  if high == 0 || high == 0xFFFF {
+    [load_small(d, n)]
+  } else {
+    [movz(d, Int.bit_and(n, 0xFFFF), 0), movk(d, high, 1)]
+  }
+}
+
+## The Int `n`, which is from -65536 to 65535.
+pub fn load_small(d: Int, n: Int) -> Ins {
+  if n < 0 {
+    # movn w
+    Op(Int.bit_or(word(0x1280, 0), at(Int.bit_not(n), 5) + d))
+  } else {
+    movz(d, n, 0)
+  }
+}
+
+pub fn cset(d: Int, condition: Int) -> Ins {
+  Op(word(0x1A9F, 0x07E0) + at(inverse(condition), 12) + d)
+}
+
+# ---- 32-bit arithmetic ----
+
+pub fn add_w(d: Int, n: Int, m: Int) -> Ins {
+  rrr(word(0x0B00, 0), d, n, m)
+}
+
+pub fn sub_w(d: Int, n: Int, m: Int) -> Ins {
+  rrr(word(0x4B00, 0), d, n, m)
+}
+
+pub fn mul_w(d: Int, n: Int, m: Int) -> Ins {
+  rrr(word(0x1B00, 0x7C00), d, n, m)
+}
+
+pub fn sdiv_w(d: Int, n: Int, m: Int) -> Ins {
+  rrr(word(0x1AC0, 0x0C00), d, n, m)
+}
+
+## `d = a - n * m`.
+pub fn msub_w(d: Int, n: Int, m: Int, a: Int) -> Ins {
+  rrr(Int.bit_or(word(0x1B00, 0x8000), at(a, 10)), d, n, m)
+}
+
+pub fn add_wi(d: Int, n: Int, imm: Int) -> Ins {
+  rri(word(0x1100, 0), d, n, imm)
+}
+
+pub fn sub_wi(d: Int, n: Int, imm: Int) -> Ins {
+  rri(word(0x5100, 0), d, n, imm)
+}
+
+pub fn and_w(d: Int, n: Int, m: Int) -> Ins {
+  rrr(word(0x0A00, 0), d, n, m)
+}
+
+pub fn orr_w(d: Int, n: Int, m: Int) -> Ins {
+  rrr(word(0x2A00, 0), d, n, m)
+}
+
+pub fn eor_w(d: Int, n: Int, m: Int) -> Ins {
+  rrr(word(0x4A00, 0), d, n, m)
+}
+
+pub fn mvn_w(d: Int, m: Int) -> Ins {
+  rrr(word(0x2A20, 0), d, 31, m)
+}
+
+## `d = n ^ 1`.
+pub fn flip(d: Int, n: Int) -> Ins {
+  Op(word(0x5200, 0) + at(n, 5) + d)
+}
+
+## Shifts by a constant from 0 to 31.
+pub fn lsl_wi(d: Int, n: Int, by: Int) -> Ins {
+  Op(word(0x5300, 0) + at((32 - by) % 32, 16) + at(31 - by, 10) + at(n, 5) + d)
+}
+
+pub fn lsr_wi(d: Int, n: Int, by: Int) -> Ins {
+  Op(word(0x5300, 0x7C00) + at(by, 16) + at(n, 5) + d)
+}
+
+pub fn asr_wi(d: Int, n: Int, by: Int) -> Ins {
+  Op(word(0x1300, 0x7C00) + at(by, 16) + at(n, 5) + d)
+}
+
+## Clears the upper half.
+pub fn mov_w(d: Int, n: Int) -> Ins {
+  rrr(word(0x2A00, 0), d, 31, n)
+}
+
+pub fn sxtw(d: Int, n: Int) -> Ins {
+  Op(Int.bit_or(word(0x9340, 0x7C00), at(n, 5) + d))
+}
+
+# ---- 64-bit arithmetic ----
+
+pub fn add(d: Int, n: Int, m: Int) -> Ins {
+  rrr(word(0x8B00, 0), d, n, m)
+}
+
+pub fn sub(d: Int, n: Int, m: Int) -> Ins {
+  rrr(word(0xCB00, 0), d, n, m)
+}
+
+pub fn add_i(d: Int, n: Int, imm: Int) -> Ins {
+  rri(word(0x9100, 0), d, n, imm)
+}
+
+## `d = n + imm * 4096`.
+pub fn add_pages(d: Int, n: Int, imm: Int) -> Ins {
+  rri(word(0x9140, 0), d, n, imm)
+}
+
+pub fn sub_i(d: Int, n: Int, imm: Int) -> Ins {
+  rri(word(0xD100, 0), d, n, imm)
+}
+
+## `sub sp, sp, m`.
+pub fn sub_sp(m: Int) -> Ins {
+  Op(Int.bit_or(word(0xCB20, 0x63FF), at(m, 16)))
+}
+
+pub fn eor(d: Int, n: Int, m: Int) -> Ins {
+  rrr(word(0xCA00, 0), d, n, m)
+}
+
+pub fn lslv(d: Int, n: Int, m: Int) -> Ins {
+  rrr(word(0x9AC0, 0x2000), d, n, m)
+}
+
+pub fn lsrv(d: Int, n: Int, m: Int) -> Ins {
+  rrr(word(0x9AC0, 0x2400), d, n, m)
+}
+
+pub fn asrv(d: Int, n: Int, m: Int) -> Ins {
+  rrr(word(0x9AC0, 0x2800), d, n, m)
+}
+
+pub fn lsl_i(d: Int, n: Int, by: Int) -> Ins {
+  Op(Int.bit_or(word(0xD340, 0), at((64 - by) % 64, 16) + at(63 - by, 10) + at(n, 5) + d))
+}
+
+pub fn lsr_i(d: Int, n: Int, by: Int) -> Ins {
+  Op(Int.bit_or(word(0xD340, 0xFC00), at(by, 16) + at(n, 5) + d))
+}
+
+# ---- Comparisons ----
+
+pub fn cmp_w(n: Int, m: Int) -> Ins {
+  rrr(word(0x6B00, 0), 31, n, m)
+}
+
+pub fn cmp_wi(n: Int, imm: Int) -> Ins {
+  rri(word(0x7100, 0), 31, n, imm)
+}
+
+pub fn cmp(n: Int, m: Int) -> Ins {
+  rrr(word(0xEB00, 0), 31, n, m)
+}
+
+pub fn cmp_i(n: Int, imm: Int) -> Ins {
+  rri(word(0xF100, 0), 31, n, imm)
+}
+
+## Compares `n` with `imm * 4096`.
+pub fn cmp_pages(n: Int, imm: Int) -> Ins {
+  rri(word(0xF140, 0), 31, n, imm)
+}
+
+# ---- Memory ----
+
+## The 64-bit word `index` of the object at `n`.
+pub fn ldr(d: Int, n: Int, index: Int) -> Ins {
+  rri(word(0xF940, 0), d, n, index)
+}
+
+pub fn str(d: Int, n: Int, index: Int) -> Ins {
+  rri(word(0xF900, 0), d, n, index)
+}
+
+## The 32-bit word `index`.
+pub fn ldr_w(d: Int, n: Int, index: Int) -> Ins {
+  rri(word(0xB940, 0), d, n, index)
+}
+
+## The byte at `n + m + 8`: the byte `m` of a string.
+pub fn ldr_byte(d: Int, n: Int, m: Int) -> List[Ins] {
+  [add(d, n, m), rri(word(0x3940, 0), d, d, 8)]
+}
+
+## The 64-bit word at `n + 8 * m`.
+pub fn ldr_index(d: Int, n: Int, m: Int) -> Ins {
+  rrr(word(0xF860, 0x7800), d, n, m)
+}
+
+## Loads and stores that move the address by `step` bytes afterwards.
+pub fn ldr_post(d: Int, n: Int, step: Int) -> Ins {
+  stepped(word(0xF840, 0x0400), d, n, step)
+}
+
+pub fn str_post(d: Int, n: Int, step: Int) -> Ins {
+  stepped(word(0xF800, 0x0400), d, n, step)
+}
+
+pub fn ldrb_post(d: Int, n: Int, step: Int) -> Ins {
+  stepped(word(0x3840, 0x0400), d, n, step)
+}
+
+pub fn strb_post(d: Int, n: Int, step: Int) -> Ins {
+  stepped(word(0x3800, 0x0400), d, n, step)
+}
+
+fn stepped(base: Int, d: Int, n: Int, step: Int) -> Ins {
+  Op(Int.bit_or(base, at(Int.bit_and(step, 0x1FF), 12) + at(n, 5) + d))
+}
+
+# ---- Calls ----
+
+pub fn enter() -> List[Ins] {
+  # stp x29, x30, [sp, #-16]!; mov x29, sp
+  [Op(word(0xA9BF, 0x7BFD)), Op(word(0x9100, 0x03FD))]
+}
+
+pub fn leave() -> List[Ins] {
+  # mov sp, x29; ldp x29, x30, [sp], #16
+  [Op(word(0x9100, 0x03BF)), Op(word(0xA8C1, 0x7BFD))]
+}
+
+pub fn ret() -> Ins {
+  Op(word(0xD65F, 0x03C0))
+}
+
+pub fn blr(n: Int) -> Ins {
+  Op(Int.bit_or(word(0xD63F, 0), at(n, 5)))
+}
+
+pub fn br(n: Int) -> Ins {
+  Op(Int.bit_or(word(0xD61F, 0), at(n, 5)))
+}
+
+pub fn svc(n: Int) -> Ins {
+  Op(Int.bit_or(word(0xD400, 1), at(n, 5)))
+}
+
+## `brk #1`, for a place that is never reached.
+pub fn trap() -> Ins {
+  Op(word(0xD420, 0x0020))
+}
+
+@test
+fn encodings() {
+  # The values are those of a system assembler.
+  assert mov(0, 1) == Op(word(0xAA01, 0x03E0))
+  assert load_int(3, -2) == [Op(word(0x1280, 0x0023))]
+  assert lsl_wi(0, 1, 3) == Op(word(0x531D, 0x7020))
+  assert add_i(0, 1, 4095) == Op(word(0x913F, 0xFC20))
+  assert ldr(2, 31, 3) == Op(word(0xF940, 0x0FE2))
+}

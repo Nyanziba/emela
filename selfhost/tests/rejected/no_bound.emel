@@ -1,0 +1,7 @@
+fn less[A](a: A, b: A) -> Bool {
+  a < b
+}
+
+fn main() {
+  _ = less(1, 2)
+}

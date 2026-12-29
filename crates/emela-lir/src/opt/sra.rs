@@ -93,6 +93,8 @@
 //! every constructor; a record has exactly one, so the other arms are unreachable and are dropped
 //! with the switch.
 
+pub(super) mod records;
+
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::Stats;

@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use emela_codegen_js::{SERVE_FILE, TEST_EVENT_PREFIX};
 use serde_json::{Value, json};
 
+use crate::backend::asm::CoreAsm;
 use crate::backend::c::{C_EXECUTABLE, CC_FLAGS, CC_LIBS, CoreC};
 use crate::backend::js::CoreJs;
 use crate::backend::testing::{LowerTests, TestBackend, TestModule, emit_selected};
@@ -74,6 +75,7 @@ impl CompilerRequest<'_> {
             Target::Js => emit(self.fs, input, request, &mut CoreJs),
             Target::Native => emit(self.fs, input, request, &mut c),
             Target::Wasm => emit(self.fs, input, request, &mut CoreWasm::default()),
+            Target::Asm => emit(self.fs, input, request, &mut CoreAsm::default()),
         };
         if analysis
             .diagnostics
@@ -262,7 +264,7 @@ fn output_json(request: &EmitRequest, emitted: &Emitted, c_sources: &[PathBuf]) 
     let output = &emitted.output;
     let entry = match request.target {
         Target::Js if emitted.http_service => Some(SERVE_FILE.to_owned()),
-        Target::Js | Target::Wasm => Some(text(&output.entry)),
+        Target::Js | Target::Wasm | Target::Asm => Some(text(&output.entry)),
         // What runs is the executable, which the C compiler makes.
         Target::Native => None,
     };

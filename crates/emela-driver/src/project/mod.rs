@@ -4,6 +4,8 @@
 
 use std::path::{Path, PathBuf};
 
+use emela_lir::runtime::{AllocatorPolicy, RuntimeOverrides, RuntimeProfile, SchedulerPolicy};
+
 use crate::diagnostic::code;
 use crate::diagnostic::{Diagnostic, Location};
 use crate::project::experimental::Features;
@@ -30,6 +32,8 @@ pub const JS_OUT_DIR: &str = "target/emela/js";
 pub const NATIVE_OUT_DIR: &str = "target/emela/native";
 /// The default WASM output directory (`--target wasm`), relative like [`JS_OUT_DIR`].
 pub const WASM_OUT_DIR: &str = "target/emela/wasm";
+/// The default direct machine-code output directory (`--target asm`), relative like [`JS_OUT_DIR`].
+pub const ASM_OUT_DIR: &str = "target/emela/asm";
 /// The default output directory of `emela doc`, relative like [`JS_OUT_DIR`].
 pub const DOC_OUT_DIR: &str = "target/emela/doc";
 
@@ -229,6 +233,7 @@ impl Input {
             Target::Js => self.base.join(JS_OUT_DIR),
             Target::Native => self.base.join(NATIVE_OUT_DIR),
             Target::Wasm => self.base.join(WASM_OUT_DIR),
+            Target::Asm => self.base.join(ASM_OUT_DIR),
         }
     }
 
@@ -302,6 +307,154 @@ pub fn enclosing_project_target(
         return Ok(Some(Target::default()));
     };
     Ok(Some(target_in(&text, &manifest)?.unwrap_or_default()))
+}
+
+/// Optional `[build].runtime` and `[build.runtime_options]` parsed from `Pome.toml`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ProjectRuntime {
+    pub profile: Option<RuntimeProfile>,
+    pub overrides: RuntimeOverrides,
+}
+
+impl ProjectRuntime {
+    pub const fn is_default(self) -> bool {
+        self.profile.is_none() && self.overrides.is_empty()
+    }
+}
+
+/// Reads the project's `[build].runtime` and `[build.runtime_options]` from `Pome.toml`.
+pub fn project_runtime(fs: &dyn FileSystem, input: &Input) -> Result<ProjectRuntime, Diagnostic> {
+    if input.single_file {
+        return Ok(ProjectRuntime::default());
+    }
+    let path = input.base.join(PROJECT_FILE);
+    let Ok(text) = fs.read_to_string(&path) else {
+        return Ok(ProjectRuntime::default());
+    };
+    runtime_in(&text, &path)
+}
+
+fn runtime_in(text: &str, path: &Path) -> Result<ProjectRuntime, Diagnostic> {
+    let Ok(table) = text.parse::<toml::Table>() else {
+        return Ok(ProjectRuntime::default());
+    };
+    let Some(build) = table.get("build").and_then(toml::Value::as_table) else {
+        return Ok(ProjectRuntime::default());
+    };
+
+    let mut out = ProjectRuntime::default();
+    if let Some(value) = build.get("runtime") {
+        let Some(name) = value.as_str() else {
+            return Err(Diagnostic::error("`[build].runtime` must be a string")
+                .with_code(code::INVALID_BUILD_RUNTIME)
+                .with_note(format!(
+                    "expected one of {}",
+                    quoted(&RuntimeProfile::NAMES)
+                ))
+                .at(Location::Path(path.to_owned())));
+        };
+        let Some(profile) = RuntimeProfile::parse(name) else {
+            return Err(Diagnostic::error(format!(
+                "unknown runtime `{name}` in `[build].runtime`"
+            ))
+            .with_code(code::INVALID_BUILD_RUNTIME)
+            .with_note(format!(
+                "expected one of {}",
+                quoted(&RuntimeProfile::NAMES)
+            ))
+            .at(Location::Path(path.to_owned())));
+        };
+        out.profile = Some(profile);
+    }
+
+    if let Some(opts_value) = build.get("runtime_options") {
+        let Some(opts) = opts_value.as_table() else {
+            return Err(
+                Diagnostic::error("`[build.runtime_options]` must be a table")
+                    .with_code(code::INVALID_BUILD_RUNTIME)
+                    .at(Location::Path(path.to_owned())),
+            );
+        };
+        for key in opts.keys() {
+            if !matches!(key.as_str(), "allocator" | "pool_bytes" | "scheduler") {
+                return Err(Diagnostic::error(format!(
+                    "unknown key `{key}` in `[build.runtime_options]`"
+                ))
+                .with_code(code::INVALID_BUILD_RUNTIME)
+                .with_note("expected keys: \"allocator\", \"pool_bytes\", \"scheduler\"")
+                .at(Location::Path(path.to_owned())));
+            }
+        }
+        let pool_bytes = match opts.get("pool_bytes") {
+            Some(v) => {
+                let Some(n) = v.as_integer() else {
+                    return Err(Diagnostic::error(
+                        "`[build.runtime_options].pool_bytes` must be an integer",
+                    )
+                    .with_code(code::INVALID_BUILD_RUNTIME)
+                    .at(Location::Path(path.to_owned())));
+                };
+                let Ok(bytes) = u32::try_from(n) else {
+                    return Err(Diagnostic::error(format!(
+                        "`[build.runtime_options].pool_bytes` out of range: {n}"
+                    ))
+                    .with_code(code::INVALID_BUILD_RUNTIME)
+                    .at(Location::Path(path.to_owned())));
+                };
+                Some(bytes)
+            }
+            None => None,
+        };
+        match opts.get("allocator") {
+            Some(v) => {
+                let Some(name) = v.as_str() else {
+                    return Err(Diagnostic::error(
+                        "`[build.runtime_options].allocator` must be a string",
+                    )
+                    .with_code(code::INVALID_BUILD_RUNTIME)
+                    .at(Location::Path(path.to_owned())));
+                };
+                let alloc = AllocatorPolicy::parse(name, pool_bytes).map_err(|msg| {
+                    Diagnostic::error(msg)
+                        .with_code(code::INVALID_BUILD_RUNTIME)
+                        .at(Location::Path(path.to_owned()))
+                })?;
+                out.overrides.allocator = Some(alloc);
+            }
+            None => {
+                if pool_bytes.is_some() {
+                    return Err(Diagnostic::error(
+                        "`[build.runtime_options].pool_bytes` requires `allocator = \"fixed_pool_rc\"`",
+                    )
+                    .with_code(code::INVALID_BUILD_RUNTIME)
+                    .at(Location::Path(path.to_owned())));
+                }
+            }
+        }
+        if let Some(v) = opts.get("scheduler") {
+            let Some(name) = v.as_str() else {
+                return Err(Diagnostic::error(
+                    "`[build.runtime_options].scheduler` must be a string",
+                )
+                .with_code(code::INVALID_BUILD_RUNTIME)
+                .at(Location::Path(path.to_owned())));
+            };
+            let Some(sched) = SchedulerPolicy::parse(name) else {
+                return Err(Diagnostic::error(format!(
+                    "unknown scheduler `{name}` in `[build.runtime_options].scheduler`"
+                ))
+                .with_code(code::INVALID_BUILD_RUNTIME)
+                .with_note(format!(
+                    "expected one of {}",
+                    quoted(&SchedulerPolicy::NAMES)
+                ))
+                .at(Location::Path(path.to_owned())));
+            };
+            out.overrides.scheduler = Some(sched);
+        }
+    }
+
+    Ok(out)
 }
 
 fn quoted(names: &[&str]) -> String {

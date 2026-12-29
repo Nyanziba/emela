@@ -1,0 +1,78 @@
+import Std.Process.{Stdout, SystemStdout}
+
+const TABLE: List[(String, Int)] = [("one", 1), ("two", 2), ("three", 3)]
+const TOTAL: Int = List.fold(TABLE, from: 0, f: |acc, (_, n)| acc + n)
+
+fn twice(f: fn(Int) -> Int) -> fn(Int) -> Int {
+  |n| f(f(n))
+}
+
+fn adder(by: Int) -> fn(Int) -> Int {
+  |n| n + by
+}
+
+fn compose[A, B, C](f: fn(A) -> B, g: fn(B) -> C) -> fn(A) -> C {
+  |a| g(f(a))
+}
+
+fn even(n: Int) -> Bool {
+  if n == 0 { True } else { odd(n - 1) }
+}
+
+fn odd(n: Int) -> Bool {
+  if n == 0 { False } else { even(n - 1) }
+}
+
+fn fibonacci(n: Int) -> Int {
+  loop go(i: 0, a: 0, b: 1) {
+    if i == n { a } else { go(i + 1, b, a + b) }
+  }
+}
+
+fn greatest(a: Int, b: Int) -> Int {
+  loop go(a: a, b: b) {
+    if b == 0 { a } else { go(b, a % b) }
+  }
+}
+
+fn eight(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int) -> Int {
+  a + 2 * b + 3 * c + 4 * d + 5 * e + 6 * f + 7 * g + 8 * h
+}
+
+fn nested(n: Int) -> List[(Int, Int)] {
+  loop outer(i: 0, acc: []) {
+    if i == n {
+      List.reverse(acc)
+    } else {
+      acc = loop inner(j: 0, acc: acc) {
+        if j > i { acc } else { inner(j + 1, [(i, j), ..acc]) }
+      }
+      outer(i + 1, acc)
+    }
+  }
+}
+
+fn local(n: Int) -> Int {
+  factor = 3
+  fn go(i: Int, acc: Int) -> Int {
+    if i == 0 { acc } else { go(i - 1, acc + factor) }
+  }
+  go(n, 0)
+}
+
+fn main() {
+  with SystemStdout {
+    out <- Stdout
+    out.print_line("#{twice(adder(5))(1)} #{twice(twice(|n| n * 2))(1)}")
+    out.print_line(compose(|n| n + 1, |n| "<#{n}>")(41))
+    out.print_line("#{even(100001)} #{odd(100001)}")
+    out.print_line("#{fibonacci(46)} #{fibonacci(50)} #{greatest(1071, 462)}")
+    out.print_line("#{eight(1, 2, 3, 4, 5, 6, 7, 8)} #{eight(b: 1, a: 2, c: 0, d: 0, e: 0, f: 0, g: 0, h: 1)}")
+    out.print_line(List.join(List.map(nested(4), |(i, j)| "#{i}#{j}"), " "))
+    out.print_line("#{local(1000)} #{TOTAL}")
+    counters = List.map([1, 10, 100], |k| |n| n * k + TOTAL)
+    out.print_line(List.join(List.map(counters, |f| "#{f(2)}"), " "))
+    first = |a, b| if a > b { a } else { b }
+    out.print_line("#{[3, 9, 2] |> List.fold(from: 0, f: first)}")
+  }
+}

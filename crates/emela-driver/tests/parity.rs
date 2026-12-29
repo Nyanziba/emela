@@ -179,7 +179,7 @@ fn run_on(
             &options,
             |_, _| {},
         ),
-        Target::Wasm => unreachable!("parity compares js and c"),
+        Target::Wasm | Target::Asm => unreachable!("parity compares js and c"),
     };
     let _ = std::fs::remove_dir_all(&options.out_dir);
     match output {
@@ -226,7 +226,7 @@ fn test_on(
             &mut out,
         ),
         Target::Native => test(&OsFs, &input, &mut frontend, c, &options, |_| {}, &mut out),
-        Target::Wasm => unreachable!("parity compares js and c"),
+        Target::Wasm | Target::Asm => unreachable!("parity compares js and c"),
     };
     let _ = std::fs::remove_dir_all(&options.out_dir);
     match report {
@@ -540,7 +540,7 @@ fn after_the_others() {
                 |_| {},
                 &mut out,
             ),
-            Target::Wasm => unreachable!("parity compares js and c"),
+            Target::Wasm | Target::Asm => unreachable!("parity compares js and c"),
         };
         let _ = std::fs::remove_dir_all(&options.out_dir);
         assert!(!analysis.has_errors(), "{:?}", messages(&analysis));

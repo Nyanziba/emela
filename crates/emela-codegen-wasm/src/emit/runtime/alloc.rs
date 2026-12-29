@@ -389,6 +389,10 @@ fn alloc(b: &mut Builder, ins: &mut InstructionSink) {
 /// there can be forbidden by the host, so the reservation traps without writing the line. With
 /// `quiet` zero, the trap writes [`OOM_MESSAGE`] first, best effort.
 fn heap_reserve(b: &mut Builder, ins: &mut InstructionSink) {
+    if b.options.runtime.core.allocator == crate::AllocatorPolicy::NoHeap {
+        out_of_memory(b, ins);
+        return;
+    }
     // Parameters 0 (`end`) and 1 (`quiet`); locals start at 2.
     const BYTES: u32 = 2;
     // Past the last address a wasm32 pointer can hold.

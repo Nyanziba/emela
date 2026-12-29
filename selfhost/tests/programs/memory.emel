@@ -1,0 +1,47 @@
+import Std.Array.{Array}
+import Std.Map.{Map}
+import Std.Process.{Stdout, SystemStdout}
+
+# Keeps a set of live values while far more than the heap is allocated.
+fn churn(rounds: Int) -> Int {
+  loop go(i: 0, live: Map.empty(), sum: 0) {
+    if i == rounds {
+      sum + Map.size(live)
+    } else {
+      key = "k#{i % 1000}"
+      old = Map.get(live, key) |> Option.map(|xs| List.length(xs)) |> Option.or(0)
+      go(i + 1, Map.insert(live, key, List.range(0, i % 50)), (sum + old) % 1000003)
+    }
+  }
+}
+
+fn depth(n: Int) -> Int {
+  if n == 0 { 0 } else { 1 + depth(n - 1) }
+}
+
+# Every frame holds a value while the ones below it allocate.
+fn held(n: Int) -> Int {
+  if n == 0 {
+    0
+  } else {
+    mine = List.range(0, 20)
+    below = held(n - 1)
+    below + List.length(mine) + (List.last(mine) |> Option.or(0))
+  }
+}
+
+fn main() {
+  with SystemStdout {
+    out <- Stdout
+    out.print_line("#{churn(200000)}")
+    out.print_line("#{depth(1000000)}")
+    out.print_line("#{held(10000)}")
+    big = Array.from_list(List.range(0, 300000))
+    sum = Array.fold(big, from: 0, f: |acc, n| (acc + n) % 1000003)
+    out.print_line("#{Array.size(big)} #{sum} #{Array.get(big, 299999) |> Option.or(-1)}")
+    text = List.fold(List.range(0, 3000), from: "", f: |acc, n| "#{acc}#{n % 10}")
+    out.print_line("#{String.byte_size(text)}")
+    sorted = List.sort(List.map(List.range(0, 100000), |n| n * 7919 % 100003))
+    out.print_line("#{List.head(sorted) |> Option.or(-1)} #{List.last(sorted) |> Option.or(-1)}")
+  }
+}

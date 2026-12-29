@@ -152,7 +152,15 @@ fn json_is_one_object() {
             )
         })
         .collect();
-    assert_eq!(targets, [("js", false), ("native", false), ("wasm", true)]);
+    assert_eq!(
+        targets,
+        [
+            ("js", false),
+            ("native", false),
+            ("wasm", true),
+            ("asm", false),
+        ]
+    );
     assert_eq!(output.status.code(), Some(1));
 }
 

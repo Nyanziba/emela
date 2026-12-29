@@ -1,0 +1,426 @@
+# Lexical analysis: bytes of a module to tokens (`[lex]`), and the removal of the line breaks that
+# continue a statement (`[lex.continuation]`).
+
+import Std.Bytes.{Bytes}
+
+pub enum Token {
+  Number(Int)
+  ## A whole string literal without interpolation.
+  Text(String)
+  ## The parts of a string literal with interpolation: `"head#{ .. }mid#{ .. }tail"`.
+  TextHead(String)
+  TextMid(String)
+  TextTail(String)
+  ## A lowercase name.
+  Lower(String)
+  ## A type name (it has a lowercase letter).
+  Upper(String)
+  ## An uppercase name.
+  Shout(String)
+  ## A reserved word.
+  Word(String)
+  Symbol(String)
+  Newline
+  End
+}
+  derive Eq
+
+## `at` is the byte offset in the module.
+pub type Lexeme(token: Token, at: Int)
+
+## A mistake in the program. `at` is the byte offset in the module.
+pub error CompileError(at: Int, message: String)
+
+pub fn lex(source: String) -> List[Lexeme] fails CompileError {
+  raw(Bytes.encode_utf8(source)) |> join_lines
+}
+
+## The byte at `i`, or -1 past the end.
+fn byte(b: Bytes, i: Int) -> Int {
+  Bytes.get(b, i) |> Option.or(-1)
+}
+
+fn text(b: Bytes, from: Int, to: Int) -> String {
+  Bytes.decode_utf8(Bytes.slice(b, from, to)) |> Option.or("")
+}
+
+fn is_digit(c: Int) -> Bool {
+  c >= 0x30 && c <= 0x39
+}
+
+fn is_lower(c: Int) -> Bool {
+  c >= 0x61 && c <= 0x7A
+}
+
+fn is_name_byte(c: Int) -> Bool {
+  is_lower(c) || c >= 0x41 && c <= 0x5A || is_digit(c) || c == 0x5F
+}
+
+# ---- Tokens ----
+
+# What a `}` closes: a block, or an interpolation.
+enum Brace {
+  Block
+  Interpolation
+}
+
+fn raw(b: Bytes) -> List[Lexeme] fails CompileError {
+  loop go(i: 0, open: [], acc: []) {
+    c = byte(b, i)
+    if c == -1 {
+      List.reverse([Lexeme(End, i), ..acc])
+    } else if c == 0x20 || c == 0x09 || c == 0x0D && byte(b, i + 1) == 0x0A {
+      go(i + 1, open, acc)
+    } else if c == 0x0A {
+      go(i + 1, open, [Lexeme(Newline, i), ..acc])
+    } else if c == 0x23 {
+      go(line_end(b, i), open, acc)
+    } else if is_digit(c) {
+      (n, next) = number(b, i)
+      go(next, open, [Lexeme(Number(n), i), ..acc])
+    } else if is_name_byte(c) {
+      next = name_end(b, i)
+      go(next, open, [Lexeme(name_token(text(b, i, next), c), i), ..acc])
+    } else if c == 0x22 {
+      if byte(b, i + 1) == 0x22 && byte(b, i + 2) == 0x22 {
+        (content, next) = long_string(b, i)
+        go(next, open, [Lexeme(Text(content), i), ..acc])
+      } else {
+        piece = string_piece(b, i + 1)
+        if piece.closed {
+          go(piece.next, open, [Lexeme(Text(piece.text), i), ..acc])
+        } else {
+          go(piece.next, [Interpolation, ..open], [Lexeme(TextHead(piece.text), i), ..acc])
+        }
+      }
+    } else if c == 0x7B {
+      go(i + 1, [Block, ..open], [Lexeme(Symbol("{"), i), ..acc])
+    } else if c == 0x7D {
+      open match {
+        [Interpolation, ..outer] -> {
+          piece = string_piece(b, i + 1)
+          if piece.closed {
+            go(piece.next, outer, [Lexeme(TextTail(piece.text), i), ..acc])
+          } else {
+            go(piece.next, open, [Lexeme(TextMid(piece.text), i), ..acc])
+          }
+        }
+        [Block, ..outer] -> go(i + 1, outer, [Lexeme(Symbol("}"), i), ..acc])
+        []               -> fail CompileError(i, "`}` without an opening `{`")
+      }
+    } else {
+      symbol = symbol_at(b, i, c)
+      go(i + String.byte_size(symbol), open, [Lexeme(Symbol(symbol), i), ..acc])
+    }
+  }
+}
+
+fn line_end(b: Bytes, i: Int) -> Int {
+  c = byte(b, i)
+  if c == 0x0A || c == -1 { i } else { line_end(b, i + 1) }
+}
+
+fn name_end(b: Bytes, i: Int) -> Int {
+  if is_name_byte(byte(b, i)) { name_end(b, i + 1) } else { i }
+}
+
+fn name_token(name: String, first: Int) -> Token {
+  if is_lower(first) || first == 0x5F {
+    if is_reserved(name) { Word(name) } else { Lower(name) }
+  } else if has_lower(Bytes.encode_utf8(name), 0) {
+    if name == "Self" { Word(name) } else { Upper(name) }
+  } else {
+    Shout(name)
+  }
+}
+
+fn has_lower(b: Bytes, i: Int) -> Bool {
+  c = byte(b, i)
+  c != -1 && (is_lower(c) || has_lower(b, i + 1))
+}
+
+fn is_reserved(name: String) -> Bool {
+  name match {
+    "fn"      -> True
+    "type"    -> True
+    "enum"    -> True
+    "error"   -> True
+    "const"   -> True
+    "trait"   -> True
+    "impl"    -> True
+    "effect"  -> True
+    "handler" -> True
+    "layer"   -> True
+    "import"  -> True
+    "pub"     -> True
+    "opaque"  -> True
+    "suspend" -> True
+    "if"      -> True
+    "else"    -> True
+    "match"   -> True
+    "where"   -> True
+    "fail"    -> True
+    "escape"  -> True
+    "use"     -> True
+    "with"    -> True
+    "assert"  -> True
+    "loop"    -> True
+    "self"    -> True
+    "as"      -> True
+    _         -> False
+  }
+}
+
+fn symbol_at(b: Bytes, i: Int, c: Int) -> String fails CompileError {
+  two = text(b, i, i + 2)
+  two match {
+    "->" -> two
+    "<-" -> two
+    "==" -> two
+    "!=" -> two
+    "<=" -> two
+    ">=" -> two
+    "&&" -> two
+    "||" -> two
+    "|>" -> two
+    ".." -> two
+    _ -> if is_symbol(c) {
+      text(b, i, i + 1)
+    } else {
+      fail CompileError(i, "unrecognized character")
+    }
+  }
+}
+
+fn is_symbol(c: Int) -> Bool {
+  (
+
+    # ( ) * + , - . /
+    c
+      >= 0x28
+      && c <= 0x2F
+      # < = >
+      || c >= 0x3C && c <= 0x3E
+      # ! % : @ [ ] |
+      || c == 0x21
+      || c == 0x25
+      || c == 0x3A
+      || c == 0x40
+      || c == 0x5B
+      || c == 0x5D
+      || c == 0x7C
+  )
+}
+
+# ---- Numbers ----
+
+fn number(b: Bytes, at: Int) -> (Int, Int) fails CompileError {
+  second = byte(b, at + 1)
+  (n, next) = if byte(b, at) == 0x30 && second == 0x78 {
+    digits(b, at, at + 2, 16)
+  } else if byte(b, at) == 0x30 && second == 0x62 {
+    digits(b, at, at + 2, 2)
+  } else {
+    digits(b, at, at, 10)
+  }
+  if is_name_byte(byte(b, next)) { fail CompileError(at, "malformed number") }
+  if byte(b, next) == 0x2E && is_digit(byte(b, next + 1)) {
+    fail CompileError(at, "Float is outside the supported subset")
+  }
+  (n, next)
+}
+
+fn digits(b: Bytes, at: Int, start: Int, base: Int) -> (Int, Int) fails CompileError {
+  (n, next) = loop go(i: start, n: 0) {
+    c = byte(b, i)
+    d = digit_value(c)
+    if c == 0x5F && i > start {
+      go(i + 1, n)
+    } else if d < 0 || d >= base {
+      (n, i)
+    } else if n > (2147483647 - d) / base {
+      (-1, i)
+    } else {
+      go(i + 1, n * base + d)
+    }
+  }
+  if n < 0 { fail CompileError(at, "the integer is out of the range of Int") }
+  if next == start { fail CompileError(at, "malformed number") }
+  (n, next)
+}
+
+## The value of a hexadecimal digit, or -1.
+fn digit_value(c: Int) -> Int {
+  if is_digit(c) {
+    c - 0x30
+  } else if c >= 0x61 && c <= 0x66 {
+    c - 0x61 + 10
+  } else if c >= 0x41 && c <= 0x46 {
+    c - 0x41 + 10
+  } else {
+    -1
+  }
+}
+
+# ---- Strings ----
+
+## The characters of a string up to its end (`closed`) or up to the next `#{`. `next` is after it.
+type Piece(text: String, next: Int, closed: Bool)
+
+fn string_piece(b: Bytes, start: Int) -> Piece fails CompileError {
+  loop go(from: start, i: start, parts: []) {
+    c = byte(b, i)
+    if c == 0x22 {
+      Piece(finish(b, from, i, parts), i + 1, True)
+    } else if c == 0x23 && byte(b, i + 1) == 0x7B {
+      Piece(finish(b, from, i, parts), i + 2, False)
+    } else if c == 0x5C {
+      (piece, next) = escape_at(b, i)
+      go(next, next, [piece, text(b, from, i), ..parts])
+    } else if c == -1 || c == 0x0A {
+      fail CompileError(start - 1, "the string is not closed on its line")
+    } else {
+      go(from, i + 1, parts)
+    }
+  }
+}
+
+fn finish(b: Bytes, from: Int, to: Int, parts: List[String]) -> String {
+  String.concat(List.reverse([text(b, from, to), ..parts]))
+}
+
+fn escape_at(b: Bytes, i: Int) -> (String, Int) fails CompileError {
+  c = byte(b, i + 1)
+  if c == 0x6E {
+    ("\n", i + 2)
+  } else if c == 0x74 {
+    ("\t", i + 2)
+  } else if c == 0x72 {
+    ("\r", i + 2)
+  } else if c == 0x22 || c == 0x5C || c == 0x23 {
+    (text(b, i + 1, i + 2), i + 2)
+  } else if c == 0x75 && byte(b, i + 2) == 0x7B {
+    (n, next) = digits(b, i, i + 3, 16)
+    if byte(b, next) != 0x7D || next - i > 9 { fail CompileError(i, "malformed `\\u{...}`") }
+    String.from_code_point(n) match {
+      Some(s) -> (s, next + 1)
+      None    -> fail CompileError(i, "not a Unicode scalar value")
+    }
+  } else {
+    fail CompileError(i, "unknown escape")
+  }
+}
+
+## A string between two `"""`. The indentation of the last line is removed from every line.
+fn long_string(b: Bytes, start: Int) -> (String, Int) fails CompileError {
+  if byte(b, start + 3) != 0x0A { fail CompileError(start, "write a line break after `\"\"\"`") }
+  # The lines read so far, the last one first, each with its first byte.
+  loop go(from: start + 4, lines: []) {
+    text_from = skip_spaces(b, from)
+    if text(b, text_from, text_from + 3) == "\"\"\"" {
+      indent = text_from - from
+      loose = List.find(lines, |(first, line)| {
+        line != "" && skip_spaces(b, first) - first < indent
+      })
+      loose match {
+        Some((first, _)) -> {
+          fail CompileError(first, "the line is indented less than the closing `\"\"\"`")
+        }
+        None -> ()
+      }
+      parts = List.map(lines, |(first, line)| {
+        text(b, first + indent, first + String.byte_size(line))
+      })
+      (List.join(List.reverse(parts), "\n"), text_from + 3)
+    } else if byte(b, from) == -1 {
+      fail CompileError(start, "the string is not closed")
+    } else {
+      end = line_end(b, from)
+      line = text(b, from, end)
+      if String.contains(line, "\\") || String.contains(line, "\#{") {
+        fail CompileError(from, "this subset has no escapes in a string of several lines")
+      }
+      go(end + 1, [(from, line), ..lines])
+    }
+  }
+}
+
+fn skip_spaces(b: Bytes, i: Int) -> Int {
+  if byte(b, i) == 0x20 { skip_spaces(b, i + 1) } else { i }
+}
+
+# ---- Line continuation ----
+
+## Drops the line breaks inside brackets and before a token that continues a statement, and joins
+## the rest into one line break each.
+fn join_lines(lexemes: List[Lexeme]) -> List[Lexeme] {
+  loop go(rest: lexemes, brackets: [], acc: []) {
+    rest match {
+      [] -> List.reverse(acc)
+      [Lexeme(Newline, at), ..after] -> {
+        next = skip_newlines(after)
+        if in_brackets(brackets) || continues(next) {
+          go(next, brackets, acc)
+        } else {
+          go(next, brackets, [Lexeme(Newline, at), ..acc])
+        }
+      }
+      [lexeme, ..after] -> {
+        open = lexeme.token match {
+          Symbol("(") -> [True, ..brackets]
+          Symbol("[") -> [True, ..brackets]
+          TextHead(_) -> [True, ..brackets]
+          Symbol("{") -> [False, ..brackets]
+          Symbol(")") -> List.drop(brackets, 1)
+          Symbol("]") -> List.drop(brackets, 1)
+          Symbol("}") -> List.drop(brackets, 1)
+          TextTail(_) -> List.drop(brackets, 1)
+          _           -> brackets
+        }
+        go(after, open, [lexeme, ..acc])
+      }
+    }
+  }
+}
+
+fn in_brackets(brackets: List[Bool]) -> Bool {
+  brackets match {
+    [innermost, ..] -> innermost
+    []              -> False
+  }
+}
+
+pub fn skip_newlines(lexemes: List[Lexeme]) -> List[Lexeme] {
+  lexemes match {
+    [Lexeme(Newline, _), ..rest] -> skip_newlines(rest)
+    _                            -> lexemes
+  }
+}
+
+fn continues(lexemes: List[Lexeme]) -> Bool {
+  lexemes match {
+    [Lexeme(Symbol(s), _), ..] -> s match {
+      "*"  -> True
+      "/"  -> True
+      "%"  -> True
+      "+"  -> True
+      "==" -> True
+      "!=" -> True
+      "<"  -> True
+      "<=" -> True
+      ">"  -> True
+      ">=" -> True
+      "&&" -> True
+      "|>" -> True
+      "."  -> True
+      "->" -> True
+      # `||` starts a lambda at the start of a line, except where the specification reads an operator.
+      _    -> False
+    }
+    [Lexeme(Word("else"), _), ..]                          -> True
+    [Lexeme(Word("escape"), _), ..]                        -> True
+    [Lexeme(Word("match"), _), Lexeme(Symbol("{"), _), ..] -> True
+    [Lexeme(Lower("fails"), _), Lexeme(Upper(_), _), ..]   -> True
+    _                                                      -> False
+  }
+}

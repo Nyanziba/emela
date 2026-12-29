@@ -41,10 +41,23 @@ impl Builder<'_> {
         let layout = layout::Layout::new(self.data.len() as u32);
         let heap_base = layout.heap_base;
         let pages = (heap_base as u64).div_ceil(layout::PAGE as u64).max(1);
+        let maximum = match self.options.runtime.core.allocator {
+            crate::AllocatorPolicy::PerceusRc => None,
+            crate::AllocatorPolicy::NoHeap => Some(pages),
+            crate::AllocatorPolicy::FixedPoolRc { max_bytes } => {
+                let budget = u64::from(max_bytes.max(crate::FIXED_POOL_MIN_BYTES));
+                Some(
+                    (heap_base as u64)
+                        .saturating_add(budget)
+                        .div_ceil(layout::PAGE as u64)
+                        .max(pages),
+                )
+            }
+        };
         let mut memories = MemorySection::new();
         memories.memory(MemoryType {
             minimum: pages,
-            maximum: None,
+            maximum,
             memory64: false,
             shared: false,
             page_size_log2: None,

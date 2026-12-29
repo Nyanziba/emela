@@ -506,10 +506,11 @@ fn mask_userinfo(url: &str) -> String {
 }
 
 fn report(required: Option<Target>, env: &dyn Fn(&str) -> Option<OsString>) -> Report {
-    let specs: [(Target, Vec<Spec>); 3] = [
+    let specs: [(Target, Vec<Spec>); 4] = [
         (Target::Js, vec![js_host_spec(env)]),
         (Target::Native, vec![cc_spec(env)]),
         (Target::Wasm, vec![wasmtime_spec(env)]),
+        (Target::Asm, vec![]),
     ];
     let targets = specs
         .into_iter()
@@ -1470,7 +1471,8 @@ mod process_tests {
             [
                 (Target::Js, false),
                 (Target::Native, false),
-                (Target::Wasm, false)
+                (Target::Wasm, false),
+                (Target::Asm, false),
             ]
         );
     }
@@ -1484,7 +1486,8 @@ mod process_tests {
             [
                 (Target::Js, false),
                 (Target::Native, false),
-                (Target::Wasm, true)
+                (Target::Wasm, true),
+                (Target::Asm, false),
             ]
         );
         let names: Vec<_> = report.targets[2]
@@ -1500,6 +1503,15 @@ mod process_tests {
         let empty = tempfile::tempdir().unwrap();
         let env = on_path(empty.path(), &[]);
         assert_eq!(exit_code(&report(Some(Target::Wasm), &env)), 1);
+    }
+
+    #[test]
+    fn asm_target_passes_without_external_tools() {
+        let empty = tempfile::tempdir().unwrap();
+        let env = on_path(empty.path(), &[]);
+        let rep = report(Some(Target::Asm), &env);
+        assert_eq!(exit_code(&rep), 0);
+        assert!(rep.targets[3].programs.is_empty());
     }
 
     #[test]
@@ -1606,6 +1618,7 @@ mod process_tests {
         wasm (required)
           missing  target `wasm` needs wasmtime 49 or later, but `wasmtime` is not on PATH
                    install Wasmtime 49 or later and add it to PATH, or set EMELA_WASMTIME to the wasmtime executable
+        asm
 
         pome
           proxy    https://pomes.emela.dev, direct
@@ -1649,6 +1662,7 @@ mod process_tests {
         wasm
           too-old  target `wasm` needs wasmtime 49 or later, but `[DIR]/wasmtime` is 20.0.0
                    install Wasmtime 49 or later, or set EMELA_WASMTIME to a newer wasmtime executable
+        asm
 
         pome (required)
           proxy    off
@@ -1735,6 +1749,7 @@ mod process_tests {
         wasm
         ✗ too-old  target `wasm` needs wasmtime 49 or later, but `[DIR]/wasmtime` is 20.0.0
                    install Wasmtime 49 or later, or set EMELA_WASMTIME to a newer wasmtime executable
+        asm
 
         pome (required)
           proxy    off
@@ -1795,6 +1810,11 @@ mod process_tests {
                             "target `wasm` needs wasmtime 49 or later, but `wasmtime` is not on PATH",
                             "install Wasmtime 49 or later and add it to PATH, or set EMELA_WASMTIME to the wasmtime executable",
                         )],
+                    },
+                    {
+                        "target": "asm",
+                        "required": false,
+                        "programs": [],
                     },
                 ],
                 "pome": {

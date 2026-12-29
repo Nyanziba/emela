@@ -28,6 +28,11 @@ mod emit;
 mod std_host;
 
 pub use self::emit::layout;
+pub use emela_lir::runtime::{
+    AllocatorPolicy, CapabilityLayer, CoreRuntimeLayer, DemandLayer, FIXED_POOL_DEFAULT_BYTES,
+    FIXED_POOL_MIN_BYTES, HostCapability, PlatformSubstrate, RuntimeConfig, RuntimeOverrides,
+    RuntimeProfile, RuntimeTarget, SchedulerPolicy,
+};
 
 use emela_core::FnId;
 
@@ -110,6 +115,8 @@ pub struct WasmOptions {
     /// `Array.get` still boxes the element because its `Option` payload is one reference, and
     /// `Array.to_list` still boxes each element because a list head is a reference.
     pub aggregate_arrays: bool,
+    /// Selectable 4-layer runtime configuration (defaults to `RuntimeProfile::Standard` on Wasm).
+    pub runtime: RuntimeConfig,
 }
 
 impl Default for WasmOptions {
@@ -119,6 +126,7 @@ impl Default for WasmOptions {
         WasmOptions {
             values: true,
             aggregate_arrays: false,
+            runtime: RuntimeConfig::for_profile(RuntimeProfile::Standard, RuntimeTarget::Wasm),
         }
     }
 }
@@ -133,6 +141,7 @@ impl WasmOptions {
         WasmOptions {
             values: false,
             aggregate_arrays: false,
+            runtime: RuntimeConfig::for_profile(RuntimeProfile::Standard, RuntimeTarget::Wasm),
         }
     }
 }
@@ -283,7 +292,15 @@ pub fn compile_with_wasm_options(
     // Heap IR passes run. The emitter walks the Heap IR again with the same analysis, so body
     // pruning and host imports come from one set.
     let reach = emela_lir::analysis::reach::Reachability::walk(&lir, &entry.roots());
-    let errors = check::unsupported(&lir, &reach);
+    let mut errors = check::unsupported(&lir, &reach);
+    for err in emela_lir::runtime::validate_capabilities_and_scheduler(
+        &lir,
+        &reach,
+        &options.runtime,
+        true,
+    ) {
+        errors.push(WasmError::new(WasmErrorKind::Unsupported, err.message));
+    }
     if !errors.is_empty() {
         return Err(errors);
     }
@@ -293,9 +310,10 @@ pub fn compile_with_wasm_options(
     {
         return Err(internal("the Heap IR verifier", errors));
     }
-    // Reachability pruning (off by default): remove the functions no reachable code can name and
-    // replace the entry roots with their new indices. The emitter walks the pruned module.
-    if lir_options.rules.prune {
+    // Reachability pruning (enabled by `lir_options.rules.prune` or the runtime's Layer 4 policy):
+    // remove the functions no reachable code can name and replace the entry roots with their new
+    // indices. The emitter walks the pruned module.
+    if lir_options.rules.prune || options.runtime.demand.prune_unreachable_fns {
         let mut roots = entry.roots();
         let own = roots.len();
         roots.extend(&scheduler);

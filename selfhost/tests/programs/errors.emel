@@ -1,0 +1,60 @@
+import Std.Process.{Stdout, SystemStdout}
+
+error NotANumber(text: String)
+error OutOfRange(value: Int, limit: Int)
+error Empty
+
+fn digit(c: String) -> Int fails NotANumber {
+  "0123456789" |> String.split(c) match {
+    [before, _] where c != "" -> String.byte_size(before)
+    _                         -> fail NotANumber(c)
+  }
+}
+
+fn number(words: List[String]) -> Int fails NotANumber | Empty {
+  words match {
+    [] -> fail Empty
+    _  -> loop go(rest: words, acc: 0) {
+      rest match {
+        []         -> acc
+        [w, ..after] -> go(after, acc * 10 + digit(w))
+      }
+    }
+  }
+}
+
+fn limited(words: List[String], limit: Int) -> Int fails NotANumber | OutOfRange | Empty {
+  n = number(words)
+  if n > limit { fail OutOfRange(value: n, limit:) }
+  n
+}
+
+fn report(words: List[String]) -> String {
+  "#{limited(words, 500)}" escape {
+    NotANumber(text: "x")            -> "the letter x"
+    NotANumber(text:)                -> "not a number: #{text}"
+    OutOfRange(value:, limit: limit) -> "#{value} is over #{limit}"
+    Empty                            -> "nothing"
+  }
+}
+
+fn or_zero(words: List[String]) -> Int fails OutOfRange {
+  limited(words, 99) escape {
+    NotANumber(..) -> 0
+    Empty          -> 0
+  }
+}
+
+fn outer(words: List[String]) -> Int {
+  or_zero(words) escape {
+    OutOfRange(value:, ..) -> 0 - value
+  }
+}
+
+fn main() {
+  with SystemStdout {
+    out <- Stdout
+    cases = [["1", "2"], [], ["9", "9", "9"], ["1", "x"], ["q"]]
+    List.each(cases, |c| out.print_line("#{report(c)} / #{outer(c)}"))
+  }
+}

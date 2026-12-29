@@ -1,0 +1,49 @@
+# Option and its functions, from the bundled core of Emela.
+
+## `None` comes first, so that it is less than every `Some`.
+pub enum Option[A] {
+  None
+  Some(A)
+}
+  derive Eq, Ord
+
+## Applies `f` to the contents of a `Some`. `None` stays `None`.
+pub fn map[A, B](opt: Option[A], f: fn(A) -> B) -> Option[B] {
+  opt match {
+    Some(x) -> Some(f(x))
+    None    -> None
+  }
+}
+
+## Applies `f`, which returns an Option, to the contents of a `Some` and flattens the
+## result. `None` stays `None`.
+pub fn and_then[A, B](opt: Option[A], f: fn(A) -> Option[B]) -> Option[B] {
+  opt match {
+    Some(x) -> f(x)
+    None    -> None
+  }
+}
+
+## The value, or `default` if `None`.
+pub fn or[A](opt: Option[A], default: A) -> A {
+  opt match {
+    Some(x) -> x
+    None    -> default
+  }
+}
+
+## Whether it is `Some`.
+pub fn is_some[A](opt: Option[A]) -> Bool {
+  opt match {
+    Some(_) -> True
+    None    -> False
+  }
+}
+
+## Whether it is `None`.
+pub fn is_none[A](opt: Option[A]) -> Bool {
+  opt match {
+    Some(_) -> False
+    None    -> True
+  }
+}
