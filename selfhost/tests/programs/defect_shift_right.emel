@@ -1,0 +1,3 @@
+fn main() {
+  _ = Int.shift_right(1, -42)
+}

@@ -49,3 +49,8 @@ fn digits_onto(n: Int, acc: List[Int]) -> List[Int] {
   digit = 0x30 - n % 10
   if n > -10 { [digit, ..acc] } else { digits_onto(n / 10, [digit, ..acc]) }
 }
+
+# Called by the runtime for all three shifts.
+fn negative_shift(by: Int) -> Never {
+  panic("negative shift amount: #{by}")
+}

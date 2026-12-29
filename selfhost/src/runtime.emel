@@ -675,8 +675,8 @@ const DIVIDED = """
 const SHIFT = """
     cmpwi x1 0
     if ge large
-    text x0 negative shift amount
-    jump Prelude.panic
+    mov x0 x1
+    jump Int.negative_shift
   large:
     movz x1 63 0
     ret
