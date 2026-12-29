@@ -44,6 +44,9 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: "24"
+      - uses: bytecodealliance/actions/wasmtime/setup@v1
+        with:
+          version: 49.0.3
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: asm-${{ matrix.name }}

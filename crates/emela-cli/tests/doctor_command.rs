@@ -158,7 +158,7 @@ fn json_is_one_object() {
             ("js", false),
             ("native", false),
             ("wasm", true),
-            ("asm", false)
+            ("asm", false),
         ]
     );
     assert_eq!(output.status.code(), Some(1));
