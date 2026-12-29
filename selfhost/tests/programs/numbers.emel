@@ -42,6 +42,12 @@ fn main() {
       Int.shift_right_unsigned(-300, 4),
       Int.shift_left(1, 31),
     ]))
+    # A shift by the register width must not wrap back to a shift by zero.
+    List.each([32, 63, 64, 65, HIGHEST], |n| {
+      assert Int.shift_left(1, n) == 0
+      assert Int.shift_right(LOWEST, n) == -1
+      assert Int.shift_right_unsigned(-1, n) == 0
+    })
     out.print_line(show_all("far", [1, 31, 32, 33, 63] |> List.map(|n| Int.shift_right(LOWEST, n))))
     out.print_line(show_all("left", [1, 31, 32, 33, 63] |> List.map(|n| Int.shift_left(-1, n))))
   }
