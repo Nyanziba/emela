@@ -306,57 +306,54 @@ fn format_f64_with_tables(x: f64, inv: &[(u64, u64)], fwd: &[(u64, u64)]) -> Str
     let mp = mv + 2;
     let mm = mv - 1 - mm_shift;
 
-    let mut vr: u64;
-    let mut vp: u64;
-    let mut vm: u64;
-    let mut vr_is_trailing_zeros = false;
-    let mut vm_is_trailing_zeros = false;
-    let e10: i32;
-
-    if e2 >= 0 {
-        let q = ((e2 * 78_913) >> 18) - i32::from(e2 > 3);
-        e10 = q;
-        let k = DOUBLE_POW5_INV_BITCOUNT + pow5bits(q) - 1;
-        let i = -e2 + q + k;
-        let mul = inv[q as usize];
-        vr = mul_shift_64(mv, mul, i);
-        vp = mul_shift_64(mp, mul, i);
-        vm = mul_shift_64(mm, mul, i);
-        if q <= 21 {
-            if mv.is_multiple_of(5) {
-                vr_is_trailing_zeros = multiple_of_power_of_5(mv, q);
-            } else if accept_bounds {
-                vm_is_trailing_zeros = multiple_of_power_of_5(mm, q);
-            } else {
-                vp -= u64::from(multiple_of_power_of_5(mp, q));
+    let (mut vr, mut vp, mut vm, e10, mut vr_is_trailing_zeros, mut vm_is_trailing_zeros) =
+        if e2 >= 0 {
+            let mut vr_tz = false;
+            let mut vm_tz = false;
+            let q = ((e2 * 78_913) >> 18) - i32::from(e2 > 3);
+            let k = DOUBLE_POW5_INV_BITCOUNT + pow5bits(q) - 1;
+            let i = -e2 + q + k;
+            let mul = inv[q as usize];
+            let vr = mul_shift_64(mv, mul, i);
+            let mut vp = mul_shift_64(mp, mul, i);
+            let vm = mul_shift_64(mm, mul, i);
+            if q <= 21 {
+                if mv.is_multiple_of(5) {
+                    vr_tz = multiple_of_power_of_5(mv, q);
+                } else if accept_bounds {
+                    vm_tz = multiple_of_power_of_5(mm, q);
+                } else {
+                    vp -= u64::from(multiple_of_power_of_5(mp, q));
+                }
             }
-        }
-    } else {
-        let q = (((-e2) * 732_923) >> 20) - i32::from(-e2 > 1);
-        e10 = q + e2;
-        let i = -e2 - q;
-        let k = pow5bits(i) - DOUBLE_POW5_BITCOUNT;
-        let j = q - k;
-        let mul = fwd[i as usize];
-        vr = mul_shift_64(mv, mul, j);
-        vp = mul_shift_64(mp, mul, j);
-        vm = mul_shift_64(mm, mul, j);
-        if q <= 1 {
-            vr_is_trailing_zeros = true;
-            if accept_bounds {
-                vm_is_trailing_zeros = mm_shift == 1;
-            } else {
-                vp -= 1;
+            (vr, vp, vm, q, vr_tz, vm_tz)
+        } else {
+            let mut vr_tz = false;
+            let mut vm_tz = false;
+            let q = (((-e2) * 732_923) >> 20) - i32::from(-e2 > 1);
+            let i = -e2 - q;
+            let k = pow5bits(i) - DOUBLE_POW5_BITCOUNT;
+            let j = q - k;
+            let mul = fwd[i as usize];
+            let vr = mul_shift_64(mv, mul, j);
+            let mut vp = mul_shift_64(mp, mul, j);
+            let vm = mul_shift_64(mm, mul, j);
+            if q <= 1 {
+                vr_tz = true;
+                if accept_bounds {
+                    vm_tz = mm_shift == 1;
+                } else {
+                    vp -= 1;
+                }
+            } else if q < 63 {
+                vr_tz = multiple_of_power_of_2(mv, q - 1);
             }
-        } else if q < 63 {
-            vr_is_trailing_zeros = multiple_of_power_of_2(mv, q - 1);
-        }
-    }
+            (vr, vp, vm, q + e2, vr_tz, vm_tz)
+        };
 
     let mut removed = 0i32;
     let mut last_removed_digit = 0u8;
-    let output: u64;
-    if vm_is_trailing_zeros || vr_is_trailing_zeros {
+    let output: u64 = if vm_is_trailing_zeros || vr_is_trailing_zeros {
         while vp / 10 > vm / 10 {
             vm_is_trailing_zeros &= vm.is_multiple_of(10);
             vr_is_trailing_zeros &= last_removed_digit == 0;
@@ -380,7 +377,7 @@ fn format_f64_with_tables(x: f64, inv: &[(u64, u64)], fwd: &[(u64, u64)]) -> Str
         }
         let round_up =
             (vr == vm && (!accept_bounds || !vm_is_trailing_zeros)) || last_removed_digit >= 5;
-        output = vr + u64::from(round_up);
+        vr + u64::from(round_up)
     } else {
         while vp / 10 > vm / 10 {
             last_removed_digit = (vr % 10) as u8;
@@ -389,8 +386,8 @@ fn format_f64_with_tables(x: f64, inv: &[(u64, u64)], fwd: &[(u64, u64)]) -> Str
             vm /= 10;
             removed += 1;
         }
-        output = vr + u64::from(vr == vm || last_removed_digit >= 5);
-    }
+        vr + u64::from(vr == vm || last_removed_digit >= 5)
+    };
 
     let exp = e10 + removed;
 

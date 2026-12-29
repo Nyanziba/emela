@@ -10,9 +10,14 @@
 //! ```
 
 use std::ffi::OsString;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::Write;
+#[cfg(unix)]
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+#[cfg(unix)]
+use std::process::Child;
+use std::process::{Command, Stdio};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 use emela_codegen_asm::platform::Platform;
@@ -547,6 +552,7 @@ fn builds_for_windows() {
 // ---- Processes ----
 
 /// Waits for the program, and kills one that does not end.
+#[cfg(unix)]
 fn wait(mut child: Child) -> Option<i32> {
     let start = Instant::now();
     loop {

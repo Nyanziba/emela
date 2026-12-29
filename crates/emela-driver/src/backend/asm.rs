@@ -11,7 +11,7 @@ use emela_codegen_asm::{
 
 use crate::backend::testing::{TestBackend, TestModule};
 use crate::check::analysis::Analysis;
-use crate::diagnostic::{Diagnostic, Location, code};
+use crate::diagnostic::{Diagnostic, code};
 use crate::output::{BuildOutput, OutputFile};
 use crate::pipeline::{Backend, Runner};
 
@@ -148,6 +148,7 @@ impl TestBackend<TestModule> for CoreAsm {
 fn make_executable(path: &Path) -> Result<(), Vec<Diagnostic>> {
     #[cfg(unix)]
     {
+        use crate::diagnostic::Location;
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).map_err(|err| {
             vec![
