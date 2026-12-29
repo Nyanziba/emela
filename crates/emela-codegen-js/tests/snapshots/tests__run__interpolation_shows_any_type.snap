@@ -9,8 +9,13 @@ const Shape$Empty = Object.freeze({ $tag: 2 });
 const Tree$Leaf = Object.freeze({ $tag: 0 });
 const Option$None = $None;
 
+const $c0 = Object.freeze({ $tag: 0, radius: 2.0 });
+const $c1 = Object.freeze({ h: "y", t: null });
+const $c2 = Object.freeze({ h: "x", t: $c1 });
+const $c3 = Object.freeze({ $tag: 0, $0: "z" });
+
 function main() {
-  return `s=${"a\"b"} shape=${$show$Shape({ $tag: 0, radius: 2.0 })} xs=${$showList({ h: "x", t: { h: "y", t: null } }, $showString)} opt=${$show$Option({ $tag: 0, $0: "z" }, $showString)} unit=${$showUnit(undefined)}`;
+  return `s=${"a\"b"} shape=${$show$Shape($c0)} xs=${$showList($c2, $showString)} opt=${$show$Option($c3, $showString)} unit=${$showUnit(undefined)}`;
 }
 
 function $show$Shape(v) {
