@@ -78,10 +78,23 @@ fn run_source(
             |_, _| {},
         ),
         Target::Asm => {
-            if std::env::var_os("EMELA_ASM_DOCKER_X64").is_some() {
+            let docker_target = if std::env::var_os("EMELA_ASM_DOCKER_ARM64").is_some() {
+                Some((
+                    emela_codegen_asm::platform::Platform::LinuxAarch64,
+                    "linux/arm64",
+                ))
+            } else if std::env::var_os("EMELA_ASM_DOCKER_X64").is_some() {
+                Some((
+                    emela_codegen_asm::platform::Platform::LinuxX86_64,
+                    "linux/amd64",
+                ))
+            } else {
+                None
+            };
+            if let Some((docker_plat, docker_arch)) = docker_target {
                 let mut backend = CoreAsm::default()
                     .with_optimize(optimize)
-                    .with_platform(emela_codegen_asm::platform::Platform::LinuxX86_64);
+                    .with_platform(docker_plat);
                 let (analysis, entry) =
                     build(&OsFs, &input, &mut frontend, &mut backend, &options.out_dir);
                 let output = if !analysis.has_errors()
@@ -94,14 +107,14 @@ fn run_source(
                             "run",
                             "--rm",
                             "--platform",
-                            "linux/amd64",
+                            docker_arch,
                             "-v",
                             &mount,
                             "alpine:latest",
                             &format!("/work/{bin_name}"),
                         ])
                         .output()
-                        .expect("run docker linux/amd64");
+                        .unwrap_or_else(|e| panic!("run docker {docker_arch}: {e}"));
                     let code = out.status.code().unwrap_or_else(|| {
                         #[cfg(unix)]
                         {
@@ -1477,6 +1490,101 @@ fn main() {
   _ = dbg(id("abd") > id("abc"))
   _ = dbg(id("ab") < id("abc"))
   _ = dbg(id("あ") < id("い"))
+}
+"#,
+        &[],
+    );
+}
+
+#[test]
+fn parity_checked_errors_fail_escape_and_uncaught() {
+    assert_parity(
+        "checked_errors_fail_and_escape",
+        r#"
+error InvalidShape(rows: Int, cols: Int) derive Show
+error InvalidCell(row: Int, col: Int) derive Show
+error EmptyInput
+
+fn checked_size(rows: Int, cols: Int) -> Int fails InvalidShape {
+  if rows < 0 || cols < 0 { fail InvalidShape(rows:, cols:) }
+  rows * cols
+}
+
+fn checked_offset(rows: Int, cols: Int, row: Int, col: Int) -> Int fails InvalidShape | InvalidCell {
+  _ = checked_size(rows, cols)
+  if row < 0 || row >= rows || col < 0 || col >= cols { fail InvalidCell(row:, col:) }
+  row * cols + col
+}
+
+fn require_nonempty(n: Int) -> Int fails EmptyInput {
+  if n == 0 { fail EmptyInput }
+  n
+}
+
+fn apply_fail[A, B](x: A, f: fn(A) -> B fails InvalidShape | InvalidCell) -> B fails InvalidShape | InvalidCell {
+  f(x)
+}
+
+fn main() {
+  # 1. Normal path through failing functions
+  _ = dbg(checked_offset(2, 3, 1, 2) escape {
+    InvalidShape(_, _) -> -1
+    InvalidCell(_, _) -> -2
+  })
+
+  # 2. Multi-error `escape` discrimination (IsError / AsError across distinct error enums)
+  _ = dbg(checked_offset(-1, 3, 0, 0) escape {
+    InvalidShape(r, c) -> r * 100 + c
+    InvalidCell(_, _) -> -2
+  })
+  _ = dbg(checked_offset(2, 3, 2, 1) escape {
+    InvalidShape(_, _) -> -1
+    InvalidCell(r, c) -> r * 10 + c
+  })
+
+  # 3. 0-field error enum
+  _ = dbg(require_nonempty(0) escape { EmptyInput -> 999 })
+  _ = dbg(require_nonempty(42) escape { EmptyInput -> 999 })
+
+  # 4. Propagation through higher-order indirect closure call
+  _ = dbg(apply_fail(5, |k| checked_offset(2, 2, k, 0)) escape {
+    InvalidShape(_, _) -> -1
+    InvalidCell(r, _) -> r + 100
+  })
+  _ = dbg(apply_fail(1, |k| checked_offset(2, 2, k, 1)) escape {
+    InvalidShape(_, _) -> -1
+    InvalidCell(_, _) -> -2
+  })
+}
+"#,
+        &[],
+    );
+
+    // 5. Uncaught `error` reaching `main` must print `error: <shown>\n` to stderr and exit 1!
+    assert_parity(
+        "checked_error_uncaught_show",
+        r#"
+error InvalidCell(row: Int, col: Int) derive Show
+
+fn boom(r: Int, c: Int) -> Int fails InvalidCell {
+  fail InvalidCell(row: r, col: c)
+}
+
+fn main() -> Int fails InvalidCell {
+  boom(2, 3)
+}
+"#,
+        &[],
+    );
+
+    // 6. Uncaught error without `derive Show` prints `error: <Name>\n` and exits 1!
+    assert_parity(
+        "checked_error_uncaught_name_only",
+        r#"
+error RetryLater
+
+fn main() -> Int fails RetryLater {
+  fail RetryLater
 }
 "#,
         &[],

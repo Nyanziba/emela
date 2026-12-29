@@ -31,17 +31,17 @@ fn rt_mem_load8(addr: Int64, off: Int) -> Int uses {}
 @external(c, "__asm_rt_mem_store8")
 fn rt_mem_store8(addr: Int64, off: Int, val: Int) -> () uses {}
 
-@external(c, "__asm_rt_os_read")
-fn rt_os_read(fd: Int, buf: Int64, len: Int) -> Int uses {}
-
 @external(c, "__asm_rt_os_write")
 fn rt_os_write(fd: Int, buf: Int64, len: Int) -> Int uses {}
+
+@external(c, "__asm_rt_tcp_read")
+fn rt_tcp_read(fd: Int, buf: Int64, len: Int) -> Int uses {}
 
 @external(c, "__asm_rt_tcp_write")
 fn rt_tcp_write(fd: Int, buf: Int64, len: Int) -> Int uses {}
 
-@external(c, "__asm_rt_os_close")
-fn rt_os_close(fd: Int) -> Int uses {}
+@external(c, "__asm_rt_tcp_close")
+fn rt_tcp_close(fd: Int) -> Int uses {}
 
 @external(c, "__asm_rt_tcp_listen")
 fn rt_tcp_listen(port: Int) -> Int uses {}
@@ -103,7 +103,7 @@ fn read_http_request(fd: Int, buf: Int64) -> Int {
     if got >= REQ_BUF_CAP || has_header_end(buf, got) {
       got
     } else {
-      n = rt_os_read(fd, buf + Int64.from_int(got), REQ_BUF_CAP - got)
+      n = rt_tcp_read(fd, buf + Int64.from_int(got), REQ_BUF_CAP - got)
       if n == -4 {
         recv_lp(got)
       } else if n <= 0 {
@@ -204,13 +204,13 @@ fn main() {
           } else {
             0
           }
-          _ = rt_os_close(client_fd)
+          _ = rt_tcp_close(client_fd)
           serve(handled + 1)
         }
       }
     }
     rt_free_scratch(buf)
-    _ = rt_os_close(listen_fd)
+    _ = rt_tcp_close(listen_fd)
     ()
   }
 }

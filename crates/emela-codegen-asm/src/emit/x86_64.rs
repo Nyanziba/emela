@@ -31,11 +31,33 @@ const WIN_IMPORTS: &[&str] = &[
     "VirtualAlloc",       // slot 3
     "SetConsoleOutputCP", // slot 4
 ];
+const WIN_WS2_IMPORTS: &[&str] = &[
+    "WSAStartup",  // slot 5
+    "socket",      // slot 6
+    "setsockopt",  // slot 7
+    "bind",        // slot 8
+    "listen",      // slot 9
+    "accept",      // slot 10
+    "connect",     // slot 11
+    "recv",        // slot 12
+    "send",        // slot 13
+    "closesocket", // slot 14
+];
 const IAT_EXIT_PROCESS: usize = 0;
 const IAT_GET_STD_HANDLE: usize = 1;
 const IAT_WRITE_FILE: usize = 2;
 const IAT_VIRTUAL_ALLOC: usize = 3;
 const IAT_SET_CONSOLE_OUTPUT_CP: usize = 4;
+const IAT_WSA_STARTUP: usize = 5;
+const IAT_SOCKET: usize = 6;
+const IAT_SETSOCKOPT: usize = 7;
+const IAT_BIND: usize = 8;
+const IAT_LISTEN: usize = 9;
+const IAT_ACCEPT: usize = 10;
+const IAT_CONNECT: usize = 11;
+const IAT_RECV: usize = 12;
+const IAT_SEND: usize = 13;
+const IAT_CLOSESOCKET: usize = 14;
 
 struct X86Emitter<'a> {
     m: &'a Module,
@@ -43,6 +65,8 @@ struct X86Emitter<'a> {
     buf: X86_64Buf,
     /// `(patch_offset_of_rel32, next_ip_offset, iat_slot_index)` patched once `.text` size fixes `.rdata` RVA.
     win_iat_fixups: Vec<(usize, usize, usize)>,
+    /// True iff any `WS2_32.DLL` IAT slot was emitted on `Platform::WindowsX86_64`.
+    win_uses_ws2: bool,
     fn_labels: FxHashMap<FnId, Label>,
     fused_array_labels: FxHashMap<FnId, (Label, super::ConsListBuilder)>,
     strings: FxHashMap<String, Label>,
@@ -199,9 +223,19 @@ pub(crate) fn emit_x86_64(
         }
         Platform::WindowsX86_64 => {
             let rdata_rva = pe32::rdata_rva_for_code_len(code.len());
-            let imports = pe32::build_kernel32_imports_at(rdata_rva, WIN_IMPORTS);
+            let imports = if e.win_uses_ws2 {
+                pe32::build_multi_dll_imports_at(
+                    rdata_rva,
+                    &[
+                        ("KERNEL32.DLL", WIN_IMPORTS),
+                        ("WS2_32.DLL", WIN_WS2_IMPORTS),
+                    ],
+                )
+            } else {
+                pe32::build_kernel32_imports_at(rdata_rva, WIN_IMPORTS)
+            };
             for (patch_off, next_ip, slot) in e.win_iat_fixups {
-                let target_rva = imports.iat_rva + (slot as u32) * 8;
+                let target_rva = imports.slot_rvas[slot];
                 let next_rva = pe32::TEXT_RVA + next_ip as u32;
                 let disp = (target_rva as i64 - next_rva as i64) as i32;
                 code[patch_off..patch_off + 4].copy_from_slice(&disp.to_le_bytes());
@@ -260,6 +294,7 @@ impl<'a> X86Emitter<'a> {
             platform,
             buf,
             win_iat_fixups: Vec::new(),
+            win_uses_ws2: false,
             fn_labels: FxHashMap::default(),
             fused_array_labels: FxHashMap::default(),
             strings: FxHashMap::default(),
@@ -381,7 +416,75 @@ impl<'a> X86Emitter<'a> {
                         self.buf.syscall();
                     }
                     Platform::WindowsX86_64 => {
+                        // Write to stdout (fd=1 -> -11) or stderr (fd=2 -> -12) via WriteFile.
+                        self.buf.push(Reg::Rbp);
+                        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+                        self.buf.push(Reg::Rbx);
+                        self.buf.push(Reg::R12);
+                        self.buf.push(Reg::R13);
+                        self.buf.sub_rsp_imm32(56); // 32 shadow + 8 arg5 + 8 written + 8 pad (rsp%16==0)
+                        self.buf.mov_rr32(Reg::Rbx, Reg::Rdi);
+                        self.buf.mov_rr(Reg::R12, Reg::Rsi);
+                        self.buf.mov_rr32(Reg::R13, Reg::Rdx);
+                        let is_stderr = self.buf.new_label();
+                        let have_std = self.buf.new_label();
+                        let write_ok = self.buf.new_label();
+                        self.buf.cmp_r_imm32(false, Reg::Rbx, 2);
+                        self.buf.jcc(Cond::E, is_stderr);
+                        self.buf.mov_imm32(Reg::Rcx, (-11i32) as u32); // STD_OUTPUT_HANDLE
+                        self.buf.jmp(have_std);
+                        self.buf.bind(is_stderr);
+                        self.buf.mov_imm32(Reg::Rcx, (-12i32) as u32); // STD_ERROR_HANDLE
+                        self.buf.bind(have_std);
+                        self.emit_win_iat_call(IAT_GET_STD_HANDLE);
+                        // Zero 8-byte `written` slot at [rsp+40] so 64-bit load yields u32 count.
+                        self.buf.mov_imm32(Reg::Rcx, 0);
+                        self.buf.mov_mr_disp32(Reg::Rsp, 40, Reg::Rcx);
+                        self.buf.mov_mr_disp32(Reg::Rsp, 32, Reg::Rcx); // lpOverlapped = NULL
+                        self.buf.mov_rr(Reg::Rcx, Reg::Rax); // hFile
+                        self.buf.mov_rr(Reg::Rdx, Reg::R12); // lpBuffer
+                        self.buf.mov_rr32(Reg::R8, Reg::R13); // nNumberOfBytesToWrite
+                        self.buf.lea_rm_disp32(Reg::R9, Reg::Rsp, 40); // lpNumberOfBytesWritten
+                        self.emit_win_iat_call(IAT_WRITE_FILE);
+                        self.buf.test_rr(false, Reg::Rax, Reg::Rax);
+                        self.buf.jcc(Cond::Ne, write_ok);
                         self.buf.mov_imm64(Reg::Rax, (-1i64) as u64);
+                        let done = self.buf.new_label();
+                        self.buf.jmp(done);
+                        self.buf.bind(write_ok);
+                        self.buf.mov_rm_disp32(Reg::Rax, Reg::Rsp, 40);
+                        self.buf.bind(done);
+                        self.buf.add_rsp_imm32(56);
+                        self.buf.pop(Reg::R13);
+                        self.buf.pop(Reg::R12);
+                        self.buf.pop(Reg::Rbx);
+                        self.buf.pop(Reg::Rbp);
+                    }
+                    Platform::MacOsArm64 | Platform::LinuxAarch64 => unreachable!(),
+                }
+                self.buf.ret();
+            }
+            "__asm_rt_tcp_read" => {
+                match self.platform {
+                    Platform::LinuxX86_64 => {
+                        self.buf.movsxd(Reg::Rdi, Reg::Rdi);
+                        self.buf.movsxd(Reg::Rdx, Reg::Rdx);
+                        self.buf.mov_imm32(Reg::Rax, 0); // SYS_read
+                        self.buf.syscall();
+                    }
+                    Platform::WindowsX86_64 => {
+                        // recv(rcx=sock, rdx=buf, r8d=len, r9d=0)
+                        self.buf.push(Reg::Rbp);
+                        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+                        self.buf.sub_rsp_imm32(32);
+                        self.buf.mov_rr32(Reg::R8, Reg::Rdx);
+                        self.buf.mov_rr(Reg::Rdx, Reg::Rsi);
+                        self.buf.mov_rr32(Reg::Rcx, Reg::Rdi);
+                        self.buf.mov_imm32(Reg::R9, 0);
+                        self.emit_win_iat_call(IAT_RECV);
+                        self.buf.movsxd(Reg::Rax, Reg::Rax);
+                        self.buf.add_rsp_imm32(32);
+                        self.buf.pop(Reg::Rbp);
                     }
                     Platform::MacOsArm64 | Platform::LinuxAarch64 => unreachable!(),
                 }
@@ -400,7 +503,18 @@ impl<'a> X86Emitter<'a> {
                         self.buf.syscall();
                     }
                     Platform::WindowsX86_64 => {
-                        self.buf.mov_imm64(Reg::Rax, (-1i64) as u64);
+                        // send(rcx=sock, rdx=buf, r8d=len, r9d=0) — Winsock never raises SIGPIPE.
+                        self.buf.push(Reg::Rbp);
+                        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+                        self.buf.sub_rsp_imm32(32);
+                        self.buf.mov_rr32(Reg::R8, Reg::Rdx);
+                        self.buf.mov_rr(Reg::Rdx, Reg::Rsi);
+                        self.buf.mov_rr32(Reg::Rcx, Reg::Rdi);
+                        self.buf.mov_imm32(Reg::R9, 0);
+                        self.emit_win_iat_call(IAT_SEND);
+                        self.buf.movsxd(Reg::Rax, Reg::Rax);
+                        self.buf.add_rsp_imm32(32);
+                        self.buf.pop(Reg::Rbp);
                     }
                     Platform::MacOsArm64 | Platform::LinuxAarch64 => unreachable!(),
                 }
@@ -420,6 +534,27 @@ impl<'a> X86Emitter<'a> {
                 }
                 self.buf.ret();
             }
+            "__asm_rt_tcp_close" => {
+                match self.platform {
+                    Platform::LinuxX86_64 => {
+                        self.buf.movsxd(Reg::Rdi, Reg::Rdi);
+                        self.buf.mov_imm32(Reg::Rax, 3); // SYS_close
+                        self.buf.syscall();
+                    }
+                    Platform::WindowsX86_64 => {
+                        self.buf.push(Reg::Rbp);
+                        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+                        self.buf.sub_rsp_imm32(32);
+                        self.buf.mov_rr32(Reg::Rcx, Reg::Rdi);
+                        self.emit_win_iat_call(IAT_CLOSESOCKET);
+                        self.buf.movsxd(Reg::Rax, Reg::Rax);
+                        self.buf.add_rsp_imm32(32);
+                        self.buf.pop(Reg::Rbp);
+                    }
+                    Platform::MacOsArm64 | Platform::LinuxAarch64 => unreachable!(),
+                }
+                self.buf.ret();
+            }
             "__asm_rt_tcp_accept" => {
                 match self.platform {
                     Platform::LinuxX86_64 => {
@@ -430,7 +565,15 @@ impl<'a> X86Emitter<'a> {
                         self.buf.syscall();
                     }
                     Platform::WindowsX86_64 => {
-                        self.buf.mov_imm64(Reg::Rax, (-1i64) as u64);
+                        self.buf.push(Reg::Rbp);
+                        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+                        self.buf.sub_rsp_imm32(32);
+                        self.buf.mov_rr32(Reg::Rcx, Reg::Rdi);
+                        self.buf.mov_imm32(Reg::Rdx, 0);
+                        self.buf.mov_imm32(Reg::R8, 0);
+                        self.emit_win_iat_call(IAT_ACCEPT);
+                        self.buf.add_rsp_imm32(32);
+                        self.buf.pop(Reg::Rbp);
                     }
                     Platform::MacOsArm64 | Platform::LinuxAarch64 => unreachable!(),
                 }
@@ -528,7 +671,92 @@ impl<'a> X86Emitter<'a> {
                         self.buf.ret();
                     }
                     Platform::WindowsX86_64 => {
+                        // Winsock2: WSAStartup(0x0202) -> socket -> setsockopt(SO_REUSEADDR) -> bind(127.0.0.1:port) -> listen
+                        self.buf.push(Reg::Rbp);
+                        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+                        self.buf.push(Reg::Rbx);
+                        self.buf.push(Reg::R12);
+                        // 496B (%16==0): [0..32]=shadow, [32..40]=arg5, [48..64]=sockaddr_in, [64..72]=one, [80..496]=WSADATA(416B)
+                        self.buf.sub_rsp_imm32(496);
+                        self.buf.movsxd(Reg::R12, Reg::Rdi); // port
+                        let fail_no_close = self.buf.new_label();
+                        let fail_close = self.buf.new_label();
+                        let bad_port = self.buf.new_label();
+                        self.buf.test_rr(true, Reg::R12, Reg::R12);
+                        self.buf.jcc(Cond::L, bad_port);
+                        self.buf.cmp_r_imm32(true, Reg::R12, 65535);
+                        self.buf.jcc(Cond::G, bad_port);
+                        // 1. WSAStartup(0x0202, &wsaData)
+                        self.buf.mov_imm32(Reg::Rcx, 0x0202);
+                        self.buf.lea_rm_disp32(Reg::Rdx, Reg::Rsp, 80);
+                        self.emit_win_iat_call(IAT_WSA_STARTUP);
+                        self.buf.test_rr(false, Reg::Rax, Reg::Rax);
+                        self.buf.jcc(Cond::Ne, fail_no_close);
+                        // 2. socket(AF_INET=2, SOCK_STREAM=1, IPPROTO_TCP=6)
+                        self.buf.mov_imm32(Reg::Rcx, 2);
+                        self.buf.mov_imm32(Reg::Rdx, 1);
+                        self.buf.mov_imm32(Reg::R8, 6);
+                        self.emit_win_iat_call(IAT_SOCKET);
+                        self.buf.cmp_r_imm32(true, Reg::Rax, -1); // INVALID_SOCKET
+                        self.buf.jcc(Cond::E, fail_no_close);
+                        self.buf.mov_rr(Reg::Rbx, Reg::Rax); // sock
+                        // 3. setsockopt(sock, SOL_SOCKET=0xFFFF, SO_REUSEADDR=4, &one, 4)
+                        self.buf.mov_imm32(Reg::Rax, 1);
+                        self.buf.mov_mr_disp32(Reg::Rsp, 64, Reg::Rax);
+                        self.buf.mov_imm32(Reg::Rax, 4);
+                        self.buf.mov_mr_disp32(Reg::Rsp, 32, Reg::Rax); // arg5: optlen = 4
+                        self.buf.mov_rr(Reg::Rcx, Reg::Rbx);
+                        self.buf.mov_imm32(Reg::Rdx, 0xFFFF);
+                        self.buf.mov_imm32(Reg::R8, 0x0004);
+                        self.buf.lea_rm_disp32(Reg::R9, Reg::Rsp, 64);
+                        self.emit_win_iat_call(IAT_SETSOCKOPT);
+                        // 4. Build sockaddr_in at [rsp+48..64]: AF_INET(2) | htons(port)<<16 | 127.0.0.1<<32
+                        self.buf.mov_rr(Reg::Rax, Reg::R12);
+                        self.buf.and_u8_mask(Reg::Rax);
+                        self.buf.shl_imm(true, Reg::Rax, 8);
+                        self.buf.mov_rr(Reg::Rcx, Reg::R12);
+                        self.buf.shr_imm(true, Reg::Rcx, 8);
+                        self.buf.and_u8_mask(Reg::Rcx);
+                        self.buf.or_rr(true, Reg::Rax, Reg::Rcx);
+                        self.buf.shl_imm(true, Reg::Rax, 16);
+                        self.buf.mov_imm32(Reg::Rcx, 2);
+                        self.buf.or_rr(true, Reg::Rax, Reg::Rcx);
+                        self.buf.mov_imm64(Reg::Rcx, 0x0100_007Fu64 << 32);
+                        self.buf.or_rr(true, Reg::Rax, Reg::Rcx);
+                        self.buf.mov_mr_disp32(Reg::Rsp, 48, Reg::Rax);
+                        self.buf.mov_imm32(Reg::Rcx, 0);
+                        self.buf.mov_mr_disp32(Reg::Rsp, 56, Reg::Rcx);
+                        // 5. bind(sock, &addr, 16)
+                        self.buf.mov_rr(Reg::Rcx, Reg::Rbx);
+                        self.buf.lea_rm_disp32(Reg::Rdx, Reg::Rsp, 48);
+                        self.buf.mov_imm32(Reg::R8, 16);
+                        self.emit_win_iat_call(IAT_BIND);
+                        self.buf.test_rr(false, Reg::Rax, Reg::Rax);
+                        self.buf.jcc(Cond::Ne, fail_close);
+                        // 6. listen(sock, 128)
+                        self.buf.mov_rr(Reg::Rcx, Reg::Rbx);
+                        self.buf.mov_imm32(Reg::Rdx, 128);
+                        self.emit_win_iat_call(IAT_LISTEN);
+                        self.buf.test_rr(false, Reg::Rax, Reg::Rax);
+                        self.buf.jcc(Cond::Ne, fail_close);
+                        self.buf.mov_rr(Reg::Rax, Reg::Rbx);
+                        let done = self.buf.new_label();
+                        self.buf.jmp(done);
+
+                        self.buf.bind(bad_port);
+                        self.buf.mov_imm64(Reg::Rax, (-22i64) as u64);
+                        self.buf.jmp(done);
+
+                        self.buf.bind(fail_close);
+                        self.buf.mov_rr(Reg::Rcx, Reg::Rbx);
+                        self.emit_win_iat_call(IAT_CLOSESOCKET);
+                        self.buf.bind(fail_no_close);
                         self.buf.mov_imm64(Reg::Rax, (-1i64) as u64);
+                        self.buf.bind(done);
+                        self.buf.add_rsp_imm32(496);
+                        self.buf.pop(Reg::R12);
+                        self.buf.pop(Reg::Rbx);
+                        self.buf.pop(Reg::Rbp);
                         self.buf.ret();
                     }
                     Platform::MacOsArm64 | Platform::LinuxAarch64 => unreachable!(),
@@ -602,7 +830,67 @@ impl<'a> X86Emitter<'a> {
                         self.buf.ret();
                     }
                     Platform::WindowsX86_64 => {
+                        // Winsock2: WSAStartup -> socket -> connect(ipv4_be, port)
+                        self.buf.push(Reg::Rbp);
+                        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+                        self.buf.push(Reg::Rbx);
+                        self.buf.push(Reg::R12);
+                        self.buf.push(Reg::R13);
+                        // 3 pushes (rsp%16==8) + 488B (%16==8) => rsp%16==0! [48..64]=sockaddr_in, [72..488]=WSADATA
+                        self.buf.sub_rsp_imm32(488);
+                        self.buf.mov_rr32(Reg::R13, Reg::Rdi); // ipv4_be
+                        self.buf.movsxd(Reg::R12, Reg::Rsi); // port
+                        let fail_no_close = self.buf.new_label();
+                        let fail_close = self.buf.new_label();
+                        self.buf.mov_imm32(Reg::Rcx, 0x0202);
+                        self.buf.lea_rm_disp32(Reg::Rdx, Reg::Rsp, 72);
+                        self.emit_win_iat_call(IAT_WSA_STARTUP);
+                        self.buf.test_rr(false, Reg::Rax, Reg::Rax);
+                        self.buf.jcc(Cond::Ne, fail_no_close);
+                        self.buf.mov_imm32(Reg::Rcx, 2);
+                        self.buf.mov_imm32(Reg::Rdx, 1);
+                        self.buf.mov_imm32(Reg::R8, 6);
+                        self.emit_win_iat_call(IAT_SOCKET);
+                        self.buf.cmp_r_imm32(true, Reg::Rax, -1);
+                        self.buf.jcc(Cond::E, fail_no_close);
+                        self.buf.mov_rr(Reg::Rbx, Reg::Rax);
+                        self.buf.mov_rr(Reg::Rax, Reg::R12);
+                        self.buf.and_u8_mask(Reg::Rax);
+                        self.buf.shl_imm(true, Reg::Rax, 8);
+                        self.buf.mov_rr(Reg::Rcx, Reg::R12);
+                        self.buf.shr_imm(true, Reg::Rcx, 8);
+                        self.buf.and_u8_mask(Reg::Rcx);
+                        self.buf.or_rr(true, Reg::Rax, Reg::Rcx);
+                        self.buf.shl_imm(true, Reg::Rax, 16);
+                        self.buf.mov_imm32(Reg::Rcx, 2);
+                        self.buf.or_rr(true, Reg::Rax, Reg::Rcx);
+                        self.buf.mov_rr(Reg::Rcx, Reg::R13);
+                        self.buf.shl_imm(true, Reg::Rcx, 32);
+                        self.buf.or_rr(true, Reg::Rax, Reg::Rcx);
+                        self.buf.mov_mr_disp32(Reg::Rsp, 48, Reg::Rax);
+                        self.buf.mov_imm32(Reg::Rcx, 0);
+                        self.buf.mov_mr_disp32(Reg::Rsp, 56, Reg::Rcx);
+                        self.buf.mov_rr(Reg::Rcx, Reg::Rbx);
+                        self.buf.lea_rm_disp32(Reg::Rdx, Reg::Rsp, 48);
+                        self.buf.mov_imm32(Reg::R8, 16);
+                        self.emit_win_iat_call(IAT_CONNECT);
+                        self.buf.test_rr(false, Reg::Rax, Reg::Rax);
+                        self.buf.jcc(Cond::Ne, fail_close);
+                        self.buf.mov_rr(Reg::Rax, Reg::Rbx);
+                        let done = self.buf.new_label();
+                        self.buf.jmp(done);
+
+                        self.buf.bind(fail_close);
+                        self.buf.mov_rr(Reg::Rcx, Reg::Rbx);
+                        self.emit_win_iat_call(IAT_CLOSESOCKET);
+                        self.buf.bind(fail_no_close);
                         self.buf.mov_imm64(Reg::Rax, (-1i64) as u64);
+                        self.buf.bind(done);
+                        self.buf.add_rsp_imm32(488);
+                        self.buf.pop(Reg::R13);
+                        self.buf.pop(Reg::R12);
+                        self.buf.pop(Reg::Rbx);
+                        self.buf.pop(Reg::Rbp);
                         self.buf.ret();
                     }
                     Platform::MacOsArm64 | Platform::LinuxAarch64 => unreachable!(),
@@ -689,6 +977,9 @@ impl<'a> X86Emitter<'a> {
     }
 
     fn emit_win_iat_call(&mut self, slot: usize) {
+        if slot >= WIN_IMPORTS.len() {
+            self.win_uses_ws2 = true;
+        }
         let patch_off = self.buf.len() + 2;
         self.buf.call_rip_rel32(0);
         let next_ip = self.buf.len();
@@ -723,6 +1014,11 @@ impl<'a> X86Emitter<'a> {
                 let main_lbl = self.fn_labels[main_id];
                 let ret_ty = self.m.functions[*main_id].ret;
                 self.buf.call(main_lbl);
+                let ok_lbl = self.buf.new_label();
+                self.buf.test_rr(true, Reg::Rdx, Reg::Rdx);
+                self.buf.jcc(Cond::E, ok_lbl);
+                self.emit_uncaught_error_exit();
+                self.buf.bind(ok_lbl);
                 let is_exit_code = matches!(
                     self.m.core.ty(ret_ty),
                     emela_core::Type::Enum(id, _) if self.m.core.enums[*id].name.ends_with("ExitCode")
@@ -738,6 +1034,11 @@ impl<'a> X86Emitter<'a> {
                 for (name, fn_id) in tests {
                     let fn_lbl = self.fn_labels[fn_id];
                     self.buf.call(fn_lbl);
+                    let ok_lbl = self.buf.new_label();
+                    self.buf.test_rr(true, Reg::Rdx, Reg::Rdx);
+                    self.buf.jcc(Cond::E, ok_lbl);
+                    self.emit_uncaught_error_exit();
+                    self.buf.bind(ok_lbl);
                     let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
                     let line = format!(
                         "\u{1e}emela-test {{\"event\":\"result\",\"name\":\"{escaped}\",\"outcome\":\"ok\"}}\n"
@@ -753,6 +1054,39 @@ impl<'a> X86Emitter<'a> {
                 self.buf.call(self.exit_helper);
             }
         }
+    }
+
+    /// Formats an uncaught checked error in `rdx` via `m.error_shows` ("error: <shown>\n") and exits 1.
+    fn emit_uncaught_error_exit(&mut self) {
+        let prefix = self.intern_string("error: ");
+        let nl = self.intern_string("\n");
+        let fallback = self.intern_string("error");
+        self.buf.mov_rr(Reg::Rbx, Reg::Rdx); // save error ref in rbx
+        self.buf.mov_rm_disp32(Reg::R12, Reg::Rbx, 0);
+        self.buf.shr_imm(true, Reg::R12, 32); // r12 = enum_id
+        let print_msg = self.buf.new_label();
+        for &(enum_id, show_fn) in &self.m.error_shows {
+            let next = self.buf.new_label();
+            let raw_id = u32::from(enum_id.into_raw()) as i32;
+            self.buf.cmp_r_imm32(false, Reg::R12, raw_id);
+            self.buf.jcc(Cond::Ne, next);
+            self.buf.mov_rr(Reg::Rdi, Reg::Rbx);
+            let show_lbl = self.fn_labels[&show_fn];
+            self.buf.call(show_lbl);
+            self.buf.jmp(print_msg);
+            self.buf.bind(next);
+        }
+        self.buf.lea_rip_label(Reg::Rax, fallback);
+        self.buf.bind(print_msg);
+        self.buf.mov_rr(Reg::Rbx, Reg::Rax); // save formatted string ptr
+        self.buf.lea_rip_label(Reg::Rdi, prefix);
+        self.buf.call(self.write_stderr_helper);
+        self.buf.mov_rr(Reg::Rdi, Reg::Rbx);
+        self.buf.call(self.write_stderr_helper);
+        self.buf.lea_rip_label(Reg::Rdi, nl);
+        self.buf.call(self.write_stderr_helper);
+        self.buf.mov_imm32(Reg::Rdi, 1);
+        self.buf.call(self.exit_helper);
     }
 
     fn emit_write_helper(&mut self, label: Label, fd: u32) {
@@ -3215,6 +3549,7 @@ impl<'a> X86Emitter<'a> {
 
         self.emit_base_expr_into_rax(f, Some(&ctx), &tco.base_expr);
         self.buf.add_rr_sized(is64, Reg::Rax, acc_reg);
+        self.buf.mov_imm32(Reg::Rdx, 0);
 
         self.buf.bind(ctx.epilogue);
         if pad_rsp8 {
@@ -4337,6 +4672,7 @@ impl<'a> X86Emitter<'a> {
                 } else {
                     self.buf.mov_imm32(Reg::Rax, 0);
                 }
+                self.buf.mov_imm32(Reg::Rdx, 0);
                 self.buf.jmp(ctx.epilogue);
             }
             Term::Break { label, value } => {
@@ -4373,14 +4709,10 @@ impl<'a> X86Emitter<'a> {
                 self.buf.mov_imm32(Reg::Rdi, 101);
                 self.buf.call(self.exit_helper);
             }
-            Term::Fail(_) => {
-                self.errors.push(AsmError::new(
-                    AsmErrorKind::Unsupported,
-                    format!(
-                        "error propagation (`fail`) in `{}` is not supported on target `asm` yet",
-                        f.name
-                    ),
-                ));
+            Term::Fail(op) => {
+                self.load_operand(ctx, op, Reg::Rdx);
+                self.buf.mov_imm32(Reg::Rax, 0);
+                self.buf.jmp(ctx.epilogue);
             }
             Term::Defect(op, _) => {
                 self.load_operand(ctx, op, Reg::Rdi);
@@ -4862,16 +5194,7 @@ impl<'a> X86Emitter<'a> {
                 on_fail,
                 ..
             } => {
-                if on_fail.is_some() {
-                    self.errors.push(AsmError::new(
-                        AsmErrorKind::Unsupported,
-                        format!(
-                            "failing call in `{}` is not supported on target `asm` yet",
-                            f.name
-                        ),
-                    ));
-                    return;
-                }
+                let mut did_call = false;
                 match callee {
                     Callee::Direct(target_id) => {
                         let extra = args.len().saturating_sub(8);
@@ -4891,9 +5214,7 @@ impl<'a> X86Emitter<'a> {
                         if stack_bytes > 0 {
                             self.buf.add_rsp_imm32(stack_bytes);
                         }
-                        if let Some(d) = dst {
-                            self.store_var(ctx, d, Reg::Rax);
-                        }
+                        did_call = true;
                     }
                     Callee::Indirect(cls_var) => {
                         let extra = args.len().saturating_sub(7);
@@ -4915,9 +5236,7 @@ impl<'a> X86Emitter<'a> {
                         if stack_bytes > 0 {
                             self.buf.add_rsp_imm32(stack_bytes);
                         }
-                        if let Some(d) = dst {
-                            self.store_var(ctx, d, Reg::Rax);
-                        }
+                        did_call = true;
                     }
                     Callee::Op { .. } => {
                         self.errors.push(AsmError::new(
@@ -4927,6 +5246,29 @@ impl<'a> X86Emitter<'a> {
                                 f.name
                             ),
                         ));
+                    }
+                }
+                if did_call {
+                    if let Some(fail_edge) = on_fail {
+                        match fail_edge {
+                            emela_lir::OnFail::Handle { error, body } => {
+                                let ok_lbl = self.buf.new_label();
+                                self.buf.test_rr(true, Reg::Rdx, Reg::Rdx);
+                                self.buf.jcc(Cond::E, ok_lbl);
+                                self.store_var(ctx, *error, Reg::Rdx);
+                                self.emit_seq(f, ctx, *body, None);
+                                self.buf.bind(ok_lbl);
+                            }
+                            emela_lir::OnFail::Break(_) | emela_lir::OnFail::Propagate => {
+                                self.errors.push(AsmError::new(
+                                    AsmErrorKind::Internal,
+                                    format!("unlowered Flow IR failure edge in `{}`", f.name),
+                                ));
+                            }
+                        }
+                    }
+                    if let Some(d) = dst {
+                        self.store_var(ctx, d, Reg::Rax);
                     }
                 }
             }
@@ -5052,7 +5394,13 @@ impl<'a> X86Emitter<'a> {
                             self.emit_inline_alloc(bytes);
                         }
                         self.store_var(ctx, d, Reg::Rax);
-                        self.buf.mov_imm64(Reg::Rcx, ctor.variant as u64);
+                        let tag_word = if self.m.core.enums[ctor.enum_id].error {
+                            ((u32::from(ctor.enum_id.into_raw()) as u64) << 32)
+                                | (ctor.variant as u64)
+                        } else {
+                            ctor.variant as u64
+                        };
+                        self.buf.mov_imm64(Reg::Rcx, tag_word);
                         self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::Rcx);
                         let pin_fields = shallow.is_none() && !has_deep;
                         for (i, arg) in args.iter().enumerate() {
@@ -5090,6 +5438,7 @@ impl<'a> X86Emitter<'a> {
                     self.load_var(ctx, *v, Reg::Rax);
                     if f.vars[*v].repr == Repr::Ref {
                         self.buf.mov_rm_disp32(Reg::Rax, Reg::Rax, 0);
+                        self.buf.mov_rr32(Reg::Rax, Reg::Rax);
                     }
                     self.store_var(ctx, d, Reg::Rax);
                 }
@@ -5253,18 +5602,34 @@ impl<'a> X86Emitter<'a> {
                     self.store_var(ctx, d, Reg::Rax);
                 }
             }
+            Value::IsError { error, enum_id } => {
+                if let Some(d) = dst {
+                    self.load_var(ctx, *error, Reg::Rax);
+                    self.buf.mov_rm_disp32(Reg::Rax, Reg::Rax, 0);
+                    self.buf.shr_imm(true, Reg::Rax, 32);
+                    self.buf
+                        .cmp_r_imm32(false, Reg::Rax, u32::from(enum_id.into_raw()) as i32);
+                    let d_reg = Self::gpr_dst(ctx, Some(d), Reg::Rax);
+                    self.buf.setcc_bool(Cond::E, d_reg);
+                    self.finish_gpr_dst(ctx, Some(d), d_reg);
+                }
+            }
+            Value::AsError { error, .. } => {
+                if let Some(d) = dst {
+                    let r = self.gpr_operand(ctx, &Operand::Var(*error), Reg::Rax);
+                    self.finish_gpr_dst(ctx, Some(d), r);
+                }
+            }
             Value::FnRef(_)
             | Value::Closure(_)
             | Value::EvLookup { .. }
             | Value::EvExtend { .. }
             | Value::Handler { .. }
-            | Value::Fiber { .. }
-            | Value::IsError { .. }
-            | Value::AsError { .. } => {
+            | Value::Fiber { .. } => {
                 self.errors.push(AsmError::new(
                     AsmErrorKind::Unsupported,
                     format!(
-                        "effect/error construct in `{}` is not supported on target `asm` yet",
+                        "effect construct in `{}` is not supported on target `asm` yet",
                         f.name
                     ),
                 ));

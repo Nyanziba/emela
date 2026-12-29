@@ -11,16 +11,18 @@ pub const TEXT_RVA: u32 = 0x1000;
 /// Default RVA of `.rdata` when `.text` fits in a single 4 KiB page.
 pub const RDATA_RVA: u32 = 0x2000;
 
-/// Describes the IAT layout produced in `.rdata` for `kernel32.dll`.
+/// Describes the IAT layout produced in `.rdata` for one or more imported DLLs.
 #[derive(Debug, Clone)]
 pub struct PeImportLayout {
     pub rdata_rva: u32,
-    /// RVA of the IAT (`DataDirectory[12]`); slot `i` lives at `iat_rva + i * 8`.
+    /// RVA of the IAT (`DataDirectory[12]`).
     pub iat_rva: u32,
     pub iat_size: u32,
     /// RVA of the Import Directory Table (`DataDirectory[1]`).
     pub idt_rva: u32,
     pub idt_size: u32,
+    /// Flat RVA of each imported function's IAT slot in declaration order across all DLLs.
+    pub slot_rvas: Vec<u32>,
     /// Raw `.rdata` section bytes.
     pub rdata: Vec<u8>,
 }
@@ -33,47 +35,77 @@ pub fn build_kernel32_imports(imports: &[&str]) -> PeImportLayout {
 /// Builds `.rdata` at `rdata_rva` containing an Import Directory Table, ILT, IAT, and Hint/Name
 /// entries for `kernel32.dll`.
 pub fn build_kernel32_imports_at(rdata_rva: u32, imports: &[&str]) -> PeImportLayout {
-    let n = imports.len();
+    build_multi_dll_imports_at(rdata_rva, &[("KERNEL32.DLL", imports)])
+}
+
+/// Builds `.rdata` at `rdata_rva` containing Import Directory Table, ILTs, IATs, and Hint/Name
+/// entries for multiple DLLs (e.g., `KERNEL32.DLL` + `WS2_32.DLL`).
+pub fn build_multi_dll_imports_at(rdata_rva: u32, dlls: &[(&str, &[&str])]) -> PeImportLayout {
+    let mut dll_iat_offs = Vec::with_capacity(dlls.len());
+    let mut iat_size: usize = 0;
+    for &(_, funcs) in dlls {
+        dll_iat_offs.push(iat_size);
+        iat_size += (funcs.len() + 1) * 8;
+    }
+
     let iat_off: usize = 0;
-    let iat_size = (n + 1) * 8;
     let ilt_off = iat_off + iat_size;
     let idt_off = ilt_off + iat_size;
-    let idt_size: usize = 40;
-    let dll_name_off = idt_off + idt_size;
-    let dll_name = b"KERNEL32.DLL\0";
+    let idt_size: usize = (dlls.len() + 1) * 20;
 
-    let mut hn_offsets = Vec::with_capacity(n);
-    let mut cur = align_up(dll_name_off + dll_name.len(), 2);
-    for name in imports {
-        hn_offsets.push(cur);
-        cur = align_up(cur + 2 + name.len() + 1, 2);
+    let mut cur = idt_off + idt_size;
+    let mut dll_name_offs = Vec::with_capacity(dlls.len());
+    for &(dll_name, _) in dlls {
+        dll_name_offs.push(cur);
+        cur += dll_name.len() + 1;
+    }
+
+    cur = align_up(cur, 2);
+    let mut hn_offsets = Vec::new();
+    for &(_, funcs) in dlls {
+        for name in funcs {
+            hn_offsets.push(cur);
+            cur = align_up(cur + 2 + name.len() + 1, 2);
+        }
     }
 
     let mut rdata = vec![0u8; cur];
-    for (i, &hn_off) in hn_offsets.iter().enumerate() {
-        let rva = (rdata_rva as u64) + (hn_off as u64);
-        rdata[iat_off + i * 8..iat_off + (i + 1) * 8].copy_from_slice(&rva.to_le_bytes());
-        rdata[ilt_off + i * 8..ilt_off + (i + 1) * 8].copy_from_slice(&rva.to_le_bytes());
-    }
+    let mut slot_rvas = Vec::with_capacity(hn_offsets.len());
+    let mut flat_idx = 0usize;
+    for (d, &(dll_name, funcs)) in dlls.iter().enumerate() {
+        let d_iat_off = iat_off + dll_iat_offs[d];
+        let d_ilt_off = ilt_off + dll_iat_offs[d];
+        for (i, name) in funcs.iter().enumerate() {
+            let hn_off = hn_offsets[flat_idx];
+            flat_idx += 1;
+            let hn_rva = (rdata_rva as u64) + (hn_off as u64);
+            let slot_off = d_iat_off + i * 8;
+            rdata[slot_off..slot_off + 8].copy_from_slice(&hn_rva.to_le_bytes());
+            rdata[d_ilt_off + i * 8..d_ilt_off + (i + 1) * 8]
+                .copy_from_slice(&hn_rva.to_le_bytes());
+            rdata[hn_off + 2..hn_off + 2 + name.len()].copy_from_slice(name.as_bytes());
+            slot_rvas.push(rdata_rva + slot_off as u32);
+        }
 
-    let ilt_rva = rdata_rva + ilt_off as u32;
-    let dll_rva = rdata_rva + dll_name_off as u32;
-    let iat_rva = rdata_rva + iat_off as u32;
-    rdata[idt_off..idt_off + 4].copy_from_slice(&ilt_rva.to_le_bytes());
-    rdata[idt_off + 12..idt_off + 16].copy_from_slice(&dll_rva.to_le_bytes());
-    rdata[idt_off + 16..idt_off + 20].copy_from_slice(&iat_rva.to_le_bytes());
+        let desc_off = idt_off + d * 20;
+        let ilt_rva = rdata_rva + d_ilt_off as u32;
+        let dll_rva = rdata_rva + dll_name_offs[d] as u32;
+        let iat_rva_d = rdata_rva + d_iat_off as u32;
+        rdata[desc_off..desc_off + 4].copy_from_slice(&ilt_rva.to_le_bytes());
+        rdata[desc_off + 12..desc_off + 16].copy_from_slice(&dll_rva.to_le_bytes());
+        rdata[desc_off + 16..desc_off + 20].copy_from_slice(&iat_rva_d.to_le_bytes());
 
-    rdata[dll_name_off..dll_name_off + dll_name.len()].copy_from_slice(dll_name);
-    for (name, &hn_off) in imports.iter().zip(&hn_offsets) {
-        rdata[hn_off + 2..hn_off + 2 + name.len()].copy_from_slice(name.as_bytes());
+        let name_off = dll_name_offs[d];
+        rdata[name_off..name_off + dll_name.len()].copy_from_slice(dll_name.as_bytes());
     }
 
     PeImportLayout {
         rdata_rva,
-        iat_rva,
+        iat_rva: rdata_rva + iat_off as u32,
         iat_size: iat_size as u32,
         idt_rva: rdata_rva + idt_off as u32,
         idt_size: idt_size as u32,
+        slot_rvas,
         rdata,
     }
 }

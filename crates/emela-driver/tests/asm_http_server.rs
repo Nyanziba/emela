@@ -71,16 +71,60 @@ fn pure_emela_http_server_cross_compiles_and_serves_real_tcp_requests() {
             plat.name()
         );
 
-        // 2. On Unix host platforms (macOS arm64 / Linux x86_64 / Linux aarch64), actually RUN
-        //    the standalone binary and send 4 real HTTP/1.1 requests over loopback TCP!
-        if Some(plat) == Platform::host()
-            && matches!(
-                plat,
-                Platform::MacOsArm64 | Platform::LinuxAarch64 | Platform::LinuxX86_64
-            )
-        {
+        // 1b. Static PE32+ verification on Windows x86_64: ensure multi-DLL IDT imports BOTH
+        //     `KERNEL32.DLL` and `WS2_32.DLL`, and EVERY `FF 15 disp32` call lands on a valid slot!
+        if plat == Platform::WindowsX86_64 {
+            let exe = &out.executable;
+            assert!(
+                exe.windows(12).any(|w| w == b"KERNEL32.DLL")
+                    && exe.windows(10).any(|w| w == b"WS2_32.DLL"),
+                "Windows HTTP server PE32+ must import both KERNEL32.DLL and WS2_32.DLL"
+            );
+            let iat_rva = u32::from_le_bytes(exe[0x128..0x12C].try_into().unwrap());
+            let iat_size = u32::from_le_bytes(exe[0x12C..0x130].try_into().unwrap());
+            // 5 KERNEL32 + 1 null + 10 WS2_32 + 1 null = 17 * 8 = 136 bytes
+            assert_eq!(iat_size, 136, "unexpected multi-DLL IAT size");
+            let text_vsize =
+                u32::from_le_bytes(exe[0x148 + 8..0x148 + 12].try_into().unwrap()) as usize;
+            let text_vaddr = u32::from_le_bytes(exe[0x148 + 12..0x148 + 16].try_into().unwrap());
+            let text_raw_off =
+                u32::from_le_bytes(exe[0x148 + 20..0x148 + 24].try_into().unwrap()) as usize;
+            let text = &exe[text_raw_off..text_raw_off + text_vsize];
+            let mut ws2_calls = 0usize;
+            for i in 0..text.len().saturating_sub(6) {
+                if text[i] == 0xFF && text[i + 1] == 0x15 {
+                    let disp = i32::from_le_bytes(text[i + 2..i + 6].try_into().unwrap());
+                    let next_rva = text_vaddr as i64 + (i + 6) as i64;
+                    let target = (next_rva + disp as i64) as u32;
+                    if target >= iat_rva
+                        && target < iat_rva + iat_size
+                        && (target - iat_rva).is_multiple_of(8)
+                    {
+                        let idx = (target - iat_rva) / 8;
+                        assert_ne!(idx, 5, "IAT call must not target KERNEL32 null terminator");
+                        assert_ne!(idx, 16, "IAT call must not target WS2_32 null terminator");
+                        if idx >= 6 {
+                            ws2_calls += 1;
+                        }
+                    }
+                }
+            }
+            assert!(
+                ws2_calls >= 6,
+                "expected Winsock2 IAT calls in Windows HTTP server, got {ws2_calls}"
+            );
+        }
+
+        // 2. On ALL 4 host platforms (macOS arm64, Linux aarch64, Linux x86_64, AND Windows x86_64),
+        //    actually RUN the standalone binary and send 4 real HTTP/1.1 requests over loopback TCP!
+        if Some(plat) == Platform::host() {
             let tmp = tempfile::tempdir().expect("tempdir");
-            let bin_path = tmp.path().join("emela-http-server");
+            let bin_name = if plat == Platform::WindowsX86_64 {
+                "emela-http-server.exe"
+            } else {
+                "emela-http-server"
+            };
+            let bin_path = tmp.path().join(bin_name);
             std::fs::write(&bin_path, &out.executable).expect("write server binary");
             #[cfg(unix)]
             {
@@ -128,12 +172,24 @@ fn pure_emela_http_server_cross_compiles_and_serves_real_tcp_requests() {
 
             let status = child.wait().expect("wait server exit");
             assert!(status.success(), "server exited abnormally: {status:?}");
-        } else if plat == Platform::LinuxX86_64
+        }
+
+        // 3. Optional Docker verification on macOS/Linux hosts for Linux x86_64 and Linux aarch64.
+        let docker_arch = if plat == Platform::LinuxX86_64
             && std::env::var_os("EMELA_ASM_DOCKER_X64").is_some()
         {
+            Some("linux/amd64")
+        } else if plat == Platform::LinuxAarch64
+            && std::env::var_os("EMELA_ASM_DOCKER_ARM64").is_some()
+        {
+            Some("linux/arm64")
+        } else {
+            None
+        };
+        if let Some(docker_arch) = docker_arch {
             let tmp = tempfile::tempdir().expect("tempdir");
             let bin_path = tmp.path().join("emela-http-server");
-            std::fs::write(&bin_path, &out.executable).expect("write linux x64 server binary");
+            std::fs::write(&bin_path, &out.executable).expect("write linux server binary");
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -164,7 +220,7 @@ printf '%s\n---\n%s\n---\n%s\n---\n%s\n' "$R1" "$R2" "$R3" "$R4"
                     "run",
                     "--rm",
                     "--platform",
-                    "linux/amd64",
+                    docker_arch,
                     "-v",
                     &mount,
                     "alpine:latest",
@@ -173,12 +229,12 @@ printf '%s\n---\n%s\n---\n%s\n---\n%s\n' "$R1" "$R2" "$R3" "$R4"
                     &script,
                 ])
                 .output()
-                .expect("run docker linux/amd64 http server");
+                .unwrap_or_else(|e| panic!("run docker {docker_arch} http server: {e}"));
             let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert!(
                 out.status.success(),
-                "docker x64 HTTP server failed: status={:?}\nstdout={stdout}\nstderr={stderr}",
+                "docker {docker_arch} HTTP server failed: status={:?}\nstdout={stdout}\nstderr={stderr}",
                 out.status
             );
             assert!(

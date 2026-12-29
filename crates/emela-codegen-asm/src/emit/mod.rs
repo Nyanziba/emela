@@ -5061,7 +5061,12 @@ pub(super) fn analyze_seq(
                             count_operand(a, w, loop_depth, def_depth, scores, uses);
                         }
                     }
-                    Value::Call { callee, args, .. } => {
+                    Value::Call {
+                        callee,
+                        args,
+                        on_fail,
+                        ..
+                    } => {
                         match callee {
                             Callee::Direct(_) => {}
                             Callee::Indirect(v) => {
@@ -5087,6 +5092,12 @@ pub(super) fn analyze_seq(
                         }
                         for a in args {
                             count_operand(a, w, loop_depth, def_depth, scores, uses);
+                        }
+                        if let Some(emela_lir::OnFail::Handle { error, body }) = on_fail {
+                            def_depth.entry(*error).or_insert(loop_depth);
+                            *scores.entry(*error).or_insert(0) =
+                                scores.get(error).copied().unwrap_or(0).saturating_add(w);
+                            analyze_seq(f, *body, loop_depth, def_depth, scores, uses);
                         }
                     }
                     Value::Field { base, .. }
@@ -5500,7 +5511,7 @@ impl<'a> AArch64Emitter<'a> {
                 self.buf.adr(0, tables[2]);
                 self.buf.ret();
             }
-            "__asm_rt_os_read" => {
+            "__asm_rt_os_read" | "__asm_rt_tcp_read" => {
                 // (x0 = i32 fd, x1 = buf_ptr, x2 = i32 len) -> i32 bytes_read or -errno
                 self.buf.sxtw(0, 0);
                 self.buf.sxtw(2, 2);
@@ -5534,7 +5545,7 @@ impl<'a> AArch64Emitter<'a> {
                 }
                 self.buf.ret();
             }
-            "__asm_rt_os_close" => {
+            "__asm_rt_os_close" | "__asm_rt_tcp_close" => {
                 // (x0 = i32 fd) -> i32 0 or -errno
                 self.buf.sxtw(0, 0);
                 self.emit_bsd_or_linux_syscall(6, 57);
@@ -5861,6 +5872,10 @@ impl<'a> AArch64Emitter<'a> {
                 let main_lbl = self.fn_labels[main_id];
                 let ret_ty = self.m.functions[*main_id].ret;
                 self.buf.bl(main_lbl);
+                let ok_lbl = self.buf.new_label();
+                self.buf.cbz(true, 1, ok_lbl);
+                self.emit_uncaught_error_exit();
+                self.buf.bind(ok_lbl);
                 // If main returns Int/ExitCode-scalar (for standalone experiments), keep 0 unless
                 // ExitCode; per Emela spec non-ExitCode return values exit 0.
                 let is_exit_code = matches!(
@@ -5876,6 +5891,10 @@ impl<'a> AArch64Emitter<'a> {
                 for (name, fn_id) in tests {
                     let fn_lbl = self.fn_labels[fn_id];
                     self.buf.bl(fn_lbl);
+                    let ok_lbl = self.buf.new_label();
+                    self.buf.cbz(true, 1, ok_lbl);
+                    self.emit_uncaught_error_exit();
+                    self.buf.bind(ok_lbl);
                     // Emit standard test protocol line to stdout.
                     let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
                     let line = format!(
@@ -5892,6 +5911,40 @@ impl<'a> AArch64Emitter<'a> {
                 self.buf.bl(self.exit_helper);
             }
         }
+    }
+
+    /// Formats an uncaught checked error in `x1` via `m.error_shows` ("error: <shown>\n") and exits 1.
+    fn emit_uncaught_error_exit(&mut self) {
+        let prefix = self.intern_string("error: ");
+        let nl = self.intern_string("\n");
+        let fallback = self.intern_string("error");
+        self.buf.mov_reg(19, 1); // save error ref in x19
+        self.buf.ldr_uoff64(20, 19, 0);
+        self.buf.lsr_imm64(20, 20, 32); // x20 = enum_id
+        let print_msg = self.buf.new_label();
+        for &(enum_id, show_fn) in &self.m.error_shows {
+            let next = self.buf.new_label();
+            let raw_id = u32::from(enum_id.into_raw()) as u64;
+            self.buf.load_imm64(9, raw_id);
+            self.buf.cmp_reg(true, 20, 9);
+            self.buf.b_cond(Cond::Ne, next);
+            self.buf.mov_reg(0, 19);
+            let show_lbl = self.fn_labels[&show_fn];
+            self.buf.bl(show_lbl);
+            self.buf.b(print_msg);
+            self.buf.bind(next);
+        }
+        self.buf.adr(0, fallback);
+        self.buf.bind(print_msg);
+        self.buf.mov_reg(19, 0); // save formatted string ptr
+        self.buf.adr(0, prefix);
+        self.buf.bl(self.write_stderr_helper);
+        self.buf.mov_reg(0, 19);
+        self.buf.bl(self.write_stderr_helper);
+        self.buf.adr(0, nl);
+        self.buf.bl(self.write_stderr_helper);
+        self.buf.movz(0, 1, 0);
+        self.buf.bl(self.exit_helper);
     }
 
     fn emit_runtime_helpers(&mut self) {
@@ -8186,6 +8239,7 @@ impl<'a> AArch64Emitter<'a> {
         // Base case inside loop: return `base_expr + acc_reg`.
         self.emit_base_expr_into_x0(f, Some(&ctx), &tco.base_expr);
         self.buf.add_reg(is64, 0, 0, acc_reg);
+        self.buf.movz(1, 0, 0);
 
         self.buf.bind(ctx.epilogue);
         for p in (0..ctx.saved_gpr_pairs).rev() {
@@ -9484,6 +9538,7 @@ impl<'a> AArch64Emitter<'a> {
                 } else {
                     self.buf.movz(0, 0, 0);
                 }
+                self.buf.movz(1, 0, 0);
                 self.buf.b(ctx.epilogue);
             }
             Term::Break { label, value } => {
@@ -9527,14 +9582,10 @@ impl<'a> AArch64Emitter<'a> {
                 self.buf.movz(0, 101, 0);
                 self.buf.bl(self.exit_helper);
             }
-            Term::Fail(_) => {
-                self.errors.push(AsmError::new(
-                    AsmErrorKind::Unsupported,
-                    format!(
-                        "error propagation (`fail`) in `{}` is not supported on target `asm` yet",
-                        f.name
-                    ),
-                ));
+            Term::Fail(op) => {
+                self.load_operand(ctx, op, 1);
+                self.buf.movz(0, 0, 0);
+                self.buf.b(ctx.epilogue);
             }
             Term::Defect(op, _) => {
                 self.load_operand(ctx, op, 0);
@@ -10215,16 +10266,7 @@ impl<'a> AArch64Emitter<'a> {
                 on_fail,
                 ..
             } => {
-                if on_fail.is_some() {
-                    self.errors.push(AsmError::new(
-                        AsmErrorKind::Unsupported,
-                        format!(
-                            "failing call in `{}` is not supported on target `asm` yet",
-                            f.name
-                        ),
-                    ));
-                    return;
-                }
+                let mut did_call = false;
                 match callee {
                     Callee::Direct(target_id) => {
                         let extra = args.len().saturating_sub(8);
@@ -10249,9 +10291,7 @@ impl<'a> AArch64Emitter<'a> {
                                 rem -= step;
                             }
                         }
-                        if let Some(d) = dst {
-                            self.store_var(ctx, d, 0);
-                        }
+                        did_call = true;
                     }
                     Callee::Indirect(cls_var) => {
                         let extra = args.len().saturating_sub(7);
@@ -10278,9 +10318,7 @@ impl<'a> AArch64Emitter<'a> {
                                 rem -= step;
                             }
                         }
-                        if let Some(d) = dst {
-                            self.store_var(ctx, d, 0);
-                        }
+                        did_call = true;
                     }
                     Callee::Op { .. } => {
                         self.errors.push(AsmError::new(
@@ -10290,6 +10328,28 @@ impl<'a> AArch64Emitter<'a> {
                                 f.name
                             ),
                         ));
+                    }
+                }
+                if did_call {
+                    if let Some(fail_edge) = on_fail {
+                        match fail_edge {
+                            emela_lir::OnFail::Handle { error, body } => {
+                                let ok_lbl = self.buf.new_label();
+                                self.buf.cbz(true, 1, ok_lbl);
+                                self.store_var(ctx, *error, 1);
+                                self.emit_seq(f, ctx, *body, None);
+                                self.buf.bind(ok_lbl);
+                            }
+                            emela_lir::OnFail::Break(_) | emela_lir::OnFail::Propagate => {
+                                self.errors.push(AsmError::new(
+                                    AsmErrorKind::Internal,
+                                    format!("unlowered Flow IR failure edge in `{}`", f.name),
+                                ));
+                            }
+                        }
+                    }
+                    if let Some(d) = dst {
+                        self.store_var(ctx, d, 0);
                     }
                 }
             }
@@ -10414,10 +10474,16 @@ impl<'a> AArch64Emitter<'a> {
                             self.emit_inline_alloc(bytes, 11);
                         }
                         self.store_var(ctx, d, 11);
-                        if ctor.variant == 0 {
+                        let tag_word = if self.m.core.enums[ctor.enum_id].error {
+                            ((u32::from(ctor.enum_id.into_raw()) as u64) << 32)
+                                | (ctor.variant as u64)
+                        } else {
+                            ctor.variant as u64
+                        };
+                        if tag_word == 0 {
                             self.buf.str_uoff64(31, 11, 0);
                         } else {
-                            self.buf.load_imm64(9, ctor.variant as u64);
+                            self.buf.load_imm64(9, tag_word);
                             self.buf.str_uoff64(9, 11, 0);
                         }
                         let pin_fields = shallow.is_none() && !has_deep;
@@ -10455,6 +10521,7 @@ impl<'a> AArch64Emitter<'a> {
                     self.load_var(ctx, *v, 9);
                     if f.vars[*v].repr == Repr::Ref {
                         self.buf.ldr_uoff64(9, 9, 0);
+                        self.buf.and_low_bits_mask(true, 9, 9, 32);
                     }
                     self.store_var(ctx, d, 9);
                 }
@@ -10603,18 +10670,35 @@ impl<'a> AArch64Emitter<'a> {
                     self.store_var(ctx, d, 9);
                 }
             }
+            Value::IsError { error, enum_id } => {
+                if let Some(d) = dst {
+                    self.load_var(ctx, *error, 9);
+                    self.buf.ldr_uoff64(9, 9, 0);
+                    self.buf.lsr_imm64(9, 9, 32);
+                    self.buf
+                        .load_imm64(10, u32::from(enum_id.into_raw()) as u64);
+                    self.buf.cmp_reg(true, 9, 10);
+                    let d_reg = Self::gpr_dst(ctx, Some(d), 9);
+                    self.buf.cset(d_reg, Cond::Eq);
+                    self.finish_gpr_dst(ctx, Some(d), d_reg);
+                }
+            }
+            Value::AsError { error, .. } => {
+                if let Some(d) = dst {
+                    let r = self.gpr_operand(ctx, &Operand::Var(*error), 9);
+                    self.finish_gpr_dst(ctx, Some(d), r);
+                }
+            }
             Value::FnRef(_)
             | Value::Closure(_)
             | Value::EvLookup { .. }
             | Value::EvExtend { .. }
             | Value::Handler { .. }
-            | Value::Fiber { .. }
-            | Value::IsError { .. }
-            | Value::AsError { .. } => {
+            | Value::Fiber { .. } => {
                 self.errors.push(AsmError::new(
                     AsmErrorKind::Unsupported,
                     format!(
-                        "effect/error construct in `{}` is not supported on target `asm` yet",
+                        "effect construct in `{}` is not supported on target `asm` yet",
                         f.name
                     ),
                 ));
