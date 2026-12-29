@@ -1,0 +1,5 @@
+import Nowhere.{thing}
+
+fn main() {
+  _ = thing
+}

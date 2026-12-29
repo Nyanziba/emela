@@ -1,0 +1,11 @@
+import Std.Process.{ExitCode, Process, Stderr, Stdout}
+
+fn main() -> ExitCode {
+  with Process {
+    out <- Stdout
+    err <- Stderr
+    out.print_line("to stdout")
+    err.print_line("to stderr")
+  }
+  Process.exit_code(42)
+}

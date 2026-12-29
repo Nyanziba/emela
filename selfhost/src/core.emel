@@ -1,0 +1,91 @@
+# The typed intermediate representation. Names are resolved to numbers (locals) and qualified
+# names (globals), matches are exhaustive, and arguments are in the order of the parameters.
+
+import Table.{Table}
+
+## A type. A type parameter in the scope of its declaration is `Con("'A", [])`.
+pub enum Ty {
+  Con(String, List[Ty])
+  Fun(List[Ty], Ty)
+  ## An unknown of the inference.
+  Open(Int)
+}
+  derive Eq
+
+## How a constructor is represented: its tag, its number of fields, and the tag and the number of
+## fields of every constructor of its type. One without fields is its tag, the others are objects.
+pub type Shape(tag: Int, arity: Int, all: List[(Int, Int)])
+  derive Eq
+
+pub enum Core {
+  ## Also `()`, and a constructor without fields.
+  Num(Int)
+  Str(String)
+  Local(Int)
+  ## The value of a const.
+  Global(String)
+  ## A top-level function as a value.
+  FnValue(String)
+  ## `can_fail` is whether the callee has a `fails` clause.
+  CallFn(name: String, args: List[Core], can_fail: Bool)
+  ## A call to an `@intrinsic` function, or an operator.
+  Prim(String, List[Core])
+  Apply(Core, List[Core])
+  Make(Shape, List[Core])
+  Part(Core, Int)
+  Let(Int, Core, Core)
+  Seq(Core, Core)
+  Branch(Core, Core, Core)
+  ## The scrutinee is a local.
+  Select(Int, List[Case])
+  ## `own` is the local that holds the function itself in its body.
+  Closure(own: Int, params: List[Int], body: Core)
+  Repeat(label: Int, inits: List[(Int, Core)], body: Core)
+  Again(label: Int, args: List[Core])
+  Compare(op: String, ty: Ty, left: Core, right: Core)
+  ShowOf(Ty, Core)
+  Join(List[Core])
+  Raise(Core)
+  ## Runs the body. An error is put in `caught` and goes to the first case that matches it, or on
+  ## to the caller.
+  Rescue(body: Core, caught: Int, cases: List[Case])
+}
+
+pub type Case(pattern: Pat, guard: Option[Core], body: Core)
+
+pub enum Pat {
+  Any
+  Bound(Int)
+  IntIs(Int)
+  TextIs(String)
+  Tagged(Shape, List[Pat])
+}
+
+## `types` holds what the inference found for the `Open` types of the body.
+pub type CoreFn(name: String, params: List[Int], body: Core, can_fail: Bool, types: Table[Int, Ty])
+
+pub type Program(functions: Table[String, CoreFn], consts: Table[String, CoreFn])
+
+## `ty` with what is known of its `Open` types put in.
+pub fn resolve(types: Table[Int, Ty], ty: Ty) -> Ty {
+  ty match {
+    Con(_, [])      -> ty
+    Con(name, args) -> Con(name, List.map(args, |a| resolve(types, a)))
+    Fun(params, r)  -> Fun(List.map(params, |p| resolve(types, p)), resolve(types, r))
+    Open(n) -> Table.at(types, n) match {
+      Some(known) -> resolve(types, known)
+      None        -> ty
+    }
+  }
+}
+
+## `ty` with its head known, if it is.
+pub fn head_of(types: Table[Int, Ty], ty: Ty) -> Ty {
+  ty match {
+    Open(n) -> Table.at(types, n) match {
+      Some(known) -> head_of(types, known)
+      None        -> ty
+    }
+    _ -> ty
+  }
+}

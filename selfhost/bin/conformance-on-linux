@@ -1,0 +1,60 @@
+#!/bin/sh
+# The part of `bin/conformance` that runs on Linux. The part on macOS has left what Stage-0 gives
+# in build/conformance.
+#
+#   bin/conformance-on-linux COMPILER
+set -u
+cd "$(dirname "$0")/.."
+compiler=$1
+[ "$(uname -sm)" = "Linux aarch64" ] || { echo "FAILED: this is $(uname -sm)"; exit 1; }
+
+accepted() {
+  name=$(basename "$1" .emel) work="build/conformance/$(basename "$1" .emel)"
+  rm -f "$work/linux" "$work/linux.out" "$work/linux.err"
+  if ! timeout 30 bin/emelac --target linux-arm64 "$compiler" build "$1" "$work/linux" \
+    2> "$work/linux.log"; then
+    echo "FAILED linux $name: rejected: $(head -1 "$work/linux.log")"
+    return
+  fi
+  timeout 30 "$work/linux" > "$work/linux.out" 2> "$work/linux.err" < /dev/null
+  echo "exit $?" >> "$work/linux.out"
+  if cmp -s "$work/want.out" "$work/linux.out" && cmp -s "$work/want.err" "$work/linux.err"; then
+    echo "ok linux $name"
+  else
+    echo "FAILED linux $name: the output differs, see $work"
+  fi
+}
+
+rejected() {
+  name=$(basename "$1" .emel) work="build/conformance/rejected_$(basename "$1" .emel)"
+  if timeout 30 bin/emelac --target linux-arm64 "$compiler" build "$1" "$work/linux" \
+    2> "$work/linux.log"; then
+    echo "FAILED linux $name: accepted"
+  elif ! cmp -s "$work/self.log" "$work/linux.log"; then
+    echo "FAILED linux $name: another message than on macOS: $(head -1 "$work/linux.log")"
+  else
+    echo "ok linux $name"
+  fi
+}
+
+# The tests of the compiler, compiled and run here.
+own_tests() {
+  if bin/emelac --target linux-arm64 "$compiler" test . build/selftest-linux-arm64 \
+    && timeout 30 build/selftest-linux-arm64 > build/conformance/selftest-linux.out; then
+    while read -r line; do echo "ok linux $line"; done < build/conformance/selftest-linux.out
+  else
+    echo "FAILED linux the tests of the compiler"
+  fi
+}
+
+own_tests &
+started=1
+for f in tests/programs/*.emel tests/rejected/*.emel; do
+  case $f in
+    */rejected/*) rejected "$f" & ;;
+    *) accepted "$f" & ;;
+  esac
+  started=$((started + 1))
+  [ $((started % 6)) -eq 0 ] && wait
+done
+wait

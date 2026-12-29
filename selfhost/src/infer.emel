@@ -1,0 +1,144 @@
+# Unification, and the state that the check of one function threads through its expressions.
+
+import Core.{Con, Fun, Open, Ty, head_of, resolve}
+import Lexer.{CompileError}
+import Scope.{TypeInfo, last_segment}
+import Table.{Table}
+
+## A trait that a type has to satisfy, checked when the types of the function are known.
+pub type Debt(trait_name: String, ty: Ty, at: Int)
+
+## `next` numbers both the locals and the open types.
+pub type State(types: Table[Int, Ty], next: Int, debts: List[Debt])
+
+pub fn start() -> State {
+  State(Table.empty(), 0, [])
+}
+
+pub fn fresh(st: State) -> (Int, State) {
+  (st.next, State(next: st.next + 1, ..st))
+}
+
+pub fn fresh_type(st: State) -> (Ty, State) {
+  (Open(st.next), State(next: st.next + 1, ..st))
+}
+
+pub fn fresh_types(st: State, count: Int) -> (List[Ty], State) {
+  types = List.map(List.range(st.next, st.next + count), Open)
+  (types, State(next: st.next + count, ..st))
+}
+
+pub fn owe(st: State, trait_name: String, ty: Ty, at: Int) -> State {
+  State(debts: [Debt(trait_name, ty, at), ..st.debts], ..st)
+}
+
+## `wanted` is the type that the place requires, `found` the type of what is written there.
+pub fn unify(st: State, wanted: Ty, found: Ty, at: Int) -> State fails CompileError {
+  solve(st.types, [(wanted, found)]) match {
+    Some(types) -> State(types:, ..st)
+    None -> fail CompileError(
+      at,
+      "expected #{show(resolve(st.types, wanted))}, found #{show(resolve(st.types, found))}",
+    )
+  }
+}
+
+fn solve(types: Table[Int, Ty], pairs: List[(Ty, Ty)]) -> Option[Table[Int, Ty]] {
+  pairs match {
+    [] -> Some(types)
+    [(a, b), ..rest] -> (head_of(types, a), head_of(types, b)) match {
+      (Open(m), Open(n)) -> {
+        if m == n { solve(types, rest) } else { solve(Table.set(types, n, Open(m)), rest) }
+      }
+      (Open(n), t) -> {
+        if occurs(types, n, t) { None } else { solve(Table.set(types, n, t), rest) }
+      }
+      (t, Open(n)) -> {
+        if occurs(types, n, t) { None } else { solve(Table.set(types, n, t), rest) }
+      }
+      (Con(f, xs), Con(g, ys)) -> {
+        if f == g && List.length(xs) == List.length(ys) {
+          solve(types, List.append(List.zip(xs, ys), rest))
+        } else {
+          None
+        }
+      }
+      (Fun(xs, x), Fun(ys, y)) -> {
+        if List.length(xs) == List.length(ys) {
+          solve(types, List.append(List.zip(xs, ys), [(x, y), ..rest]))
+        } else {
+          None
+        }
+      }
+      _ -> None
+    }
+  }
+}
+
+fn occurs(types: Table[Int, Ty], n: Int, ty: Ty) -> Bool {
+  head_of(types, ty) match {
+    Open(m)    -> m == n
+    Con(_, ts) -> List.any(ts, |t| occurs(types, n, t))
+    Fun(ps, r) -> List.any(ps, |t| occurs(types, n, t)) || occurs(types, n, r)
+  }
+}
+
+## `ty` with the type parameters in `params` replaced.
+pub fn replace(params: Table[String, Ty], ty: Ty) -> Ty {
+  ty match {
+    Con(name, []) -> Table.get(params, name) |> Option.or(ty)
+    Con(name, ts) -> Con(name, List.map(ts, |t| replace(params, t)))
+    Fun(ps, r)    -> Fun(List.map(ps, |t| replace(params, t)), replace(params, r))
+    Open(_)       -> ty
+  }
+}
+
+## The replacement of the type parameters `names` by `types`.
+pub fn assign(names: List[String], types: List[Ty]) -> Table[String, Ty] {
+  List.zip(names, types)
+    |> List.fold(from: Table.empty(), f: |m, (n, t)| Table.insert(m, "'#{n}", t))
+}
+
+## Whether values of `ty` can be compared (`Eq`, `Ord`) or shown (`Show`). `bounds` are the traits
+## of the type parameters in scope.
+pub fn satisfies(
+  types: Table[Int, Ty],
+  infos: Table[String, TypeInfo],
+  bounds: Table[String, List[String]],
+  trait_name: String,
+  ty: Ty,
+) -> Bool {
+  head_of(types, ty) match {
+    Open(_)       -> True
+    Fun(_, _)     -> False
+    # Only the types with a text of their own are shown in this subset.
+    Con(name, _) where trait_name == "Show" -> {
+      name == "Int.Int" || name == "String.String" || name == "Bool.Bool"
+    }
+    Con("()", ts) -> List.all(ts, |t| satisfies(types, infos, bounds, trait_name, t))
+    Con(name, ts) -> Table.get(bounds, name) match {
+      Some(traits) -> List.any(traits, |t| t == trait_name)
+      None -> Table.get(infos, name) match {
+        Some(info) -> {
+          List.any(info.derives, |t| t == trait_name)
+            && List.all(ts, |t| satisfies(types, infos, bounds, trait_name, t))
+        }
+        None -> False
+      }
+    }
+  }
+}
+
+pub fn show(ty: Ty) -> String {
+  ty match {
+    Con("()", ts) -> "(#{List.join(List.map(ts, show), ", ")})"
+    Con(name, []) -> if String.starts_with(name, "'") {
+      List.join(List.drop(String.split(name, "'"), 1), "")
+    } else {
+      last_segment(name)
+    }
+    Con(name, ts) -> "#{last_segment(name)}[#{List.join(List.map(ts, show), ", ")}]"
+    Fun(ps, r)    -> "fn(#{List.join(List.map(ps, show), ", ")}) -> #{show(r)}"
+    Open(_)       -> "_"
+  }
+}

@@ -1,0 +1,1183 @@
+# Name resolution and type checking of function bodies (`[type]`), from the syntax tree to Core.
+
+import Core.{
+  Again,
+  Any,
+  Apply,
+  Bound,
+  Branch,
+  CallFn,
+  Case,
+  Closure,
+  Compare,
+  Con,
+  Core,
+  CoreFn,
+  FnValue,
+  Fun,
+  Global,
+  IntIs,
+  Join,
+  Let,
+  Local,
+  Make,
+  Num,
+  Open,
+  Part,
+  Pat,
+  Prim,
+  Raise,
+  Repeat,
+  Rescue,
+  Select,
+  Seq,
+  Shape,
+  ShowOf,
+  Str,
+  Tagged,
+  TextIs,
+  Ty,
+  head_of,
+}
+import Coverage
+import Infer.{State, assign, fresh, fresh_type, fresh_types, owe, replace, satisfies, unify}
+import Lexer.{CompileError}
+import Scope.{
+  BOOL,
+  CtorInfo,
+  FnInfo,
+  Globals,
+  INT,
+  Scope,
+  TEXT,
+  TypeInfo,
+  UNIT,
+  cons_shape,
+  find_constructor,
+  function_info,
+  is_never,
+  list_of,
+  module_of,
+  nil_shape,
+  qualify,
+  tuple_of,
+  tuple_shape,
+  type_of,
+  written,
+}
+import Syntax.{
+  Alias,
+  Arg,
+  Arm,
+  Assert,
+  Binary,
+  Bind,
+  Binder,
+  Block,
+  Call,
+  ConstPattern,
+  Constant,
+  Constructor,
+  ConstructorPattern,
+  Do,
+  ErrorKind,
+  Escape,
+  Expr,
+  Fail,
+  Field,
+  Function,
+  If,
+  IntLit,
+  IntPattern,
+  Interpolate,
+  Lambda,
+  ListOf,
+  ListPattern,
+  LocalFn,
+  Loop,
+  Match,
+  Method,
+  Name,
+  Negate,
+  Not,
+  Pattern,
+  Statement,
+  TextLit,
+  TextPattern,
+  Tuple,
+  TuplePattern,
+  Update,
+  Variable,
+  Wildcard,
+  With,
+}
+import Table.{Table}
+
+enum Meaning {
+  ## `labels` are the parameter names of a local function, and empty for any other value.
+  Value(id: Int, ty: Ty, labels: List[String])
+  ## The name of a loop expression.
+  LoopName(id: Int, labels: List[String], types: List[Ty], result: Ty)
+}
+
+## What is the same for the whole of a function. `bounds` are the traits of its type parameters.
+type Home(
+  globals: Globals,
+  scope: Scope,
+  type_params: List[String],
+  bounds: Table[String, List[String]],
+)
+
+type Env(
+  home: Home,
+  locals: Table[String, Meaning],
+  ## The errors that may leave the expression. `catches_all` is inside `escape { _ -> .. }`.
+  errors: List[String],
+  catches_all: Bool,
+  ## The innermost loop, when the expression is in its tail position, or -1.
+  tail_of: Int,
+  ## The effects that the `with` around the expression handle.
+  provided: List[String],
+)
+
+fn inner(env: Env) -> Env {
+  Env(tail_of: -1, ..env)
+}
+
+fn define(env: Env, name: String, id: Int, ty: Ty) -> Env {
+  Env(locals: Table.insert(env.locals, name, Value(id, ty, [])), ..env)
+}
+
+# ---- Top level ----
+
+pub fn check_function(g: Globals, scope: Scope, f: Function) -> CoreFn fails CompileError {
+  info = function_info(g, scope, f, [])
+  names = List.map(f.type_params, |p| p.name)
+  bounds = List.fold(f.type_params, from: Table.empty(), f: |m, p| {
+    Table.insert(m, "'#{p.name}", p.bounds)
+  })
+  env = Env(Home(g, scope, names, bounds), Table.empty(), info.fails, False, -1, [])
+  (ids, env, st) = define_params(env, Infer.start(), info.params, [])
+  body = f.body |> Option.or(Expr(Block([]), f.at))
+  (core, st) = check(env, st, body, info.returns)
+  settle(env, st)
+  CoreFn(info.name, ids, core, !List.is_empty(info.fails), st.types)
+}
+
+pub fn check_const(g: Globals, scope: Scope, c: Constant) -> CoreFn fails CompileError {
+  name = "#{scope.module}.#{c.name}"
+  ty = Table.get(g.consts, name) match {
+    Some(info) -> info.ty
+    None       -> UNIT
+  }
+  env = Env(Home(g, scope, [], Table.empty()), Table.empty(), [], False, -1, [])
+  (core, st) = check(env, Infer.start(), c.value, ty)
+  settle(env, st)
+  CoreFn(name, [], core, False, st.types)
+}
+
+fn define_params(
+  env: Env,
+  st: State,
+  params: List[(String, Ty)],
+  acc: List[Int],
+) -> (List[Int], Env, State) {
+  params match {
+    [] -> (List.reverse(acc), env, st)
+    [(name, ty), ..rest] -> {
+      (id, st) = fresh(st)
+      define_params(define(env, name, id, ty), st, rest, [id, ..acc])
+    }
+  }
+}
+
+## Checks the traits that the body needs, now that its types are known.
+fn settle(env: Env, st: State) -> () fails CompileError {
+  unpaid = List.find(List.reverse(st.debts), |d| {
+    !satisfies(st.types, env.home.globals.types, env.home.bounds, d.trait_name, d.ty)
+  })
+  unpaid match {
+    Some(d) -> {
+      ty = Infer.show(Core.resolve(st.types, d.ty))
+      fail CompileError(d.at, "#{ty} does not satisfy #{d.trait_name}")
+    }
+    None -> ()
+  }
+}
+
+# ---- Expressions ----
+
+## Checks that `e` has the type `want`.
+fn check(env: Env, st: State, e: Expr, want: Ty) -> (Core, State) fails CompileError {
+  e.node match {
+    IntLit(n)                    -> (Num(n), unify(st, want, INT, e.at))
+    TextLit(s)                   -> (Str(s), unify(st, want, TEXT, e.at))
+    Interpolate(parts) -> {
+      (cores, st) = check_parts(inner(env), st, parts, [])
+      (Join(cores), unify(st, want, TEXT, e.at))
+    }
+    Variable(name)               -> check_variable(env, st, name, e.at, want)
+    Constructor(name)            -> check_constructor(env, st, name, e.at, want)
+    Call(callee, args)           -> check_call(env, st, callee, args, e.at, want)
+    Update(name, args, base)     -> check_update(env, st, name, args, base, e.at, want)
+    Method(receiver, name, args) -> check_method(env, st, receiver, name, args, e.at, want)
+    Field(record, name)          -> check_field(env, st, record, name, e.at, want)
+    Binary(op, a, b)             -> check_binary(env, st, op, a, b, e.at, want)
+    Negate(a) -> {
+      (core, st) = check(inner(env), st, a, INT)
+      (Prim("neg", [core]), unify(st, want, INT, e.at))
+    }
+    Not(a) -> {
+      (core, st) = check(inner(env), st, a, BOOL)
+      (Prim("not", [core]), unify(st, want, BOOL, e.at))
+    }
+    If(condition, yes, no)       -> check_if(env, st, condition, yes, no, e.at, want)
+    Match(scrutinee, arms)       -> check_match(env, st, scrutinee, arms, e.at, want)
+    Escape(body, arms)           -> check_escape(env, st, body, arms, e.at, want)
+    Fail(value)                  -> check_fail(env, st, value, e.at)
+    Assert(value) -> {
+      (core, st) = check(inner(env), st, value, BOOL)
+      failed = CallFn("Prelude.panic", [Str("assertion failed")], False)
+      (Branch(core, Num(0), failed), unify(st, want, UNIT, e.at))
+    }
+    Block(statements)            -> check_block(env, st, statements, e.at, want)
+    Lambda(params, body)         -> check_lambda(env, st, params, body, e.at, want)
+    Loop(name, args, body)       -> check_loop(env, st, name, args, body, want)
+    Tuple([])                    -> (Num(0), unify(st, want, UNIT, e.at))
+    Tuple(es)                    -> check_tuple(env, st, es, e.at, want)
+    ListOf(es, tail)             -> check_list(env, st, es, tail, e.at, want)
+    With(handlers, body) -> {
+      provided = provide(env, handlers, e.at, env.provided)
+      check(Env(provided:, ..inner(env)), st, body, want)
+    }
+  }
+}
+
+fn check_if(
+  env: Env,
+  st: State,
+  condition: Expr,
+  yes: Expr,
+  no: Option[Expr],
+  at: Int,
+  want: Ty,
+) -> (Core, State) fails CompileError {
+  (c, st) = check(inner(env), st, condition, BOOL)
+  no match {
+    Some(other) -> {
+      (y, st) = check(env, st, yes, want)
+      (n, st) = check(env, st, other, want)
+      (Branch(c, y, n), st)
+    }
+    None -> {
+      st = unify(st, want, UNIT, at)
+      (y, st) = check(env, st, yes, UNIT)
+      (Branch(c, y, Num(0)), st)
+    }
+  }
+}
+
+fn check_fail(env: Env, st: State, value: Expr, at: Int) -> (Core, State) fails CompileError {
+  (ty, st) = fresh_type(st)
+  (core, st) = check(inner(env), st, value, ty)
+  name = error_name(env, st, ty) match {
+    Some(name) -> name
+    None       -> fail CompileError(at, "`fail` takes an error")
+  }
+  raises(env, [name], at)
+  (Raise(core), st)
+}
+
+fn check_tuple(env: Env, st: State, es: List[Expr], at: Int, want: Ty) -> (Core, State)
+  fails CompileError {
+  (types, st) = fresh_types(st, List.length(es))
+  st = unify(st, want, tuple_of(types), at)
+  (cores, st) = check_each(inner(env), st, List.zip(es, types), [])
+  (Make(tuple_shape(List.length(es)), cores), st)
+}
+
+fn check_list(
+  env: Env,
+  st: State,
+  es: List[Expr],
+  tail: Option[Expr],
+  at: Int,
+  want: Ty,
+) -> (Core, State)
+  fails CompileError {
+  (item, st) = fresh_type(st)
+  st = unify(st, want, list_of(item), at)
+  (cores, st) = check_each(inner(env), st, List.map(es, |x| (x, item)), [])
+  (end, st) = tail match {
+    Some(t) -> check(inner(env), st, t, list_of(item))
+    None    -> (Num(0), st)
+  }
+  list = List.fold(List.reverse(cores), from: end, f: |acc, x| Make(cons_shape(), [x, acc]))
+  (list, st)
+}
+
+fn check_each(env: Env, st: State, items: List[(Expr, Ty)], acc: List[Core]) -> (List[Core], State)
+  fails CompileError {
+  items match {
+    [] -> (List.reverse(acc), st)
+    [(e, ty), ..rest] -> {
+      (core, st) = check(env, st, e, ty)
+      check_each(env, st, rest, [core, ..acc])
+    }
+  }
+}
+
+## The parts of a string with interpolation.
+fn check_parts(env: Env, st: State, parts: List[Expr], acc: List[Core]) -> (List[Core], State)
+  fails CompileError {
+  parts match {
+    []                             -> (List.reverse(acc), st)
+    [Expr(TextLit(""), _), ..rest] -> check_parts(env, st, rest, acc)
+    [Expr(TextLit(s), _), ..rest]  -> check_parts(env, st, rest, [Str(s), ..acc])
+    [e, ..rest] -> {
+      (ty, st) = fresh_type(st)
+      (core, st) = check(env, st, e, ty)
+      check_parts(env, owe(st, "Show", ty, e.at), rest, [ShowOf(ty, core), ..acc])
+    }
+  }
+}
+
+## The qualified name of `ty` if it is an error.
+fn error_name(env: Env, st: State, ty: Ty) -> Option[String] {
+  head_of(st.types, ty) match {
+    Con(name, _) -> Table.get(env.home.globals.types, name) match {
+      Some(info) where info.kind == ErrorKind -> Some(name)
+      _                                       -> None
+    }
+    _ -> None
+  }
+}
+
+## Checks that the errors can leave the expression.
+fn raises(env: Env, names: List[String], at: Int) -> () fails CompileError {
+  if !env.catches_all {
+    loose = List.find(names, |n| !List.any(env.errors, |e| e == n))
+    loose match {
+      Some(name) -> {
+        fail CompileError(at, "the error `#{Scope.last_segment(name)}` is not handled")
+      }
+      None -> ()
+    }
+  }
+}
+
+fn check_variable(env: Env, st: State, name: Name, at: Int, want: Ty) -> (Core, State)
+  fails CompileError {
+  local_meaning(env, name) match {
+    Some(Value(id:, ty:, ..)) -> (Local(id), unify(st, want, ty, at))
+    Some(LoopName(..)) -> {
+      fail CompileError(at, "the name of a loop can only be called")
+    }
+    None -> {
+      q = qualify(env.home.scope, name) |> Option.or("")
+      (Table.get(env.home.globals.consts, q), Table.get(env.home.globals.functions, q)) match {
+        (Some(c), _) -> {
+          if !c.is_pub && c.module != env.home.scope.module {
+            fail CompileError(at, "`#{written(name)}` is private")
+          }
+          core = c.literal match {
+            Some(n) -> Num(n)
+            None    -> Global(q)
+          }
+          (core, unify(st, want, c.ty, at))
+        }
+        (None, Some(f)) -> function_value(env, st, f, at, want)
+        (None, None)    -> fail CompileError(at, "there is no `#{written(name)}`")
+      }
+    }
+  }
+}
+
+fn local_meaning(env: Env, name: Name) -> Option[Meaning] {
+  if name.module == "" { Table.get(env.locals, name.name) } else { None }
+}
+
+## A top-level function as a value.
+fn function_value(env: Env, st: State, f: FnInfo, at: Int, want: Ty) -> (Core, State)
+  fails CompileError {
+  visible(env, f, at)
+  if !List.is_empty(f.fails) {
+    fail CompileError(at, "a function that fails as a value is outside the supported subset")
+  }
+  (params, returns, st) = instantiate(st, f, at)
+  st = unify(st, want, Fun(params, returns), at)
+  if f.is_intrinsic {
+    (ids, st) = fresh_ids(st, List.length(params))
+    (own, st) = fresh(st)
+    (Closure(own, ids, Prim(f.name, List.map(ids, Local))), st)
+  } else {
+    (FnValue(f.name), st)
+  }
+}
+
+fn fresh_ids(st: State, count: Int) -> (List[Int], State) {
+  (List.range(st.next, st.next + count), State(next: st.next + count, ..st))
+}
+
+fn visible(env: Env, f: FnInfo, at: Int) -> () fails CompileError {
+  if !f.is_pub && f.module != env.home.scope.module {
+    fail CompileError(at, "`#{Scope.last_segment(f.name)}` is private")
+  }
+}
+
+## The types of the parameters and the return type for one use of `f`.
+fn instantiate(st: State, f: FnInfo, at: Int) -> (List[Ty], Ty, State) {
+  (types, st) = fresh_types(st, List.length(f.type_params))
+  st = List.fold(List.zip(f.type_params, types), from: st, f: |st, (p, ty)| {
+    List.fold(p.bounds, from: st, f: |st, b| owe(st, b, ty, at))
+  })
+  given = assign(List.map(f.type_params, |p| p.name), types)
+  (List.map(f.params, |(_, ty)| replace(given, ty)), replace(given, f.returns), st)
+}
+
+# ---- Constructors ----
+
+## The fields and the type for one use of `c`.
+fn instantiate_constructor(st: State, c: CtorInfo) -> (List[Ty], Ty, State) {
+  (types, st) = fresh_types(st, List.length(c.type_params))
+  given = assign(c.type_params, types)
+  (List.map(c.fields, |(_, ty)| replace(given, ty)), Con(c.type_name, types), st)
+}
+
+fn check_constructor(env: Env, st: State, name: Name, at: Int, want: Ty) -> (Core, State)
+  fails CompileError {
+  c = find_constructor(env.home.globals, env.home.scope, name, at)
+  (fields, ty, st) = instantiate_constructor(st, c)
+  if List.is_empty(fields) {
+    (Num(c.shape.tag), unify(st, want, ty, at))
+  } else {
+    st = unify(st, want, Fun(fields, ty), at)
+    (ids, st) = fresh_ids(st, List.length(fields))
+    (own, st) = fresh(st)
+    (Closure(own, ids, Make(c.shape, List.map(ids, Local))), st)
+  }
+}
+
+fn check_update(
+  env: Env,
+  st: State,
+  name: Name,
+  args: List[Arg],
+  base: Expr,
+  at: Int,
+  want: Ty,
+) -> (Core, State) fails CompileError {
+  c = find_constructor(env.home.globals, env.home.scope, name, at)
+  if List.length(c.shape.all) != 1 {
+    fail CompileError(at, "`..` is only for a type with one constructor")
+  }
+  (fields, ty, st) = instantiate_constructor(st, c)
+  st = unify(st, want, ty, at)
+  placed = place(List.map(c.fields, |(label, _)| label), args, 0, at)
+  (given, st) = check_placed(inner(env), st, placed, fields, [])
+  (base_core, st) = check(inner(env), st, base, ty)
+  (base_id, st) = fresh(st)
+  (bound, given, st) = bind_all(st, given)
+  cores = List.map(List.range(0, List.length(fields)), |i| {
+    List.find(given, |(position, _)| position == i) match {
+      Some((_, core)) -> core
+      None            -> Part(Local(base_id), i)
+    }
+  })
+  made = Make(c.shape, cores)
+  (let_all(bound, Let(base_id, base_core, made)), st)
+}
+
+# ---- Arguments ----
+
+## The position of the parameter that each argument is for. Positions start from `first`.
+fn place(labels: List[String], args: List[Arg], first: Int, at: Int) -> List[(Int, Expr)]
+  fails CompileError {
+  loop go(rest: args, next: first, acc: []) {
+    rest match {
+      [] -> List.reverse(acc)
+      [a, ..after] -> {
+        position = if a.label == "" {
+          next
+        } else {
+          List.find_index(labels, |l| l == a.label) match {
+            Some(i) -> i
+            None    -> fail CompileError(a.value.at, "there is no parameter `#{a.label}`")
+          }
+        }
+        if position >= List.length(labels) { fail CompileError(at, "too many arguments") }
+        if List.any(acc, |(p, _)| p == position) || position < first {
+          fail CompileError(a.value.at, "the argument is given twice")
+        }
+        go(after, next + 1, [(position, a.value), ..acc])
+      }
+    }
+  }
+}
+
+## Checks the arguments in the order they are written.
+fn check_placed(
+  env: Env,
+  st: State,
+  placed: List[(Int, Expr)],
+  types: List[Ty],
+  acc: List[(Int, Core)],
+) -> (List[(Int, Core)], State) fails CompileError {
+  placed match {
+    [] -> (List.reverse(acc), st)
+    [(position, e), ..rest] -> {
+      ty = List.get(types, position) |> Option.or(UNIT)
+      (core, st) = check(env, st, e, ty)
+      check_placed(env, st, rest, types, [(position, core), ..acc])
+    }
+  }
+}
+
+## Checks the arguments of a call and gives them in the order of the parameters, with the
+## bindings that keep the order of evaluation. `given` is the receiver of a method call.
+fn arguments(
+  env: Env,
+  st: State,
+  labels: List[String],
+  types: List[Ty],
+  given: List[Core],
+  args: List[Arg],
+  at: Int,
+) -> (List[(Int, Core)], List[Core], State) fails CompileError {
+  placed = place(labels, args, List.length(given), at)
+  if List.length(placed) + List.length(given) != List.length(types) {
+    fail CompileError(at, "expected #{List.length(types)} arguments")
+  }
+  (cores, st) = check_placed(inner(env), st, placed, types, [])
+  all = List.append(List.enumerate(given), cores)
+  if is_ascending(all) {
+    ([], List.map(all, |(_, core)| core), st)
+  } else {
+    (bound, locals, st) = bind_all(st, all)
+    ordered = List.sort_by(locals, |(a, _), (b, _)| Ord.compare(a, b))
+    (bound, List.map(ordered, |(_, core)| core), st)
+  }
+}
+
+fn is_ascending(cores: List[(Int, Core)]) -> Bool {
+  List.all(List.enumerate(cores), |(i, (position, _))| i == position)
+}
+
+## A local for each value: the bindings, and the values replaced by the locals.
+fn bind_all(st: State, cores: List[(Int, Core)]) -> (List[(Int, Core)], List[(Int, Core)], State) {
+  (ids, st) = fresh_ids(st, List.length(cores))
+  bound = List.map(List.zip(ids, cores), |(id, (_, core))| (id, core))
+  locals = List.map(List.zip(ids, cores), |(id, (position, _))| (position, Local(id)))
+  (bound, locals, st)
+}
+
+fn let_all(bound: List[(Int, Core)], body: Core) -> Core {
+  List.fold(List.reverse(bound), from: body, f: |acc, (id, core)| Let(id, core, acc))
+}
+
+# ---- Calls ----
+
+fn check_call(
+  env: Env,
+  st: State,
+  callee: Expr,
+  args: List[Arg],
+  at: Int,
+  want: Ty,
+) -> (Core, State) fails CompileError {
+  callee.node match {
+    Constructor(name) -> {
+      c = find_constructor(env.home.globals, env.home.scope, name, at)
+      (fields, ty, st) = instantiate_constructor(st, c)
+      st = unify(st, want, ty, at)
+      labels = List.map(c.fields, |(label, _)| label)
+      (bound, cores, st) = arguments(env, st, labels, fields, [], args, at)
+      (let_all(bound, Make(c.shape, cores)), st)
+    }
+    Variable(name) -> local_meaning(env, name) match {
+      Some(Value(id:, ty:, labels: [label, ..labels])) -> {
+        (types, st) = fresh_types(st, List.length(labels) + 1)
+        st = unify(st, Fun(types, want), ty, at)
+        (bound, cores, st) = arguments(env, st, [label, ..labels], types, [], args, at)
+        (let_all(bound, Apply(Local(id), cores)), st)
+      }
+      Some(Value(..)) -> check_apply(env, st, callee, args, at, want)
+      Some(LoopName(id:, labels:, types:, result:)) -> {
+        if env.tail_of != id {
+          fail CompileError(at, "a loop is called only in the tail position of its body")
+        }
+        st = unify(st, want, result, at)
+        (bound, cores, st) = arguments(env, st, labels, types, [], args, at)
+        (let_all(bound, Again(id, cores)), st)
+      }
+      None -> {
+        q = qualify(env.home.scope, name) |> Option.or("")
+        Table.get(env.home.globals.functions, q) match {
+          Some(f) -> call_function(env, st, f, [], [], args, at, want)
+          None    -> check_apply(env, st, callee, args, at, want)
+        }
+      }
+    }
+    _ -> check_apply(env, st, callee, args, at, want)
+  }
+}
+
+## A call to a function value.
+fn check_apply(
+  env: Env,
+  st: State,
+  callee: Expr,
+  args: List[Arg],
+  at: Int,
+  want: Ty,
+) -> (Core, State) fails CompileError {
+  if List.any(args, |a| a.label != "") {
+    fail CompileError(at, "a function value takes positional arguments only")
+  }
+  (types, st) = fresh_types(st, List.length(args))
+  (f, st) = check(inner(env), st, callee, Fun(types, want))
+  values = List.map(args, |a| a.value)
+  (cores, st) = check_each(inner(env), st, List.zip(values, types), [])
+  (Apply(f, cores), st)
+}
+
+## A call to a top-level function. `given` and `given_types` are for the receiver of a method call.
+fn call_function(
+  env: Env,
+  st: State,
+  f: FnInfo,
+  given: List[Core],
+  given_types: List[Ty],
+  args: List[Arg],
+  at: Int,
+  want: Ty,
+) -> (Core, State) fails CompileError {
+  visible(env, f, at)
+  raises(env, f.fails, at)
+  (types, returns, st) = instantiate(st, f, at)
+  st = (given_types, types) match {
+    ([a, ..], [b, ..]) -> unify(st, b, a, at)
+    _                  -> st
+  }
+  st = if is_never(returns) { st } else { unify(st, want, returns, at) }
+  labels = List.map(f.params, |(label, _)| label)
+  (bound, cores, st) = arguments(env, st, labels, types, given, args, at)
+  call = if f.is_intrinsic {
+    Prim(f.name, cores)
+  } else {
+    CallFn(f.name, cores, !List.is_empty(f.fails))
+  }
+  (let_all(bound, call), st)
+}
+
+## `x.f(..)` calls the function `f` of the module that defines the type of `x`.
+fn check_method(
+  env: Env,
+  st: State,
+  receiver: Expr,
+  name: String,
+  args: List[Arg],
+  at: Int,
+  want: Ty,
+) -> (Core, State) fails CompileError {
+  (ty, st) = fresh_type(st)
+  (core, st) = check(inner(env), st, receiver, ty)
+  type_name = head_of(st.types, ty) match {
+    Con(type_name, _) -> type_name
+    _ -> fail CompileError(at, "the type of the receiver of `#{name}` is not known here")
+  }
+  functions = env.home.globals.functions
+  # The operations of a capability are functions named after its effect.
+  capability = capability_prefix(type_name)
+  if capability != "" {
+    Table.get(functions, "Std.Process.#{capability}_#{name}") match {
+      Some(f) -> {
+        (call, st) = call_function(env, st, f, [], [], args, at, want)
+        (Seq(core, call), st)
+      }
+      None -> fail CompileError(at, "the effect has no operation `#{name}`")
+    }
+  } else {
+    found = Table.get(functions, "#{module_of(type_name)}.#{name}") match {
+      Some(f) -> Some(f)
+      # The functions of the traits of the Prelude.
+      None -> if name == "compare" {
+        Table.get(functions, "Ord.compare")
+      } else if name == "eq" {
+        Table.get(functions, "Eq.eq")
+      } else {
+        None
+      }
+    }
+    found match {
+      Some(f) -> call_function(env, st, f, [core], [ty], args, at, want)
+      None    -> fail CompileError(at, "#{Infer.show(Core.resolve(st.types, ty))} has no `#{name}`")
+    }
+  }
+}
+
+## `acc` and the effects that the handlers of a `with` handle.
+fn provide(env: Env, handlers: List[Name], at: Int, acc: List[String]) -> List[String]
+  fails CompileError {
+  handlers match {
+    [] -> acc
+    [h, ..rest] -> {
+      effects = qualify(env.home.scope, h) match {
+        Some("Std.Process.Process") -> {
+          ["Std.Process.Args", "Std.Process.Stdout", "Std.Process.Stderr"]
+        }
+        Some("Std.Process.SystemArgs") -> ["Std.Process.Args"]
+        Some("Std.Process.SystemStdout") -> ["Std.Process.Stdout"]
+        Some("Std.Process.SystemStderr") -> ["Std.Process.Stderr"]
+        _ -> fail CompileError(at, "only the handlers of the process are in the supported subset")
+      }
+      provide(env, rest, at, List.append(effects, acc))
+    }
+  }
+}
+
+fn capability_prefix(type_name: String) -> String {
+  type_name match {
+    "Std.Process.Args"   -> "args"
+    "Std.Process.Stdout" -> "stdout"
+    "Std.Process.Stderr" -> "stderr"
+    _                    -> ""
+  }
+}
+
+fn check_field(env: Env, st: State, record: Expr, name: String, at: Int, want: Ty) -> (Core, State)
+  fails CompileError {
+  (ty, st) = fresh_type(st)
+  (core, st) = check(inner(env), st, record, ty)
+  head_of(st.types, ty) match {
+    Con(type_name, args) -> single_constructor(env, type_name) match {
+      Some(c) -> {
+        index = List.find_index(c.fields, |(label, _)| label == name) match {
+          Some(i) -> i
+          None    -> fail CompileError(at, "#{Infer.show(ty_of(type_name))} has no field `#{name}`")
+        }
+        (_, field) = List.get(c.fields, index) |> Option.or(("", UNIT))
+        given = assign(c.type_params, args)
+        (Part(core, index), unify(st, want, replace(given, field), at))
+      }
+      None -> fail CompileError(at, "#{Infer.show(ty_of(type_name))} has no fields here")
+    }
+    _ -> fail CompileError(at, "the type of the value before `.#{name}` is not known here")
+  }
+}
+
+fn ty_of(type_name: String) -> Ty {
+  Con(type_name, [])
+}
+
+## The constructor of a type that has one, unless it is hidden here.
+fn single_constructor(env: Env, type_name: String) -> Option[CtorInfo] {
+  Table.get(env.home.globals.types, type_name) match {
+    Some(TypeInfo(module:, constructors: [c], is_opaque:, ..)) -> {
+      if is_opaque && module != env.home.scope.module { None } else { Some(c) }
+    }
+    _ -> None
+  }
+}
+
+# ---- Operators ----
+
+fn check_binary(
+  env: Env,
+  st: State,
+  op: String,
+  a: Expr,
+  b: Expr,
+  at: Int,
+  want: Ty,
+) -> (Core, State)
+  fails CompileError {
+  if op == "&&" {
+    st = unify(st, want, BOOL, at)
+    (x, st) = check(inner(env), st, a, BOOL)
+    (y, st) = check(env, st, b, BOOL)
+    (Branch(x, y, Num(0)), st)
+  } else if op == "||" {
+    st = unify(st, want, BOOL, at)
+    (x, st) = check(inner(env), st, a, BOOL)
+    (y, st) = check(env, st, b, BOOL)
+    (Branch(x, Num(1), y), st)
+  } else if op == "+" || op == "-" || op == "*" || op == "/" || op == "%" {
+    (x, st) = check(inner(env), st, a, INT)
+    (y, st) = check(inner(env), st, b, INT)
+    (Prim(op, [x, y]), unify(st, want, INT, at))
+  } else {
+    (ty, st) = fresh_type(st)
+    (x, st) = check(inner(env), st, a, ty)
+    (y, st) = check(inner(env), st, b, ty)
+    trait_name = if op == "==" || op == "!=" { "Eq" } else { "Ord" }
+    (Compare(op, ty, x, y), unify(owe(st, trait_name, ty, at), want, BOOL, at))
+  }
+}
+
+# ---- Blocks and functions ----
+
+fn check_block(env: Env, st: State, statements: List[Statement], at: Int, want: Ty) -> (Core, State)
+  fails CompileError {
+  statements match {
+    []      -> (Num(0), unify(st, want, UNIT, at))
+    [Do(e)] -> check(env, st, e, want)
+    [Do(e), ..rest] -> {
+      (ty, st) = fresh_type(st)
+      (first, st) = check(inner(env), st, e, ty)
+      (after, st) = check_block(env, st, rest, at, want)
+      (Seq(first, after), st)
+    }
+    [Bind(pattern, written_type, value), ..rest] -> {
+      (ty, st) = written_type match {
+        Some(t) -> (type_of(env.home.globals, env.home.scope, env.home.type_params, t), st)
+        None    -> fresh_type(st)
+      }
+      (core, st) = check(inner(env), st, value, ty)
+      (id, st) = fresh(st)
+      pattern match {
+        Binder(name:, ..) -> {
+          (after, st) = check_block(define(env, name, id, ty), st, rest, at, want)
+          (Let(id, core, after), st)
+        }
+        _ -> {
+          (pat, bound, st) = check_pattern(env, st, pattern, ty, value.at)
+          always_matches(pat, value.at)
+          (after, st) = check_block(bound, st, rest, at, want)
+          (Let(id, core, Select(id, [Case(pat, None, after)])), st)
+        }
+      }
+    }
+    [LocalFn(f), ..rest] -> {
+      if List.is_empty(rest) {
+        fail CompileError(f.at, "a local function cannot be the last statement of its block")
+      }
+      info = function_info(env.home.globals, env.home.scope, f, env.home.type_params)
+      if !List.is_empty(info.fails) {
+        fail CompileError(f.at, "a local function that fails is outside the supported subset")
+      }
+      (own, st) = fresh(st)
+      ty = Fun(List.map(info.params, |(_, t)| t), info.returns)
+      labels = List.map(info.params, |(label, _)| label)
+      env = Env(locals: Table.insert(env.locals, f.name, Value(own, ty, labels)), ..env)
+      (ids, body_env, st) = define_params(closed(env), st, info.params, [])
+      body = f.body |> Option.or(Expr(Block([]), f.at))
+      (core, st) = check(body_env, st, body, info.returns)
+      (after, st) = check_block(env, st, rest, at, want)
+      (Let(own, Closure(own, ids, core), after), st)
+    }
+    [Alias(name:, effect_name:, at: alias_at), ..rest] -> {
+      q = qualify(env.home.scope, effect_name) |> Option.or("")
+      if capability_prefix(q) == "" {
+        fail CompileError(alias_at, "the effect is outside the supported subset")
+      }
+      if !List.any(env.provided, |p| p == q) {
+        fail CompileError(alias_at, "no `with` around handles #{q}")
+      }
+      (id, st) = fresh(st)
+      (after, st) = check_block(define(env, name, id, ty_of(q)), st, rest, at, want)
+      (Let(id, Num(0), after), st)
+    }
+  }
+}
+
+## The environment of the body of a function value: an error cannot leave it in this subset.
+fn closed(env: Env) -> Env {
+  Env(errors: [], catches_all: False, tail_of: -1, ..env)
+}
+
+fn always_matches(pat: Pat, at: Int) -> () fails CompileError {
+  if Coverage.is_missing([[pat]], 1) {
+    fail CompileError(at, "the pattern does not match every value")
+  }
+}
+
+fn check_lambda(
+  env: Env,
+  st: State,
+  params: List[Pattern],
+  body: Expr,
+  at: Int,
+  want: Ty,
+) -> (Core, State) fails CompileError {
+  (types, st) = fresh_types(st, List.length(params))
+  (returns, st) = fresh_type(st)
+  st = unify(st, want, Fun(types, returns), at)
+  (ids, cases, body_env, st) = lambda_params(closed(env), st, List.zip(params, types), at, [], [])
+  (core, st) = check(body_env, st, body, returns)
+  (own, st) = fresh(st)
+  matched = List.fold(cases, from: core, f: |acc, (id, pat)| Select(id, [Case(pat, None, acc)]))
+  (Closure(own, ids, matched), st)
+}
+
+## The locals of the parameters, and the patterns to match them with, the last one first.
+fn lambda_params(
+  env: Env,
+  st: State,
+  params: List[(Pattern, Ty)],
+  at: Int,
+  ids: List[Int],
+  cases: List[(Int, Pat)],
+) -> (List[Int], List[(Int, Pat)], Env, State) fails CompileError {
+  params match {
+    [] -> (List.reverse(ids), cases, env, st)
+    [(pattern, ty), ..rest] -> {
+      (id, st) = fresh(st)
+      pattern match {
+        Binder(name:, ..) -> {
+          lambda_params(define(env, name, id, ty), st, rest, at, [id, ..ids], cases)
+        }
+        Wildcard -> lambda_params(env, st, rest, at, [id, ..ids], cases)
+        _ -> {
+          (pat, env, st) = check_pattern(env, st, pattern, ty, at)
+          always_matches(pat, at)
+          lambda_params(env, st, rest, at, [id, ..ids], [(id, pat), ..cases])
+        }
+      }
+    }
+  }
+}
+
+fn check_loop(
+  env: Env,
+  st: State,
+  name: String,
+  args: List[Arg],
+  body: Expr,
+  want: Ty,
+) -> (Core, State)
+  fails CompileError {
+  (types, st) = fresh_types(st, List.length(args))
+  values = List.map(args, |a| a.value)
+  (inits, st) = check_each(inner(env), st, List.zip(values, types), [])
+  labels = List.map(args, |a| a.label)
+  (id, st) = fresh(st)
+  named = Env(locals: Table.insert(env.locals, name, LoopName(id, labels, types, want)), ..env)
+  (ids, body_env, st) = define_params(named, st, List.zip(labels, types), [])
+  (core, st) = check(Env(tail_of: id, ..body_env), st, body, want)
+  (Repeat(id, List.zip(ids, inits), core), st)
+}
+
+# ---- Matches ----
+
+fn check_match(
+  env: Env,
+  st: State,
+  scrutinee: Expr,
+  arms: List[Arm],
+  at: Int,
+  want: Ty,
+) -> (Core, State)
+  fails CompileError {
+  (ty, st) = fresh_type(st)
+  (core, st) = check(inner(env), st, scrutinee, ty)
+  (cases, st) = check_arms(env, st, arms, ty, want, [])
+  if Coverage.is_missing(unguarded(cases), 1) {
+    fail CompileError(at, "the match does not cover every value")
+  }
+  core match {
+    Local(id) -> (Select(id, cases), st)
+    _ -> {
+      (id, st) = fresh(st)
+      (Let(id, core, Select(id, cases)), st)
+    }
+  }
+}
+
+fn unguarded(cases: List[Case]) -> List[List[Pat]] {
+  List.filter_map(cases, |c| if Option.is_none(c.guard) { Some([c.pattern]) } else { None })
+}
+
+fn check_arms(
+  env: Env,
+  st: State,
+  arms: List[Arm],
+  ty: Ty,
+  want: Ty,
+  acc: List[Case],
+) -> (List[Case], State)
+  fails CompileError {
+  arms match {
+    [] -> (List.reverse(acc), st)
+    [arm, ..rest] -> {
+      (case, st) = check_arm(env, st, arm, ty, want)
+      check_arms(env, st, rest, ty, want, [case, ..acc])
+    }
+  }
+}
+
+fn check_arm(env: Env, st: State, arm: Arm, ty: Ty, want: Ty) -> (Case, State)
+  fails CompileError {
+  (pat, bound, st) = check_pattern(env, st, arm.pattern, ty, arm.body.at)
+  (guard, st) = arm.guard match {
+    Some(g) -> {
+      (core, st) = check(inner(bound), st, g, BOOL)
+      (Some(core), st)
+    }
+    None -> (None, st)
+  }
+  (body, st) = check(bound, st, arm.body, want)
+  (Case(pat, guard, body), st)
+}
+
+fn check_escape(
+  env: Env,
+  st: State,
+  body: Expr,
+  arms: List[Arm],
+  at: Int,
+  want: Ty,
+) -> (Core, State)
+  fails CompileError {
+  outer = inner(env)
+  (caught, st) = fresh(st)
+  (cases, handled, catches_all, st) = escape_arms(outer, st, arms, at, want, [], [])
+  # An error whose arms leave out some values goes on to the caller, so it has to be allowed.
+  errors = List.append(handled, env.errors)
+  body_env = Env(errors:, catches_all: catches_all || env.catches_all, ..outer)
+  (core, st) = check(body_env, st, body, want)
+  (Rescue(core, caught, cases), st)
+}
+
+## The cases, the errors that they handle in full, and whether one of them is `_`.
+fn escape_arms(
+  env: Env,
+  st: State,
+  arms: List[Arm],
+  at: Int,
+  want: Ty,
+  acc: List[Case],
+  seen: List[String],
+) -> (List[Case], List[String], Bool, State) fails CompileError {
+  arms match {
+    [] -> {
+      cases = List.reverse(acc)
+      full = List.filter(seen, |name| {
+        Table.get(env.home.globals.constructors, name) match {
+          Some(c) -> !Coverage.is_missing(rows_of(cases, c.shape), c.shape.arity)
+          None    -> False
+        }
+      })
+      (cases, full, False, st)
+    }
+    [Arm(Wildcard, None, body), ..] -> {
+      (core, st) = check(env, st, body, want)
+      (List.reverse([Case(Any, None, core), ..acc]), [], True, st)
+    }
+    [arm, ..rest] -> {
+      name = arm.pattern match {
+        ConstructorPattern(name:, at: name_at, ..) -> {
+          find_constructor(env.home.globals, env.home.scope, name, name_at).type_name
+        }
+        _ -> fail CompileError(at, "an arm of `escape` is an error or `_`")
+      }
+      if Option.is_none(error_name(env, st, ty_of(name))) {
+        fail CompileError(at, "`#{Scope.last_segment(name)}` is not an error")
+      }
+      (case, st) = check_arm(env, st, arm, ty_of(name), want)
+      escape_arms(env, st, rest, at, want, [case, ..acc], [name, ..seen])
+    }
+  }
+}
+
+## The patterns of the fields of the arms without a guard for one error.
+fn rows_of(cases: List[Case], shape: Shape) -> List[List[Pat]] {
+  List.filter_map(cases, |c| {
+    (c.pattern, c.guard) match {
+      (Tagged(s, fields), None) where s.tag == shape.tag -> Some(fields)
+      _                                                  -> None
+    }
+  })
+}
+
+# ---- Patterns ----
+
+fn check_pattern(env: Env, st: State, pattern: Pattern, ty: Ty, at: Int) -> (Pat, Env, State)
+  fails CompileError {
+  pattern match {
+    Wildcard       -> (Any, env, st)
+    Binder(name:, ..) -> {
+      (id, st) = fresh(st)
+      (Bound(id), define(env, name, id, ty), st)
+    }
+    IntPattern(n)  -> (IntIs(n), env, unify(st, ty, INT, at))
+    TextPattern(s) -> (TextIs(s), env, unify(st, ty, TEXT, at))
+    ConstPattern(name:, at:) -> {
+      q = qualify(env.home.scope, name) |> Option.or("")
+      literal = Table.get(env.home.globals.consts, q) |> Option.and_then(|c| c.literal)
+      literal match {
+        Some(n) -> (IntIs(n), env, unify(st, ty, INT, at))
+        None    -> fail CompileError(at, "a const pattern is the name of an Int literal")
+      }
+    }
+    ConstructorPattern(name:, args:, open:, at:) -> {
+      c = find_constructor(env.home.globals, env.home.scope, name, at)
+      (fields, made, st) = instantiate_constructor(st, c)
+      st = unify(st, ty, made, at)
+      patterns = place_patterns(c, args, open, at)
+      (pats, env, st) = check_patterns(env, st, List.zip(patterns, fields), at, [])
+      (Tagged(c.shape, pats), env, st)
+    }
+    TuplePattern(ps) -> {
+      (types, st) = fresh_types(st, List.length(ps))
+      st = unify(st, ty, tuple_of(types), at)
+      (pats, env, st) = check_patterns(env, st, List.zip(ps, types), at, [])
+      (Tagged(tuple_shape(List.length(ps)), pats), env, st)
+    }
+    ListPattern([], rest) -> {
+      (item, st) = fresh_type(st)
+      st = unify(st, ty, list_of(item), at)
+      rest match {
+        Some(p) -> check_pattern(env, st, p, ty, at)
+        None    -> (Tagged(nil_shape(), []), env, st)
+      }
+    }
+    ListPattern([first, ..others], rest) -> {
+      (item, st) = fresh_type(st)
+      st = unify(st, ty, list_of(item), at)
+      (head, env, st) = check_pattern(env, st, first, item, at)
+      (tail, env, st) = check_pattern(env, st, ListPattern(others, rest), ty, at)
+      (Tagged(cons_shape(), [head, tail]), env, st)
+    }
+  }
+}
+
+fn check_patterns(
+  env: Env,
+  st: State,
+  items: List[(Pattern, Ty)],
+  at: Int,
+  acc: List[Pat],
+) -> (List[Pat], Env, State)
+  fails CompileError {
+  items match {
+    [] -> (List.reverse(acc), env, st)
+    [(pattern, ty), ..rest] -> {
+      (pat, env, st) = check_pattern(env, st, pattern, ty, at)
+      check_patterns(env, st, rest, at, [pat, ..acc])
+    }
+  }
+}
+
+## One pattern for each field of `c`.
+fn place_patterns(c: CtorInfo, args: List[(String, Pattern)], open: Bool, at: Int) -> List[Pattern]
+  fails CompileError {
+  positional = List.filter_map(args, |(label, p)| if label == "" { Some(p) } else { None })
+  labels = List.map(c.fields, |(label, _)| label)
+  unknown = List.find(args, |(label, _)| label != "" && !List.any(labels, |l| l == label))
+  unknown match {
+    Some((label, _)) -> fail CompileError(at, "`#{c.name}` has no field `#{label}`")
+    None             -> ()
+  }
+  patterns = List.map(List.enumerate(labels), |(i, l)| {
+    named = List.find(args, |(label, _)| label != "" && label == l)
+    named match {
+      Some((_, p)) -> Some(p)
+      None         -> List.get(positional, i)
+    }
+  })
+  if List.length(args) > List.length(labels) || !open && List.any(patterns, Option.is_none) {
+    fail CompileError(at, "the pattern does not have the fields of `#{Scope.last_segment(c.name)}`")
+  }
+  List.map(patterns, |p| Option.or(p, Wildcard))
+}

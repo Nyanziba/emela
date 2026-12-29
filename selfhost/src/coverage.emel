@@ -1,0 +1,65 @@
+# Whether the arms of a match cover every value (`[fn.match]`).
+
+import Core.{Any, Bound, IntIs, Pat, Shape, Tagged, TextIs}
+
+## Whether some value matches none of `rows`. Each row has one pattern for each of `width` values.
+pub fn is_missing(rows: List[List[Pat]], width: Int) -> Bool {
+  if width == 0 {
+    List.is_empty(rows)
+  } else {
+    first_shape(rows) match {
+      None -> is_missing(defaults(rows), width - 1)
+      Some(shape) -> List.any(shape.all, |(tag, arity)| {
+        is_missing(specialize(rows, tag, arity), width - 1 + arity)
+      })
+    }
+  }
+}
+
+fn first_shape(rows: List[List[Pat]]) -> Option[Shape] {
+  rows match {
+    [[Tagged(shape, _), ..], ..] -> Some(shape)
+    [_, ..rest]                  -> first_shape(rest)
+    []                           -> None
+  }
+}
+
+## The rows whose first pattern matches any value, without it.
+fn defaults(rows: List[List[Pat]]) -> List[List[Pat]] {
+  List.filter_map(rows, |row| {
+    row match {
+      [Any, ..rest]      -> Some(rest)
+      [Bound(_), ..rest] -> Some(rest)
+      _                  -> None
+    }
+  })
+}
+
+## The rows that can match a value with the constructor `tag`, with its fields in front.
+fn specialize(rows: List[List[Pat]], tag: Int, arity: Int) -> List[List[Pat]] {
+  List.filter_map(rows, |row| {
+    row match {
+      [Tagged(shape, fields), ..rest] -> {
+        if shape.tag == tag { Some(List.append(fields, rest)) } else { None }
+      }
+      [Any, ..rest]      -> Some(List.append(wildcards(arity), rest))
+      [Bound(_), ..rest] -> Some(List.append(wildcards(arity), rest))
+      [IntIs(_), ..]     -> None
+      [TextIs(_), ..]    -> None
+      []                 -> None
+    }
+  })
+}
+
+fn wildcards(count: Int) -> List[Pat] {
+  List.map(List.range(0, count), |_| Any)
+}
+
+@test
+fn a_missing_constructor_is_found() {
+  shape = |tag| Shape(tag, 0, [(0, 0), (1, 0)])
+  assert is_missing([[Tagged(shape(0), [])]], 1)
+  assert !is_missing([[Tagged(shape(0), [])], [Tagged(shape(1), [])]], 1)
+  assert is_missing([[IntIs(1)]], 1)
+  assert !is_missing([[IntIs(1)], [Any]], 1)
+}

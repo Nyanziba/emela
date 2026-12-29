@@ -1,0 +1,58 @@
+#!/bin/sh
+# Builds the compiler with itself, and checks that it comes out the same whichever compiler and
+# system made it.
+#
+#   bin/bootstrap [--macos-only] [STAGE-0]
+#
+# STAGE-0 is `target/debug/emela` of this repository if it is not given.
+#
+#   on macOS    Stage-0 -> stage1 -> stage2 -> stage3
+#               stage1 and stage2 -> stage2-linux-arm64
+#   on Linux    stage2-linux-arm64 -> stage3-linux-arm64
+#               stage2-linux-arm64 -> stage3-macos-from-linux
+#
+# The part on Linux needs Docker (`bin/linux`), and is left out with `--macos-only`.
+set -eu
+here=$(cd "$(dirname "$0")/.." && pwd)
+linux=yes
+if [ "${1-}" = --macos-only ]; then linux=no; shift; fi
+stage0=${1:-$here/../target/debug/emela}
+stage0=$(cd "$(dirname "$stage0")" && pwd)/$(basename "$stage0")
+cd "$here"
+mkdir -p build
+
+"$stage0" build --target asm
+cp target/emela/asm/main build/stage1
+bin/emelac build/stage1 build . build/stage2
+bin/emelac build/stage2 build . build/stage3
+cmp build/stage2 build/stage3
+codesign --verify --strict build/stage2
+agree() {
+  name=$(basename "$1" .emel)
+  bin/emelac build/stage1 build "$1" "build/$name"
+  bin/emelac build/stage2 build "$1" "build/$name.2"
+  cmp "build/$name" "build/$name.2"
+  codesign --verify --strict "build/$name"
+}
+jobs=
+for f in tests/programs/*.emel; do agree "$f" & jobs="$jobs $!"; done
+for job in $jobs; do wait "$job"; done
+echo "macOS: stage 1 and stage 2 write the same bytes"
+
+bin/emelac --target linux-arm64 build/stage1 build . build/stage2-linux-from-stage1
+bin/emelac --target linux-arm64 build/stage2 build . build/stage2-linux-arm64
+cmp build/stage2-linux-from-stage1 build/stage2-linux-arm64
+
+if [ $linux = yes ]; then
+  # These two are only to come from this run.
+  rm -f build/stage3-linux-arm64 build/stage3-macos-from-linux
+  bin/linux bin/emelac --target linux-arm64 \
+    build/stage2-linux-arm64 build . build/stage3-linux-arm64
+  bin/linux bin/emelac --target macos-arm64 \
+    build/stage2-linux-arm64 build . build/stage3-macos-from-linux
+  cmp build/stage2-linux-arm64 build/stage3-linux-arm64
+  cmp build/stage2 build/stage3-macos-from-linux
+  codesign --verify --strict build/stage3-macos-from-linux
+  echo "Linux: the compiler writes itself, and the compiler for macOS, with the same bytes"
+fi
+shasum -a 256 build/stage[123] build/stage[23]-*

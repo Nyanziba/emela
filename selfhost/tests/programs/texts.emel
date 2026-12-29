@@ -1,0 +1,30 @@
+import Std.Bytes.{Bytes}
+import Std.Process.{Process, Stdout}
+
+const POEM = """
+  one
+    two "quoted"
+  three
+  """
+
+fn main() {
+  with Process {
+    out <- Stdout
+    out.print("tab\there \"quoted\" back\\slash \#{no} \u{1F600} é 日本語\n")
+    name = "ウンディーネ"
+    out.print_line("#{name}: #{String.byte_size(name)} #{True && False} #{"nested #{1 + 1}"}")
+    out.print_line(POEM)
+    out.print_line(List.join(String.split("a,b,,c", ","), "|"))
+    out.print_line(List.join(String.split("", ","), "|"))
+    out.print_line("#{String.contains("abcabd", "abd")} #{String.contains("abc", "")}")
+    out.print_line("#{String.starts_with("abc", "ab")} #{String.ends_with("abc", "bc")}")
+    words = ["b", "", "ab", "a", "abc", "日本", "b"]
+    out.print_line(List.join(List.sort(words), ","))
+    out.print_line("#{"a" < "b"} #{"a" < ""} #{"ab" > "a"} #{"a" == "a"} #{"日" != "日"}")
+    b = Bytes.encode_utf8("aé日😀")
+    out.print_line("#{Bytes.to_hex(b)} #{Bytes.size(b)}")
+    out.print_line(Bytes.decode_utf8(b) |> Option.or("not text"))
+    out.print_line(Bytes.decode_utf8(Bytes.slice(b, 0, 2)) |> Option.or("not text"))
+    out.print_line(Bytes.to_hex(Bytes.append(Bytes.hex("00ff"), Bytes.slice(b, 1, 3))))
+  }
+}

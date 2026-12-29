@@ -1,0 +1,8 @@
+import Std.Process.{Stderr, SystemStdout}
+
+fn main() {
+  with SystemStdout {
+    err <- Stderr
+    err.print_line("hello")
+  }
+}

@@ -1,0 +1,53 @@
+#!/bin/sh
+# Compiles a project (or one file) with a self-hosted compiler.
+#
+#   bin/emelac [--target NAME] COMPILER (build|test) (PROJECT | FILE.emel) OUTPUT
+#
+# NAME is macos-arm64, which is also the target without the option, or linux-arm64.
+#
+# The compiler takes the sources as arguments and writes the executable in hexadecimal, because
+# `--target asm` of Stage-0 has no file system. This script only reads the files, turns the
+# hexadecimal text into bytes and marks the file as executable.
+set -eu
+here=$(cd "$(dirname "$0")/.." && pwd)
+target=macos-arm64
+if [ "${1-}" = --target ]; then target=$2; shift 2; fi
+if [ $# -ne 4 ]; then
+  echo "usage: bin/emelac [--target NAME] COMPILER (build|test) (PROJECT | FILE.emel) OUTPUT" >&2
+  exit 2
+fi
+compiler=$1 mode=$2 input=$3 output=$4
+
+# src/http/json_codec.emel -> Http.JsonCodec
+module_name() {
+  printf '%s\n' "${1%.emel}" | awk -F/ '{
+    out = ""
+    for (i = 1; i <= NF; i++) {
+      n = split($i, parts, "_"); name = ""
+      for (j = 1; j <= n; j++) name = name toupper(substr(parts[j], 1, 1)) substr(parts[j], 2)
+      out = out (i > 1 ? "." : "") name
+    }
+    print out
+  }'
+}
+
+set -- "$mode" --target "$target"
+add_tree() {
+  root=$1
+  files=$(cd "$root" && find . -name '*.emel' | sed 's|^\./||' | LC_ALL=C sort)
+}
+add_tree "$here/lib"
+for f in $files; do set -- "$@" "$(module_name "$f")" "$(cat "$root/$f")"; done
+if [ -d "$input" ]; then
+  add_tree "$input/src"
+  for f in $files; do set -- "$@" "$(module_name "$f")" "$(cat "$root/$f")"; done
+else
+  set -- "$@" Main "$(cat "$input")"
+fi
+
+hex="$output.hex.$$"
+trap 'rm -f "$hex"' EXIT
+"$compiler" "$@" > "$hex"
+rm -f "$output"
+xxd -r -p < "$hex" > "$output"
+chmod +x "$output"

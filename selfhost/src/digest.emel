@@ -1,0 +1,172 @@
+# SHA-256 (FIPS 180-4).
+
+import Std.Bytes.{Bytes}
+
+## The constant words of the rounds, 4 bytes each.
+const ROUND_CONSTANTS: Bytes = Bytes.hex(
+  String.concat(
+    [
+      "428a2f9871374491b5c0fbcfe9b5dba53956c25b59f111f1923f82a4ab1c5ed5",
+      "d807aa9812835b01243185be550c7dc372be5d7480deb1fe9bdc06a7c19bf174",
+      "e49b69c1efbe47860fc19dc6240ca1cc2de92c6f4a7484aa5cb0a9dc76f988da",
+      "983e5152a831c66db00327c8bf597fc7c6e00bf3d5a7914706ca635114292967",
+      "27b70a852e1b21384d2c6dfc53380d13650a7354766a0abb81c2c92e92722c85",
+      "a2bfe8a1a81a664bc24b8b70c76c51a3d192e819d6990624f40e3585106aa070",
+      "19a4c1161e376c082748774c34b0bcb5391c0cb34ed8aa4a5b9cca4f682e6ff3",
+      "748f82ee78a5636f84c878148cc7020890befffaa4506cebbef9a3f7c67178f2",
+    ],
+  ),
+)
+
+## The state between two blocks.
+type Hash(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int)
+
+const INITIAL: Hash = Hash(
+  1779033703,
+  -1150833019,
+  1013904242,
+  -1521486534,
+  1359893119,
+  -1694144372,
+  528734635,
+  1541459225,
+)
+
+## The digest of the bytes of `b` from `from` up to but excluding `to`: 32 bytes.
+pub fn digest(b: Bytes, from: Int, to: Int) -> List[Int] {
+  size = to - from
+  whole = size / 64
+  state = loop go(i: 0, state: INITIAL) {
+    if i == whole { state } else { go(i + 1, block(state, b, from + i * 64)) }
+  }
+  # The rest, the bit 1, zeros, and the size in bits in 8 bytes.
+  used = size - whole * 64
+  tail_size = if used < 56 { 64 } else { 128 }
+  tail = Bytes.concat(
+    [
+      Bytes.slice(b, from + whole * 64, to),
+      bytes_of([0x80, ..List.map(List.range(0, tail_size - used - 5), |_| 0)]),
+      bytes_of(big(Int.shift_left(size, 3))),
+    ],
+  )
+  last = block(state, tail, 0)
+  end = if tail_size == 64 { last } else { block(last, tail, 64) }
+  List.flat_map([end.a, end.b, end.c, end.d, end.e, end.f, end.g, end.h], big)
+}
+
+fn bytes_of(values: List[Int]) -> Bytes {
+  Bytes.from_list(values) |> Option.or(Bytes.empty())
+}
+
+## The 4 bytes of `n`, the highest first.
+pub fn big(n: Int) -> List[Int] {
+  [
+    Int.shift_right_unsigned(n, 24),
+    Int.bit_and(Int.shift_right_unsigned(n, 16), 255),
+    Int.bit_and(Int.shift_right_unsigned(n, 8), 255),
+    Int.bit_and(n, 255),
+  ]
+}
+
+fn byte(b: Bytes, i: Int) -> Int {
+  Bytes.get(b, i) |> Option.or(0)
+}
+
+fn word_at(b: Bytes, i: Int) -> Int {
+  high = Int.shift_left(byte(b, i), 24) + Int.shift_left(byte(b, i + 1), 16)
+  high + Int.shift_left(byte(b, i + 2), 8) + byte(b, i + 3)
+}
+
+fn rotate(n: Int, by: Int) -> Int {
+  Int.bit_or(Int.shift_right_unsigned(n, by), Int.shift_left(n, 32 - by))
+}
+
+fn xor3(a: Int, b: Int, c: Int) -> Int {
+  Int.bit_xor(Int.bit_xor(a, b), c)
+}
+
+## One block of 64 bytes at `at`. `w0` to `w15` are the next 16 words of the message schedule.
+fn block(s: Hash, m: Bytes, at: Int) -> Hash {
+  loop go(
+    i: 0,
+    a: s.a,
+    b: s.b,
+    c: s.c,
+    d: s.d,
+    e: s.e,
+    f: s.f,
+    g: s.g,
+    h: s.h,
+    w0: word_at(m, at + 0),
+    w1: word_at(m, at + 4),
+    w2: word_at(m, at + 8),
+    w3: word_at(m, at + 12),
+    w4: word_at(m, at + 16),
+    w5: word_at(m, at + 20),
+    w6: word_at(m, at + 24),
+    w7: word_at(m, at + 28),
+    w8: word_at(m, at + 32),
+    w9: word_at(m, at + 36),
+    w10: word_at(m, at + 40),
+    w11: word_at(m, at + 44),
+    w12: word_at(m, at + 48),
+    w13: word_at(m, at + 52),
+    w14: word_at(m, at + 56),
+    w15: word_at(m, at + 60),
+  ) {
+    if i == 64 {
+      Hash(s.a + a, s.b + b, s.c + c, s.d + d, s.e + e, s.f + f, s.g + g, s.h + h)
+    } else {
+      k = word_at(ROUND_CONSTANTS, i * 4)
+      choice = Int.bit_xor(Int.bit_and(e, f), Int.bit_and(Int.bit_not(e), g))
+      t = h + xor3(rotate(e, 6), rotate(e, 11), rotate(e, 25)) + choice + k + w0
+      majority = xor3(Int.bit_and(a, b), Int.bit_and(a, c), Int.bit_and(b, c))
+      u = xor3(rotate(a, 2), rotate(a, 13), rotate(a, 22)) + majority
+      s0 = xor3(rotate(w1, 7), rotate(w1, 18), Int.shift_right_unsigned(w1, 3))
+      s1 = xor3(rotate(w14, 17), rotate(w14, 19), Int.shift_right_unsigned(w14, 10))
+      go(
+        i + 1,
+        t + u,
+        a,
+        b,
+        c,
+        d + t,
+        e,
+        f,
+        g,
+        w1,
+        w2,
+        w3,
+        w4,
+        w5,
+        w6,
+        w7,
+        w8,
+        w9,
+        w10,
+        w11,
+        w12,
+        w13,
+        w14,
+        w15,
+        w0 + s0 + w9 + s1,
+      )
+    }
+  }
+}
+
+fn hex(values: List[Int]) -> String {
+  Bytes.to_hex(bytes_of(values))
+}
+
+@test
+fn known_digests() {
+  empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  assert hex(digest(Bytes.empty(), 0, 0)) == empty
+  abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+  assert hex(digest(Bytes.encode_utf8("abc"), 0, 3)) == abc
+  # 56 bytes do not leave room for the size in the first block.
+  long = Bytes.encode_utf8("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+  expected = "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+  assert hex(digest(long, 0, 56)) == expected
+}

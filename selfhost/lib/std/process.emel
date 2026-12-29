@@ -1,0 +1,74 @@
+# The process (`[api.std.process]`). The compiler gives `Args`, `Stdout` and `Stderr` inside
+# `with Process { .. }`, or one of them inside `with` of its handler, and calls the functions named after an effect for its operations.
+
+@intrinsic
+pub type Process
+
+@intrinsic
+pub type SystemArgs
+
+@intrinsic
+pub type SystemStdout
+
+@intrinsic
+pub type SystemStderr
+
+@intrinsic
+pub type Args
+
+@intrinsic
+pub type Stdout
+
+@intrinsic
+pub type Stderr
+
+## The exit code of a `main` that returns it.
+pub opaque type ExitCode(code: Int)
+  derive Eq
+
+pub fn exit_code(code: Int) -> ExitCode {
+  if code < 0 || code > 255 { panic("exit code #{code} is out of range 0 to 255") }
+  ExitCode(code)
+}
+
+pub fn exit_code_to_int(code: ExitCode) -> Int {
+  code.code
+}
+
+pub const EXIT_SUCCESS: ExitCode = exit_code(0)
+pub const EXIT_FAILURE: ExitCode = exit_code(1)
+
+@intrinsic
+fn arg_count() -> Int
+
+## The argument at `index`, which is in the range.
+@intrinsic
+fn arg_at(index: Int) -> String
+
+## Writes to a file descriptor.
+@intrinsic
+fn write(to: Int, text: String) -> ()
+
+pub fn args_get(index: Int) -> Option[String] {
+  if index >= 0 && index < arg_count() { Some(arg_at(index)) } else { None }
+}
+
+pub fn args_list() -> List[String] {
+  List.map(List.range(0, arg_count()), arg_at)
+}
+
+pub fn stdout_print(text: String) -> () {
+  write(1, text)
+}
+
+pub fn stdout_print_line(text: String) -> () {
+  write(1, "#{text}\n")
+}
+
+pub fn stderr_print(text: String) -> () {
+  write(2, text)
+}
+
+pub fn stderr_print_line(text: String) -> () {
+  write(2, "#{text}\n")
+}

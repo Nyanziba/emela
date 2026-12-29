@@ -1,0 +1,9 @@
+import Std.Process.{Process, Stdout}
+
+fn main() {
+  with Process {
+    out <- Stdout
+    out.print_line("before")
+    assert 1 + 1 == 3
+  }
+}

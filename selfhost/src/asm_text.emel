@@ -1,0 +1,167 @@
+# The machine code of the runtime from text: an instruction, a label (`name:`) or a comment (`;`)
+# on each line. Registers are `x0` to `x30`, `sp` and `zr`. The operands are those of the function
+# of `Aarch` that the instruction stands for.
+
+import Aarch.{CallTo, Goto, GotoIf, IfNotZero, IfZero, Ins, JumpTo, Mark, TextAt}
+import Table.{Table}
+
+## `labels` gives the labels their numbers, in the order in which they appear.
+type Reader(labels: Table[String, Int], label_count: Int, const_count: Int)
+
+pub fn read_routine(text: String, const_count: Int) -> List[Ins] {
+  lines = List.map(String.split(text, "\n"), |line| {
+    List.filter(String.split(line, " "), |w| w != "")
+  })
+  loop go(rest: lines, r: Reader(Table.empty(), 0, const_count), acc: []) {
+    rest match {
+      []                  -> List.reverse(acc)
+      [[], ..rest]        -> go(rest, r, acc)
+      [[";", ..], ..rest] -> go(rest, r, acc)
+      [[op, ..words], ..rest] -> {
+        r = List.fold(label_names(op, words), from: r, f: with_label)
+        go(rest, r, List.append(List.reverse(instruction(r, op, words)), acc))
+      }
+    }
+  }
+}
+
+fn with_label(r: Reader, name: String) -> Reader {
+  if Table.contains(r.labels, name) {
+    r
+  } else {
+    labels = Table.insert(r.labels, name, r.label_count)
+    Reader(labels, r.label_count + 1, r.const_count)
+  }
+}
+
+fn label_names(op: String, words: List[String]) -> List[String] {
+  (op, words) match {
+    ("goto", [name])         -> [name]
+    ("if", [_, name])        -> [name]
+    ("ifzero", [_, name])    -> [name]
+    ("ifnotzero", [_, name]) -> [name]
+    (_, [])                  -> [op |> before_colon]
+    _                        -> []
+  }
+}
+
+## `name` of `name:`.
+fn before_colon(word: String) -> String {
+  List.head(String.split(word, ":")) |> Option.or(word)
+}
+
+fn label(r: Reader, name: String) -> Int {
+  Table.get(r.labels, name) |> Option.or(-1)
+}
+
+## The number that an operand stands for: a register, an immediate, or the number of consts.
+fn operand(r: Reader, word: String) -> Int {
+  word match {
+    "sp"     -> 31
+    "zr"     -> 31
+    "consts" -> r.const_count
+    "eq"     -> 0
+    "ne"     -> 1
+    "hs"     -> 2
+    "lo"     -> 3
+    "ls"     -> 9
+    "ge"     -> 10
+    "lt"     -> 11
+    "gt"     -> 12
+    "le"     -> 13
+    "-1"     -> -1
+    _        -> number(word)
+  }
+}
+
+## The number of `x7`, `7` or `0x4000`. The digits above 9 are not used.
+fn number(word: String) -> Int {
+  base = if String.starts_with(word, "0x") { 16 } else { 10 }
+  List.fold(String.code_points(word), from: 0, f: |n, c| {
+    if c == 0x78 { n } else { n * base + c - 0x30 }
+  })
+}
+
+fn instruction(r: Reader, op: String, words: List[String]) -> List[Ins] {
+  numbers = if op == "text" { [] } else { List.map(words, |w| operand(r, w)) }
+  (words, numbers) match {
+    ([], _)          -> plain(r, op)
+    ([a], _)         -> one(r, op, a)
+    (_, [a, b, c])   -> [three(op, a, b, c)]
+    ([_, b], [x, y]) -> [two(r, op, x, y, b)]
+    ([a, ..rest], _) -> [TextAt(operand(r, a), List.join(rest, " "))]
+  }
+}
+
+fn plain(r: Reader, op: String) -> List[Ins] {
+  op match {
+    "svc"   -> [Aarch.svc(0x80)]
+    "svc0"  -> [Aarch.svc(0)]
+    "ret"   -> [Aarch.ret()]
+    "leave" -> List.append(Aarch.leave(), [Aarch.ret()])
+    _       -> [Mark(label(r, before_colon(op)))]
+  }
+}
+
+fn one(r: Reader, op: String, word: String) -> List[Ins] {
+  op match {
+    "call"  -> [CallTo(word)]
+    "jump"  -> [JumpTo(word)]
+    "goto"  -> [Goto(label(r, word))]
+    "enter" -> List.append(Aarch.enter(), [Aarch.sub_i(31, 31, operand(r, word) * 8)])
+    _       -> unknown(op)
+  }
+}
+
+fn two(r: Reader, op: String, a: Int, b: Int, word: String) -> Ins {
+  op match {
+    "if"        -> GotoIf(a, label(r, word))
+    "ifzero"    -> IfZero(a, label(r, word))
+    "ifnotzero" -> IfNotZero(a, label(r, word))
+    "mov"       -> Aarch.mov(a, b)
+    "int"       -> Aarch.load_small(a, b)
+    "sxtw"      -> Aarch.sxtw(a, b)
+    "cmp"       -> Aarch.cmp(a, b)
+    "cmpi"      -> Aarch.cmp_i(a, b)
+    "cmpw"      -> Aarch.cmp_w(a, b)
+    "cmpwi"     -> Aarch.cmp_wi(a, b)
+    "cmppages"  -> Aarch.cmp_pages(a, b)
+    _           -> unknown(op)
+  }
+}
+
+fn three(op: String, a: Int, b: Int, c: Int) -> Ins {
+  op match {
+    "add"      -> Aarch.add(a, b, c)
+    "addi"     -> Aarch.add_i(a, b, c)
+    "sub"      -> Aarch.sub(a, b, c)
+    "subi"     -> Aarch.sub_i(a, b, c)
+    "eor"      -> Aarch.eor(a, b, c)
+    "lsli"     -> Aarch.lsl_i(a, b, c)
+    "lsri"     -> Aarch.lsr_i(a, b, c)
+    "movz"     -> Aarch.movz(a, b, c)
+    "ldr"      -> Aarch.ldr(a, b, c)
+    "str"      -> Aarch.str(a, b, c)
+    "ldrw"     -> Aarch.ldr_w(a, b, c)
+    "ldrindex" -> Aarch.ldr_index(a, b, c)
+    "ldrpost"  -> Aarch.ldr_post(a, b, c)
+    "strpost"  -> Aarch.str_post(a, b, c)
+    "ldrbpost" -> Aarch.ldrb_post(a, b, c)
+    "strbpost" -> Aarch.strb_post(a, b, c)
+    _          -> unknown(op)
+  }
+}
+
+fn unknown[A](op: String) -> A {
+  panic("the runtime has an unknown instruction `#{op}`")
+}
+
+@test
+fn a_routine_is_read() {
+  code = read_routine(
+    "; one\nagain:\nif eq end\n  ldr x1 sp 3\ntext x0 a b\ngoto again\nend:\nret",
+    0,
+  )
+  assert code
+    == [Mark(0), GotoIf(0, 1), Aarch.ldr(1, 31, 3), TextAt(0, "a b"), Goto(0), Mark(1), Aarch.ret()]
+}

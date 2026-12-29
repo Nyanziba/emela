@@ -1,0 +1,102 @@
+# Functions on String. A String is its bytes in UTF-8.
+
+import Std.Bytes
+
+@intrinsic
+pub type String derive Eq, Ord, Show
+
+@intrinsic
+pub fn byte_size(s: String) -> Int
+
+@intrinsic
+pub fn concat(parts: List[String]) -> String
+
+pub fn append(a: String, b: String) -> String {
+  concat([a, b])
+}
+
+## Whether the bytes of `sub` are in `b` at `at`, from the byte `i` of `sub` on.
+fn is_at(b: Bytes.Bytes, sub: Bytes.Bytes, at: Int, i: Int) -> Bool {
+  if i == Bytes.size(sub) {
+    True
+  } else {
+    Bytes.get(b, at + i) == Bytes.get(sub, i) && is_at(b, sub, at, i + 1)
+  }
+}
+
+pub fn starts_with(s: String, prefix: String) -> Bool {
+  is_at(Bytes.encode_utf8(s), Bytes.encode_utf8(prefix), 0, 0)
+}
+
+pub fn ends_with(s: String, suffix: String) -> Bool {
+  at = byte_size(s) - byte_size(suffix)
+  at >= 0 && is_at(Bytes.encode_utf8(s), Bytes.encode_utf8(suffix), at, 0)
+}
+
+pub fn contains(s: String, sub: String) -> Bool {
+  b = Bytes.encode_utf8(s)
+  part = Bytes.encode_utf8(sub)
+  loop go(at: 0) {
+    if at + byte_size(sub) > byte_size(s) { False } else { is_at(b, part, at, 0) || go(at + 1) }
+  }
+}
+
+## Splits at every `sep`. The empty separator, which stands for grapheme clusters, is outside the
+## supported subset.
+pub fn split(s: String, sep: String) -> List[String] {
+  if sep == "" { panic("String.split with an empty separator is not supported") }
+  b = Bytes.encode_utf8(s)
+  part = Bytes.encode_utf8(sep)
+  loop go(from: 0, at: 0, acc: []) {
+    if at + byte_size(sep) > byte_size(s) {
+      List.reverse([Bytes.text_between(b, from, byte_size(s)), ..acc])
+    } else if is_at(b, part, at, 0) {
+      next = at + byte_size(sep)
+      go(next, next, [Bytes.text_between(b, from, at), ..acc])
+    } else {
+      go(from, at + 1, acc)
+    }
+  }
+}
+
+## `None` if `n` is not a Unicode scalar value.
+pub fn from_code_point(n: Int) -> Option[String] {
+  if n < 0 || n > 0x10FFFF || n >= 0xD800 && n < 0xE000 {
+    None
+  } else if n < 0x80 {
+    Some(Bytes.text_of([n]))
+  } else if n < 0x800 {
+    Some(Bytes.text_of([0xC0 + n / 64, 0x80 + n % 64]))
+  } else if n < 0x10000 {
+    Some(Bytes.text_of([0xE0 + n / 4096, 0x80 + n / 64 % 64, 0x80 + n % 64]))
+  } else {
+    Some(
+      Bytes.text_of([
+        0xF0 + n / 0x40000,
+        0x80 + n / 4096 % 64,
+        0x80 + n / 64 % 64,
+        0x80 + n % 64,
+      ]),
+    )
+  }
+}
+
+## The code points of `s`, in order.
+pub fn code_points(s: String) -> List[Int] {
+  b = Bytes.encode_utf8(s)
+  byte = |i| Bytes.get(b, i) |> Option.or(0) |> Int.bit_and(63)
+  loop go(i: 0, acc: []) {
+    Bytes.get(b, i) match {
+      None -> List.reverse(acc)
+      Some(x) -> if x < 0x80 {
+        go(i + 1, [x, ..acc])
+      } else if x < 0xE0 {
+        go(i + 2, [x % 32 * 64 + byte(i + 1), ..acc])
+      } else if x < 0xF0 {
+        go(i + 3, [(x % 16 * 64 + byte(i + 1)) * 64 + byte(i + 2), ..acc])
+      } else {
+        go(i + 4, [((x % 8 * 64 + byte(i + 1)) * 64 + byte(i + 2)) * 64 + byte(i + 3), ..acc])
+      }
+    }
+  }
+}

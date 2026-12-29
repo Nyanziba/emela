@@ -1,0 +1,91 @@
+#!/bin/sh
+# Compiles every program of tests/programs with Stage-0 and with a self-hosted compiler, and
+# compares what the two executables write and their exit codes. Then checks that both compilers
+# reject every program of tests/rejected. The programs run at the same time, for at most
+# 30 seconds each.
+#
+# With `--linux`, the compiler LINUX-COMPILER then does the same on Linux (`bin/linux`), where the
+# programs that it compiles run too. What they write is compared with Stage-0 on macOS.
+#
+#   bin/conformance [--linux LINUX-COMPILER] COMPILER [STAGE-0]
+#
+# STAGE-0 is `target/debug/emela` of this repository if it is not given.
+set -u
+linux=
+if [ "${1-}" = --linux ]; then linux=$2; shift 2; fi
+here=$(cd "$(dirname "$0")/.." && pwd)
+compiler=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+stage0=${2:-$here/../target/debug/emela}
+stage0=$(cd "$(dirname "$stage0")" && pwd)/$(basename "$stage0")
+results="$here/build/conformance"
+mkdir -p "$results"
+
+limited() { perl -e 'alarm 30; exec @ARGV' "$@"; }
+
+# Stage-0 writes `target/` next to its input, so every program gets a project of its own.
+prepare() {
+  mkdir -p "$work/src"
+  cp "$here/Pome.toml" "$work/Pome.toml"
+  cp "$1" "$work/src/main.emel"
+}
+
+# The self-hosted compiler does not write what a failed assertion compared.
+run() {
+  limited "$1" > "$2.out" 2> "$2.log" < /dev/null; echo "exit $?" >> "$2.out"
+  sed -e 's/^\(defect: assertion failed\):.*/\1/' -e '/^  left: /d' -e '/^ right: /d' "$2.log" > "$2.err"
+}
+
+accepted() {
+  name=$(basename "$1" .emel) work="$results/$(basename "$1" .emel)"
+  prepare "$1"
+  if ! (cd "$work" && limited "$stage0" build --target asm) > "$work/stage0.log" 2>&1; then
+    echo "FAILED $name: Stage-0 rejects it: $(grep -m1 error "$work/stage0.log")"
+  elif ! limited "$here/bin/emelac" "$compiler" build "$1" "$work/self" 2> "$work/self.log"; then
+    echo "FAILED $name: rejected: $(head -1 "$work/self.log")"
+  else
+    run "$work/target/emela/asm/main" "$work/want"
+    run "$work/self" "$work/got"
+    if cmp -s "$work/want.out" "$work/got.out" && cmp -s "$work/want.err" "$work/got.err"; then
+      echo "ok $name"
+    else
+      echo "FAILED $name: the output differs, see $work"
+    fi
+  fi
+}
+
+rejected() {
+  name=$(basename "$1" .emel) work="$results/rejected_$(basename "$1" .emel)"
+  prepare "$1"
+  if (cd "$work" && limited "$stage0" build --target asm) > "$work/stage0.log" 2>&1; then
+    echo "FAILED $name: Stage-0 accepts it"
+  elif limited "$here/bin/emelac" "$compiler" build "$1" "$work/self" 2> "$work/self.log"; then
+    echo "FAILED $name: accepted"
+  elif ! grep -q '^error: ' "$work/self.log"; then
+    echo "FAILED $name: the compiler broke: $(head -1 "$work/self.log")"
+  else
+    echo "ok $name ($(head -1 "$work/self.log"))"
+  fi
+}
+
+started=0
+report="$results/report.txt"
+{
+  for f in "$here"/tests/programs/*.emel "$here"/tests/rejected/*.emel; do
+    [ -e "$f" ] || continue
+    case $f in
+      */rejected/*) rejected "$f" & ;;
+      *) accepted "$f" & ;;
+    esac
+    started=$((started + 1))
+    [ $((started % 6)) -eq 0 ] && wait
+  done
+  wait
+} > "$report"
+if [ -n "$linux" ]; then
+  case $linux in
+    /*) linux=${linux#"$here"/} ;;
+  esac
+  "$here/bin/linux" bin/conformance-on-linux "$linux" >> "$report" || echo "FAILED on Linux" >> "$report"
+fi
+sort "$report"
+! grep -q '^FAILED' "$report"

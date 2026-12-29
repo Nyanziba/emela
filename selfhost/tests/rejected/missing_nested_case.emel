@@ -1,0 +1,10 @@
+fn f(e: (Option[Int], Bool)) -> Int {
+  e match {
+    (Some(_), True) -> 1
+    (None, _)       -> 2
+  }
+}
+
+fn main() {
+  _ = f((None, True))
+}

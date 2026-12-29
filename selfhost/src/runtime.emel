@@ -1,0 +1,683 @@
+# The runtime of the generated programs, in machine code.
+#
+# Every value is a 64-bit word. An Int is its 32 bits with the upper half zero, and a constructor
+# without fields is its tag, so neither is ever the address of an object: a process of either system
+# has nothing below 4 GiB (`Macho` and `Elf`). An object starts with a header word: the tag in the low half and the number
+# of fields in the high half. The tag of a string is -1, and its number of fields is its size in
+# bytes; its bytes are padded to a whole number of words.
+#
+# Since the words tell what they are, the comparison of values and the collector need no types.
+#
+# x24  start of the heap            x26  allocation above it needs a collection
+# x25  end of the stack             x27  argc, argv, and then the values of the consts
+# x28  the next free word           x23  the mapped size of the heap
+#
+# All other registers belong to the running function, and a call keeps none of them.
+#
+# A word of the stack is a value, or something that is no address in the heap: never the address of
+# the inside of an object. A frame does not clear its slots, so this holds for what is left there.
+#
+# What depends on the system is how the process starts, and the routines `sys_map`, `sys_unmap`,
+# `sys_write` and `exit`. They take their arguments like the functions of C. The result is in x0, a
+# negative error number if the call failed, and they keep x19 to x28.
+
+import Aarch.{Ins}
+import AsmText.{read_routine}
+import Target.{LinuxArm64, MacOsArm64, Target}
+
+## Code with a name: a function of the program or of the runtime.
+pub type Routine(name: String, code: List[Ins])
+
+## The words of `x27` before the first const.
+pub const CONSTS_FROM = 2
+
+## `const_count` consts are kept. `returns_code` is whether main returns an `ExitCode`.
+pub fn routines(target: Target, const_count: Int, returns_code: Bool) -> List[Routine] {
+  result = if returns_code { AFTER_MAIN_WITH_CODE } else { AFTER_MAIN }
+  (process, system) = target match {
+    MacOsArm64 -> (PROCESS_OF_MACOS, MACOS)
+    LinuxArm64 -> (PROCESS_OF_LINUX, LINUX)
+  }
+  shared = [
+    ("start", String.concat([process, "\n", START, "\n", result])),
+    ("map", MAP),
+    ("collect", COLLECT),
+    ("move", MOVE),
+    ("allocate", ALLOCATE),
+    ("compare", COMPARE),
+    ("concat", CONCAT),
+    ("slice", SLICE),
+    ("bytes", BYTES),
+    ("array", ARRAY),
+    ("argument", ARGUMENT),
+    ("write", WRITE),
+    ("divided by zero", DIVIDED),
+    ("shift", SHIFT),
+  ]
+  List.map(
+    List.append(shared, system),
+    |(name, text)| Routine(name, read_routine(text, const_count)),
+  )
+}
+
+# ---- The systems ----
+
+## argc in x19 and argv in x20: the system calls the program like `main` of C.
+const PROCESS_OF_MACOS = """
+    mov x19 x0
+    mov x20 x1
+  """
+
+## The kernel has put argc and then the pointers of argv on the stack.
+const PROCESS_OF_LINUX = """
+    ldr x19 sp 0
+    addi x20 sp 8
+  """
+
+## The number of the call is in x16. The carry flag tells that x0 is an error number.
+const MACOS: List[(String, String)] = [
+  ("sys_map", MAP_ON_MACOS),
+  ("sys_unmap", UNMAP_ON_MACOS),
+  ("sys_write", WRITE_ON_MACOS),
+  ("exit", EXIT_ON_MACOS),
+]
+
+## The number of the call is in x8.
+const LINUX: List[(String, String)] = [
+  ("sys_map", MAP_ON_LINUX),
+  ("sys_unmap", UNMAP_ON_LINUX),
+  ("sys_write", WRITE_ON_LINUX),
+  ("exit", EXIT_ON_LINUX),
+]
+
+## mmap of the size in x1, readable and writable. The flags are MAP_PRIVATE, MAP_NORESERVE and
+## MAP_ANON.
+const MAP_ON_MACOS = """
+    movz x0 0 0
+    movz x2 3 0
+    movz x3 0x1042 0
+    int x4 -1
+    sxtw x4 x4
+    movz x5 0 0
+    movz x16 197 0
+    svc
+    if lo end
+    sub x0 zr x0
+  end:
+    ret
+  """
+
+const MAP_ON_LINUX = """
+    movz x0 0 0
+    movz x2 3 0
+    movz x3 0x4022 0
+    int x4 -1
+    sxtw x4 x4
+    movz x5 0 0
+    movz x8 222 0
+    svc0
+    ret
+  """
+
+const UNMAP_ON_MACOS = """
+    movz x16 73 0
+    svc
+    if lo end
+    sub x0 zr x0
+  end:
+    ret
+  """
+
+const UNMAP_ON_LINUX = """
+    movz x8 215 0
+    svc0
+    ret
+  """
+
+const WRITE_ON_MACOS = """
+    movz x16 4 0
+    svc
+    if lo end
+    sub x0 zr x0
+  end:
+    ret
+  """
+
+const WRITE_ON_LINUX = """
+    movz x8 64 0
+    svc0
+    ret
+  """
+
+const EXIT_ON_MACOS = """
+    movz x16 1 0
+    svc
+  """
+
+## exit_group.
+const EXIT_ON_LINUX = """
+    movz x8 94 0
+    svc0
+  """
+
+# ---- The program ----
+
+## argc is in x19 and argv in x20.
+const START = """
+    ; The stack: 1 GiB, of which only what is touched takes memory.
+    movz x1 0x4000 1
+    call map
+    movz x1 0x4000 1
+    add x25 x0 x1
+    addi sp x25 0
+    ; The consts.
+    movz x1 1 1
+    call map
+    mov x27 x0
+    str x19 x27 0
+    str x20 x27 1
+    ; The heap, with 64 KiB above the limit.
+    movz x23 1025 1
+    mov x1 x23
+    call map
+    mov x24 x0
+    mov x28 x0
+    add x26 x24 x23
+    movz x1 1 1
+    sub x26 x26 x1
+    call Main.main
+  """
+
+const AFTER_MAIN = """
+    movz x0 0 0
+    jump exit
+  """
+
+const AFTER_MAIN_WITH_CODE = """
+    ldr x0 x0 1
+    jump exit
+  """
+
+# ---- Memory ----
+
+## New memory of the size in x1. The address is in x0. Keeps x19 to x28.
+const MAP = """
+    enter 0
+    call sys_map
+    cmpi x0 0
+    if lt failed
+    leave
+  failed:
+    text x0 out of memory
+    jump Prelude.panic
+  """
+
+## Copies the objects that are alive to a new heap. x0 is the room needed after it, in bytes.
+##
+## The words of the stack below `sp` are set to zero, so that no later frame starts with an address
+## in the old heap: a frame does not clear its slots, so a slot may hold what was there before.
+const COLLECT = """
+    enter 2
+    str x0 sp 0
+    str zr sp 1
+    ; The size: three times the words in use, the room, and 1026 times 64 KiB.
+    sub x1 x28 x24
+    add x2 x1 x1
+    add x1 x1 x2
+    add x1 x1 x0
+    movz x2 1026 1
+    add x1 x1 x2
+    lsri x1 x1 16
+    lsli x1 x1 16
+    mov x19 x1
+    call map
+    ; x20 start of the new heap, x21 its next free word, x22 the word to look at
+    mov x20 x0
+    mov x21 x0
+    addi x22 sp 0
+  stack:
+    cmp x22 x25
+    if hs consts
+    call move
+    goto stack
+  consts:
+    addi x22 x27 16
+    int x6 consts
+    lsli x6 x6 3
+    add x6 x22 x6
+  const:
+    cmp x22 x6
+    if hs heap
+    call move
+    goto const
+    ; The fields of the objects in the new heap, in order, until it stops growing.
+  heap:
+    mov x22 x20
+  object:
+    cmp x22 x21
+    if hs copied
+    ldrpost x1 x22 8
+    lsri x6 x1 32
+    int x2 -1
+    cmpw x1 x2
+    if eq string
+    lsli x6 x6 3
+    add x6 x22 x6
+  field:
+    cmp x22 x6
+    if hs object
+    call move
+    goto field
+  string:
+    addi x6 x6 7
+    lsri x6 x6 3
+    lsli x6 x6 3
+    add x22 x22 x6
+    goto object
+    ; The old heap goes back to the system.
+  copied:
+    mov x0 x24
+    mov x1 x23
+    call sys_unmap
+    mov x24 x20
+    mov x23 x19
+    mov x28 x21
+    ; The limit: three times what is alive, the room, and 64 MiB.
+    sub x1 x28 x24
+    add x2 x1 x1
+    add x1 x1 x2
+    ldr x0 sp 0
+    add x1 x1 x0
+    movz x2 1024 1
+    add x1 x1 x2
+    add x26 x24 x1
+    ; Below the stack pointer, until 64 KiB of zeros: more than any frame.
+    addi x1 sp 0
+  more:
+    movz x2 0 0
+  clear:
+    subi x1 x1 8
+    ldr x3 x1 0
+    ifzero x3 zero
+    str zr x1 0
+    goto more
+  zero:
+    addi x2 x2 8
+    cmppages x2 16
+    if lo clear
+    leave
+  """
+
+## Moves the object that the word at x22 refers to, and steps x22 to the next word. Keeps x6. A
+## moved object has its new address in its header, with the top bit set.
+const MOVE = """
+    ldr x0 x22 0
+    cmp x0 x24
+    if lo end
+    cmp x0 x28
+    if hs end
+    ldr x1 x0 0
+    movz x5 0x8000 3
+    cmpi x1 0
+    if lt moved
+    ; The size in words, in x3.
+    lsri x3 x1 32
+    int x2 -1
+    cmpw x1 x2
+    if ne fields
+    addi x3 x3 7
+    lsri x3 x3 3
+  fields:
+    eor x2 x21 x5
+    str x2 x0 0
+    str x21 x22 0
+    strpost x1 x21 8
+    addi x0 x0 8
+  copy:
+    ifzero x3 end
+    ldrpost x1 x0 8
+    strpost x1 x21 8
+    subi x3 x3 1
+    goto copy
+  moved:
+    eor x1 x1 x5
+    str x1 x22 0
+  end:
+    addi x22 x22 8
+    ret
+  """
+
+## Room for x0 bytes, rounded up to words. The address is in x0.
+const ALLOCATE = """
+    enter 2
+    addi x0 x0 7
+    lsri x0 x0 3
+    lsli x0 x0 3
+    add x1 x28 x0
+    cmp x1 x26
+    if ls ready
+    str x0 sp 0
+    call collect
+    ldr x0 sp 0
+  ready:
+    mov x1 x28
+    add x28 x28 x0
+    mov x0 x1
+    leave
+  """
+
+## The order of the values x0 and x1: -1, 0 or 1 in 32 bits. Constructors are in the order of their
+## tags, then their fields from the first on, then the number of fields (of an Array). The fields
+## from the number in slot 2 on are left. The last pair of two objects of the same size is compared
+## in this frame, so that a long list does not use the stack.
+const COMPARE = """
+    enter 4
+  start:
+    cmp x0 x1
+    if eq equal
+    lsri x2 x0 32
+    lsri x3 x1 32
+    ifzero x2 left
+    ifzero x3 right
+    ldrw x4 x0 0
+    ldrw x5 x1 0
+    int x8 -1
+    cmpw x4 x8
+    if eq strings
+    cmpw x4 x5
+    if ne order
+    str x0 sp 0
+    str x1 sp 1
+    str zr sp 2
+    str zr sp 3
+  field:
+    ldr x0 sp 0
+    ldr x1 sp 1
+    ldr x9 sp 2
+    ldrw x6 x0 1
+    ldrw x7 x1 1
+    sub x6 x6 x9
+    sub x7 x7 x9
+    ifzero x6 sizes
+    ifzero x7 sizes
+    addi x9 x9 1
+    str x9 sp 2
+    ldrindex x0 x0 x9
+    ldrindex x1 x1 x9
+    cmpi x6 1
+    if ne inner
+    cmpi x7 1
+    if eq start
+  inner:
+    call compare
+    ifzero x0 field
+    leave
+    ; At least one is not an object: Ints, or tags.
+  left:
+    ifzero x3 words
+    ldrw x1 x1 0
+    goto words
+  right:
+    ldrw x0 x0 0
+  words:
+    cmpw x0 x1
+  order:
+    if lt less
+    if gt greater
+  equal:
+    movz x0 0 0
+    leave
+  less:
+    int x0 -1
+    leave
+  greater:
+    movz x0 1 0
+    leave
+    ; By bytes, then by size.
+  strings:
+    ldrw x6 x0 1
+    ldrw x7 x1 1
+    addi x0 x0 8
+    addi x1 x1 8
+  byte:
+    ifzero x6 sizes
+    ifzero x7 sizes
+    ldrbpost x2 x0 1
+    ldrbpost x3 x1 1
+    cmpw x2 x3
+    if ne order
+    subi x6 x6 1
+    subi x7 x7 1
+    goto byte
+  sizes:
+    cmp x6 x7
+    goto order
+  """
+
+## The strings of the list x0, joined.
+##
+## The parts of a string are copied a word at a time: up to 7 bytes more are written, which are
+## overwritten by the next part, or are free.
+const CONCAT = """
+    enter 2
+    str x0 sp 0
+    str zr sp 1
+    movz x1 0 0
+    mov x2 x0
+  size:
+    ifzero x2 sized
+    ldr x3 x2 1
+    ldrw x3 x3 1
+    add x1 x1 x3
+    ldr x2 x2 2
+    goto size
+  sized:
+    str x1 sp 1
+    addi x0 x1 8
+    call allocate
+    ldr x1 sp 1
+    ldr x5 sp 0
+    str x0 sp 1
+    int x2 -1
+    lsli x1 x1 32
+    add x2 x2 x1
+    strpost x2 x0 8
+  part:
+    ifzero x5 end
+    ldr x1 x5 1
+    ldr x5 x5 2
+    ldrw x3 x1 1
+    addi x1 x1 8
+    add x4 x0 x3
+  copy:
+    cmp x0 x4
+    if hs copied
+    ldrpost x2 x1 8
+    strpost x2 x0 8
+    goto copy
+  copied:
+    mov x0 x4
+    goto part
+  end:
+    ldr x0 sp 1
+    leave
+  """
+
+## The bytes of x0 from x1 up to but excluding x2. The caller has checked the range.
+const SLICE = """
+    enter 4
+    sub x2 x2 x1
+    str x0 sp 0
+    str x1 sp 1
+    str x2 sp 2
+    str zr sp 3
+    addi x0 x2 8
+    call allocate
+    str x0 sp 3
+    ldr x3 sp 2
+    int x2 -1
+    lsli x4 x3 32
+    add x2 x2 x4
+    strpost x2 x0 8
+    ldr x1 sp 0
+    ldr x2 sp 1
+    add x1 x1 x2
+    addi x1 x1 8
+    add x4 x0 x3
+  copy:
+    cmp x0 x4
+    if hs end
+    ldrpost x2 x1 8
+    strpost x2 x0 8
+    goto copy
+  end:
+    ldr x0 sp 3
+    leave
+  """
+
+## The string of the bytes in the list x0.
+const BYTES = """
+    enter 2
+    str x0 sp 0
+    str zr sp 1
+    movz x1 0 0
+    mov x2 x0
+  count:
+    ifzero x2 counted
+    addi x1 x1 1
+    ldr x2 x2 2
+    goto count
+  counted:
+    str x1 sp 1
+    addi x0 x1 8
+    call allocate
+    ldr x1 sp 1
+    ldr x5 sp 0
+    int x2 -1
+    lsli x1 x1 32
+    add x2 x2 x1
+    str x2 x0 0
+    addi x1 x0 8
+  byte:
+    ifzero x5 end
+    ldr x2 x5 1
+    ldr x5 x5 2
+    strbpost x2 x1 1
+    goto byte
+  end:
+    leave
+  """
+
+## The Array of the elements of the list x0: an object with the tag 0.
+const ARRAY = """
+    enter 2
+    str x0 sp 0
+    str zr sp 1
+    movz x1 0 0
+    mov x2 x0
+  count:
+    ifzero x2 counted
+    addi x1 x1 1
+    ldr x2 x2 2
+    goto count
+  counted:
+    str x1 sp 1
+    lsli x0 x1 3
+    addi x0 x0 8
+    call allocate
+    ldr x1 sp 1
+    ldr x5 sp 0
+    lsli x1 x1 32
+    str x1 x0 0
+    addi x1 x0 8
+  item:
+    ifzero x5 end
+    ldr x2 x5 1
+    ldr x5 x5 2
+    strpost x2 x1 8
+    goto item
+  end:
+    leave
+  """
+
+## The argument x0 of the process, which exists.
+const ARGUMENT = """
+    enter 2
+    ldr x1 x27 1
+    addi x0 x0 1
+    ldrindex x1 x1 x0
+    str x1 sp 0
+    movz x3 0 0
+  size:
+    ldrbpost x2 x1 1
+    ifzero x2 sized
+    addi x3 x3 1
+    goto size
+  sized:
+    str x3 sp 1
+    addi x0 x3 8
+    call allocate
+    ldr x3 sp 1
+    ldr x1 sp 0
+    int x2 -1
+    lsli x4 x3 32
+    add x2 x2 x4
+    str x2 x0 0
+    addi x4 x0 8
+    ; Byte by byte: what follows the argument is not ours to read.
+  byte:
+    ifzero x3 end
+    ldrbpost x2 x1 1
+    strbpost x2 x4 1
+    subi x3 x3 1
+    goto byte
+  end:
+    leave
+  """
+
+## Writes the string x1 to the file descriptor x0. Slot 2 is the number of bytes written.
+const WRITE = """
+    enter 4
+    str x0 sp 0
+    str x1 sp 1
+    str zr sp 2
+    str zr sp 3
+  more:
+    ldr x0 sp 0
+    ldr x1 sp 1
+    ldr x3 sp 2
+    ldrw x2 x1 1
+    sub x2 x2 x3
+    ifzero x2 end
+    add x1 x1 x3
+    addi x1 x1 8
+    call sys_write
+    ; EINTR
+    addi x3 x0 4
+    ifzero x3 more
+    cmpi x0 0
+    if le end
+    ldr x3 sp 2
+    add x3 x3 x0
+    str x3 sp 2
+    goto more
+  end:
+    movz x0 0 0
+    leave
+  """
+
+const DIVIDED = """
+    text x0 division by zero
+    jump Prelude.panic
+  """
+
+## Brings the shift amount x1, which is above 63 as an unsigned number, to 63. Keeps x0.
+const SHIFT = """
+    cmpwi x1 0
+    if ge large
+    text x0 negative shift amount
+    jump Prelude.panic
+  large:
+    movz x1 63 0
+    ret
+  """

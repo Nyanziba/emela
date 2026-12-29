@@ -1,0 +1,7 @@
+[pome]
+name = "github.com/emela-lang/emela-selfhost"
+version = "0.1.0"
+emela = "0.20.1"
+
+[build]
+target = "asm"

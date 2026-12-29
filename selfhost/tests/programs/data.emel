@@ -1,0 +1,105 @@
+import Std.Process.{Process, Stdout}
+
+type Point(x: Int, y: Int)
+  derive Eq, Ord
+
+enum Tree[A] {
+  Leaf
+  Node(left: Tree[A], value: A, right: Tree[A])
+}
+  derive Eq
+
+enum Color {
+  Red
+  Green
+  Blue
+}
+  derive Eq, Ord
+
+enum Shape {
+  Circle(Int)
+  Box(corner: Point, size: Point)
+  Group(List[Shape])
+  Nothing
+}
+  derive Eq, Ord
+
+fn insert[A: Ord](t: Tree[A], a: A) -> Tree[A] {
+  t match {
+    Leaf -> Node(Leaf, a, Leaf)
+    Node(left:, value:, right:) -> a.compare(value) match {
+      Less    -> Node(left: insert(left, a), value:, right:)
+      Greater -> Node(left:, value:, right: insert(right, a))
+      Equal   -> t
+    }
+  }
+}
+
+fn in_order[A](t: Tree[A], acc: List[A]) -> List[A] {
+  t match {
+    Leaf                        -> acc
+    Node(left:, value:, right:) -> in_order(left, [value, ..in_order(right, acc)])
+  }
+}
+
+fn area(s: Shape) -> Int {
+  s match {
+    Circle(0)                                -> 0
+    Circle(r)                                -> 3 * r * r
+    Box(size: Point(x: 1, y:), ..)           -> y
+    Box(size: Point(x:, y:), ..) where x > y -> x * y + 1000
+    Box(size: Point(x:, y:), ..)             -> x * y
+    Group([])                                -> -1
+    Group([only])                            -> area(only)
+    Group([first, second, ..rest])           -> area(first) + area(second) + area(Group(rest))
+    Nothing                                  -> 0
+  }
+}
+
+fn describe(p: (Option[Int], List[String], Color)) -> String {
+  p match {
+    (Some(1), _, Red)         -> "one red"
+    (Some(n), ["a", ..], _)   -> "#{n} a"
+    (None, [x, y], Blue)      -> "none #{x} #{y} blue"
+    (_, [], Green)            -> "empty green"
+    (Some(n), _, _) where n < 0 -> "negative"
+    (_, xs, _)                -> "other #{List.length(xs)}"
+  }
+}
+
+fn main() {
+  with Process {
+    out <- Stdout
+    t = List.fold([5, 2, 8, 1, 9, 3, 5], from: Leaf, f: insert)
+    out.print_line(List.join(List.map(in_order(t, []), |n| "#{n}"), " "))
+    out.print_line("#{t == insert(t, 8)} #{t == insert(t, 4)}")
+    p = Point(1, 2)
+    q = Point(y: 5, ..p)
+    out.print_line("#{q.x} #{q.y} #{p == q} #{p < q} #{Point(2, 0) > q}")
+    shapes = [
+      Circle(0),
+      Circle(2),
+      Box(p, Point(1, 7)),
+      Box(p, Point(7, 2)),
+      Box(p, q),
+      Group([]),
+      Group([Circle(1)]),
+      Group([Circle(1), Circle(2), Circle(3)]),
+      Nothing,
+    ]
+    out.print_line(List.join(List.map(shapes, |s| "#{area(s)}"), " "))
+    out.print_line(List.join(List.map(List.sort(shapes), |s| "#{area(s)}"), " "))
+    out.print_line("#{Red < Blue} #{List.sort([Blue, Red, Green]) == [Red, Green, Blue]}")
+    cases = [
+      (Some(1), [], Red),
+      (Some(2), ["a", "b"], Red),
+      (None, ["p", "q"], Blue),
+      (None, ["p", "q"], Red),
+      (None, [], Green),
+      (Some(-4), ["z"], Green),
+    ]
+    List.each(cases, |c| out.print_line(describe(c)))
+    (a, (b, c)) = (1, ("two", [3, 4]))
+    out.print_line("#{a} #{b} #{List.length(c)}")
+  }
+}

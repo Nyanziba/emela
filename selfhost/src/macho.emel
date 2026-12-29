@@ -1,0 +1,192 @@
+# The executable file: Mach-O for arm64 with an ad-hoc code signature.
+
+import Assembler.{Image, bytes_of, little, round_up, zeros}
+import Digest.{big}
+import Std.Bytes.{Bytes}
+
+## The load commands are before the code, which starts at this offset in the file.
+const CODE_AT = 0x1000
+
+## The size of the pages that the signature has a digest of.
+const PAGE = 4096
+
+## The segments are aligned to this.
+const SEGMENT = 0x4000
+
+const COMMANDS = 10
+const COMMANDS_SIZE = 632
+
+## The whole file. `entry` is the offset of the first instruction to run in the code.
+pub fn executable(image: Image, entry: Int, identifier: String) -> Bytes {
+  code_size = Bytes.size(image.code)
+  texts_size = Bytes.size(image.texts)
+  text_size = round_up(CODE_AT + code_size + texts_size, SEGMENT)
+  name = Bytes.encode_utf8(identifier)
+  pages = text_size / PAGE
+  directory_size = 88 + Bytes.size(name) + 1 + pages * 32
+  signature_size = round_up(20 + directory_size, 16)
+  header = bytes_of(List.flat_map(header_words(), little))
+  commands = load_commands(code_size, texts_size, text_size, signature_size, entry)
+  before = Bytes.concat([header, commands])
+  text = Bytes.concat(
+    [
+      before,
+      zeros(CODE_AT - Bytes.size(before)),
+      image.code,
+      image.texts,
+      zeros(text_size - CODE_AT - code_size - texts_size),
+    ],
+  )
+  signature = Bytes.concat(
+    [
+      signature_header(directory_size, name, pages, text_size),
+      Bytes.concat(
+        List.map(List.range(0, pages), |i| {
+          bytes_of(Digest.digest(text, i * PAGE, (i + 1) * PAGE))
+        }),
+      ),
+    ],
+  )
+  Bytes.concat([text, signature, zeros(signature_size - Bytes.size(signature))])
+}
+
+fn header_words() -> List[Int] {
+  [
+    # MH_MAGIC_64
+    Int.bit_or(Int.shift_left(0xFEED, 16), 0xFACF),
+    # CPU_TYPE_ARM64
+    0x0100000C,
+    0,
+    # MH_EXECUTE
+    2,
+    COMMANDS,
+    COMMANDS_SIZE,
+    # NOUNDEFS, DYLDLINK, TWOLEVEL, PIE
+    0x00200085,
+    0,
+  ]
+}
+
+# ---- Load commands ----
+
+## Words of 32 bits, the numbers of 64 bits as two of them.
+fn words(ws: List[Int]) -> Bytes {
+  bytes_of(List.flat_map(ws, little))
+}
+
+## A name in `size` bytes.
+fn name_in(name: String, size: Int) -> Bytes {
+  b = Bytes.encode_utf8(name)
+  Bytes.concat([b, zeros(size - Bytes.size(b))])
+}
+
+## A segment at `at` in the file and after the 4 GiB of `__PAGEZERO` in memory.
+fn segment(
+  name: String,
+  at: Int,
+  memory_size: Int,
+  file_size: Int,
+  protection: Int,
+  sections: List[Bytes],
+) -> Bytes {
+  count = List.length(sections)
+  Bytes.concat(
+    [
+      words([0x19, 72 + 80 * count]),
+      name_in(name, 16),
+      words([at, 1, memory_size, 0, at, 0, file_size, 0, protection, protection, count, 0]),
+      ..sections,
+    ],
+  )
+}
+
+fn section(name: String, at: Int, size: Int, alignment: Int, flags: Int) -> Bytes {
+  Bytes.concat(
+    [
+      name_in(name, 16),
+      name_in("__TEXT", 16),
+      words([at, 1, size, 0, at, alignment, 0, 0, flags, 0, 0, 0]),
+    ],
+  )
+}
+
+fn load_commands(
+  code_size: Int,
+  texts_size: Int,
+  text_size: Int,
+  signature_size: Int,
+  entry: Int,
+) -> Bytes {
+  # Bit 31 with S_ATTR_SOME_INSTRUCTIONS: the section is only instructions.
+  instructions = Int.bit_or(Int.shift_left(0x8000, 16), 0x0400)
+  code = section("__text", CODE_AT, code_size, 2, instructions)
+  texts = section("__const", CODE_AT + code_size, texts_size, 3, 0)
+  Bytes.concat(
+    [
+      # The first 4 GiB, without access.
+      Bytes.concat([words([0x19, 72]), name_in("__PAGEZERO", 28), words([1]), zeros(32)]),
+      segment("__TEXT", 0, text_size, text_size, 5, [code, texts]),
+      segment("__LINKEDIT", text_size, round_up(signature_size, SEGMENT), signature_size, 1, []),
+      # LC_LOAD_DYLINKER
+      Bytes.concat([words([0x0E, 32, 12]), name_in("/usr/lib/dyld", 20)]),
+      # LC_LOAD_DYLIB: the system does not start a program without libSystem.
+      Bytes.concat(
+        [
+          words([0x0C, 56, 24, 2, 0x054F2803, 0x00010000]),
+          name_in("/usr/lib/libSystem.B.dylib", 32),
+        ],
+      ),
+      # LC_BUILD_VERSION: macOS 14.0, SDK 15.0
+      words([0x32, 24, 1, 0x000E0000, 0x000F0000, 0]),
+      # LC_MAIN
+      words([Int.bit_or(Int.shift_left(0x8000, 16), 0x28), 24, CODE_AT + entry, 0, 0, 0]),
+      # LC_SYMTAB and LC_DYSYMTAB, empty
+      words([0x02, 24, text_size, 0, text_size, 0]),
+      Bytes.concat([words([0x0B, 80]), zeros(72)]),
+      # LC_CODE_SIGNATURE
+      words([0x1D, 16, text_size, signature_size]),
+    ],
+  )
+}
+
+# ---- Signature ----
+
+## The start of the signature, up to the digests: a super blob with one code directory. Its numbers
+## have the highest byte first.
+fn signature_header(directory_size: Int, name: Bytes, pages: Int, text_size: Int) -> Bytes {
+  magic = |low| Int.bit_or(Int.shift_left(0xFADE, 16), low)
+  first = [
+    magic(0x0CC0),
+    20 + directory_size,
+    1,
+    0,
+    20,
+    magic(0x0C02),
+    directory_size,
+    # The version, and the flags: ad hoc, signed by the linker.
+    0x00020400,
+    0x00020002,
+    # The offsets of the digests and of the name.
+    88 + Bytes.size(name) + 1,
+    88,
+    0,
+    pages,
+    text_size,
+    # Digests of 32 bytes, SHA-256, pages of 2^12 bytes
+    0x2002000C,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    # The executable segment, which is of the main program.
+    0,
+    0,
+    0,
+    text_size,
+    0,
+    1,
+  ]
+  Bytes.concat([bytes_of(List.flat_map(first, big)), name, zeros(1)])
+}
