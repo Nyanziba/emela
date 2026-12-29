@@ -45,6 +45,9 @@ harness = false
 name = "asm_parity"
 
 [[test]]
+name = "asm_http_server"
+
+[[test]]
 name = "wasm_corpus"
 harness = false
 

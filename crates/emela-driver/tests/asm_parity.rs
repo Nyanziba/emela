@@ -597,6 +597,24 @@ fn main() {
         diag_summary(&spoof_err)
     );
 
+    let spoof_net_src = r#"
+@external(c, "__asm_rt_tcp_listen")
+fn spoof_listen(port: Int, backlog: Int) -> Int uses {}
+
+fn main() {
+  _ = dbg(spoof_listen(18080, 16))
+}
+"#;
+    let spoof_net_err = run_source("external_spoof_net", spoof_net_src, &[], Target::Asm, true)
+        .expect_err("user code must not invoke internal __asm_rt_tcp_* intrinsics");
+    let spoof_net_codes: Vec<Option<&str>> =
+        spoof_net_err.diagnostics.iter().map(|d| d.code).collect();
+    assert!(
+        spoof_net_codes.contains(&Some("E5001")),
+        "expected E5001 for spoofed __asm_rt_tcp_listen, got: {:?}",
+        diag_summary(&spoof_net_err)
+    );
+
     // Reachable user `@external` MUST fail with E5001 on `--target asm`.
     let reachable_src = r#"
 @external(js, "Math.abs")
@@ -864,19 +882,9 @@ fn main() {
 ///    (never silently miscompile or crash!).
 /// 3. If a snippet unexpectedly starts passing on `--target asm`, THIS TEST FAILS so you
 ///    must remove it from `XFAIL_CASES` and promote it to the parity suite!
-const XFAIL_CASES: &[(&str, &str)] = &[
-    (
-        "string_length_grapheme",
-        r#"
-fn id(s: String) -> String { s }
-fn main() {
-  _ = dbg(String.length(id("hello")))
-}
-"#,
-    ),
-    (
-        "effect_suspend_handler",
-        r#"
+const XFAIL_CASES: &[(&str, &str)] = &[(
+    "effect_suspend_handler",
+    r#"
 effect Ask {
   suspend fn ask() -> Int
 }
@@ -896,8 +904,7 @@ fn main() {
   _ = dbg(v)
 }
 "#,
-    ),
-];
+)];
 
 #[test]
 fn xfail_ledger_is_strict_and_bidirectional() {
@@ -1415,6 +1422,61 @@ fn main() {
   _ = dbg(run_frames(50))
   # O(1)-stack tail-recursive drop of a 200,000-node user-defined recursive enum!
   _ = dbg(sum_chain_head(build_chain(200000)))
+}
+"#,
+        &[],
+    );
+}
+
+#[test]
+fn parity_string_unicode_and_self_hosted_runtime() {
+    assert_parity(
+        "string_unicode_self_hosted",
+        r#"
+fn id(s: String) -> String { s }
+
+fn main() {
+  # 1. Unicode 17.0.0 UAX #29 grapheme cluster String.length (pure-Emela self-hosted!)
+  _ = dbg(String.length(id("")))
+  _ = dbg(String.length(id("hello")))
+  _ = dbg(String.length(id("a\r\nb")))
+  _ = dbg(String.length(id("日本語")))
+  _ = dbg(String.length(id("e\u{0301}")))
+  _ = dbg(String.length(id("👍")))
+  _ = dbg(String.length(id("👍🏽")))
+  _ = dbg(String.length(id("👨‍👩‍👧‍👦")))
+  _ = dbg(String.length(id("🇯🇵🇺🇸")))
+  _ = dbg(String.length(id("🇯🇵a🇺🇸")))
+
+  # 2. Substring predicates
+  _ = dbg(String.contains(id("hello world"), id("world")))
+  _ = dbg(String.contains(id("hello world"), id("")))
+  _ = dbg(String.contains(id("hello"), id("hello!")))
+  _ = dbg(String.contains(id("日本語テスト"), id("語テ")))
+  _ = dbg(String.starts_with(id("GET /health HTTP/1.1"), id("GET ")))
+  _ = dbg(String.starts_with(id("GET /health"), id("POST")))
+  _ = dbg(String.ends_with(id("index.html"), id(".html")))
+  _ = dbg(String.ends_with(id("index.html"), id(".js")))
+
+  # 3. Unicode White_Space trim (ASCII + NBSP + EM SPACE + IDEOGRAPHIC SPACE)
+  _ = dbg(String.trim(id("  \t\r\nhello world \n\t ")))
+  _ = dbg(String.trim(id("\u{3000}\u{00A0}\u{2003}日本語\u{3000}\u{00A0}")))
+  _ = dbg(String.trim(id("   \u{3000}\t  ")))
+  _ = dbg(String.trim(id("")))
+
+  # 4. ASCII case conversion (preserves non-ASCII UTF-8 bytes)
+  _ = dbg(String.to_ascii_lowercase(id("Hello, HTTP/1.1 日本語! Z09A")))
+  _ = dbg(String.to_ascii_uppercase(id("Hello, http/1.1 日本語! z09a")))
+
+  # 5. Pure-Emela String equality & lexicographical ordering
+  _ = dbg(id("abc") == id("abc"))
+  _ = dbg(id("abc") == id("abd"))
+  _ = dbg(id("abc") != id("abd"))
+  _ = dbg(id("abc") < id("abd"))
+  _ = dbg(id("abc") <= id("abc"))
+  _ = dbg(id("abd") > id("abc"))
+  _ = dbg(id("ab") < id("abc"))
+  _ = dbg(id("あ") < id("い"))
 }
 "#,
         &[],

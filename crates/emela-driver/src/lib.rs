@@ -24,7 +24,7 @@ mod source;
 mod target;
 mod version;
 
-pub use backend::asm::CoreAsm;
+pub use backend::asm::{CoreAsm, asm_runtimes};
 pub use backend::c::{
     C_ENTRY_FILE, C_EXECUTABLE, CC_ARGS_ENV, CC_ENV, CoreC, build_executable, cc_command,
     run_native,

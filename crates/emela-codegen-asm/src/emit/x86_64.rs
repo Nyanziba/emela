@@ -46,6 +46,7 @@ struct X86Emitter<'a> {
     fn_labels: FxHashMap<FnId, Label>,
     fused_array_labels: FxHashMap<FnId, (Label, super::ConsListBuilder)>,
     strings: FxHashMap<String, Label>,
+    ucd_tables: Option<[Label; 3]>,
     f64_lits: FxHashMap<u64, Label>,
     defect_div0: Label,
     defect_shift: Label,
@@ -262,6 +263,7 @@ impl<'a> X86Emitter<'a> {
             fn_labels: FxHashMap::default(),
             fused_array_labels: FxHashMap::default(),
             strings: FxHashMap::default(),
+            ucd_tables: None,
             f64_lits: FxHashMap::default(),
             defect_div0,
             defect_shift,
@@ -323,9 +325,288 @@ impl<'a> X86Emitter<'a> {
 
     fn emit_asm_rt_intrinsic(&mut self, name: &str) {
         match name {
-            "__asm_rt_float_to_bits" | "__asm_rt_ptr_to_string" => {
+            "__asm_rt_float_to_bits" | "__asm_rt_ptr_to_string" | "__asm_rt_string_to_ptr" => {
                 self.buf.mov_rr(Reg::Rax, Reg::Rdi);
                 self.buf.ret();
+            }
+            "__asm_rt_ucd_table" => {
+                let tables = *self.ucd_tables.get_or_insert_with(|| {
+                    let gcb = self.buf.add_rodata(crate::unicode_tables::pack_ucd_table(
+                        crate::unicode_tables::GCB,
+                    ));
+                    let ep = self.buf.add_rodata(crate::unicode_tables::pack_ucd_table(
+                        crate::unicode_tables::EXTENDED_PICTOGRAPHIC,
+                    ));
+                    let incb = self.buf.add_rodata(crate::unicode_tables::pack_ucd_table(
+                        crate::unicode_tables::INCB,
+                    ));
+                    [gcb, ep, incb]
+                });
+                let l_ep = self.buf.new_label();
+                let l_incb = self.buf.new_label();
+                self.buf.cmp_r_imm32(false, Reg::Rdi, 1);
+                self.buf.jcc(Cond::E, l_ep);
+                self.buf.cmp_r_imm32(false, Reg::Rdi, 2);
+                self.buf.jcc(Cond::E, l_incb);
+                self.buf.lea_rip_label(Reg::Rax, tables[0]);
+                self.buf.ret();
+                self.buf.bind(l_ep);
+                self.buf.lea_rip_label(Reg::Rax, tables[1]);
+                self.buf.ret();
+                self.buf.bind(l_incb);
+                self.buf.lea_rip_label(Reg::Rax, tables[2]);
+                self.buf.ret();
+            }
+            "__asm_rt_os_read" => {
+                match self.platform {
+                    Platform::LinuxX86_64 => {
+                        self.buf.movsxd(Reg::Rdi, Reg::Rdi);
+                        self.buf.movsxd(Reg::Rdx, Reg::Rdx);
+                        self.buf.mov_imm32(Reg::Rax, 0); // SYS_read
+                        self.buf.syscall();
+                    }
+                    Platform::WindowsX86_64 => {
+                        self.buf.mov_imm64(Reg::Rax, (-1i64) as u64);
+                    }
+                    Platform::MacOsArm64 | Platform::LinuxAarch64 => unreachable!(),
+                }
+                self.buf.ret();
+            }
+            "__asm_rt_os_write" => {
+                match self.platform {
+                    Platform::LinuxX86_64 => {
+                        self.buf.movsxd(Reg::Rdi, Reg::Rdi);
+                        self.buf.movsxd(Reg::Rdx, Reg::Rdx);
+                        self.buf.mov_imm32(Reg::Rax, 1); // SYS_write
+                        self.buf.syscall();
+                    }
+                    Platform::WindowsX86_64 => {
+                        self.buf.mov_imm64(Reg::Rax, (-1i64) as u64);
+                    }
+                    Platform::MacOsArm64 | Platform::LinuxAarch64 => unreachable!(),
+                }
+                self.buf.ret();
+            }
+            "__asm_rt_tcp_write" => {
+                match self.platform {
+                    Platform::LinuxX86_64 => {
+                        // sendto(fd, buf, len, MSG_NOSIGNAL=0x4000, NULL, 0) -> SYS_sendto(44)
+                        self.buf.movsxd(Reg::Rdi, Reg::Rdi);
+                        self.buf.movsxd(Reg::Rdx, Reg::Rdx);
+                        self.buf.mov_imm32(Reg::R10, 0x4000);
+                        self.buf.mov_imm32(Reg::R8, 0);
+                        self.buf.mov_imm32(Reg::R9, 0);
+                        self.buf.mov_imm32(Reg::Rax, 44);
+                        self.buf.syscall();
+                    }
+                    Platform::WindowsX86_64 => {
+                        self.buf.mov_imm64(Reg::Rax, (-1i64) as u64);
+                    }
+                    Platform::MacOsArm64 | Platform::LinuxAarch64 => unreachable!(),
+                }
+                self.buf.ret();
+            }
+            "__asm_rt_os_close" => {
+                match self.platform {
+                    Platform::LinuxX86_64 => {
+                        self.buf.movsxd(Reg::Rdi, Reg::Rdi);
+                        self.buf.mov_imm32(Reg::Rax, 3); // SYS_close
+                        self.buf.syscall();
+                    }
+                    Platform::WindowsX86_64 => {
+                        self.buf.mov_imm32(Reg::Rax, 0);
+                    }
+                    Platform::MacOsArm64 | Platform::LinuxAarch64 => unreachable!(),
+                }
+                self.buf.ret();
+            }
+            "__asm_rt_tcp_accept" => {
+                match self.platform {
+                    Platform::LinuxX86_64 => {
+                        self.buf.movsxd(Reg::Rdi, Reg::Rdi);
+                        self.buf.mov_imm32(Reg::Rsi, 0);
+                        self.buf.mov_imm32(Reg::Rdx, 0);
+                        self.buf.mov_imm32(Reg::Rax, 43); // SYS_accept
+                        self.buf.syscall();
+                    }
+                    Platform::WindowsX86_64 => {
+                        self.buf.mov_imm64(Reg::Rax, (-1i64) as u64);
+                    }
+                    Platform::MacOsArm64 | Platform::LinuxAarch64 => unreachable!(),
+                }
+                self.buf.ret();
+            }
+            "__asm_rt_tcp_listen" => {
+                match self.platform {
+                    Platform::LinuxX86_64 => {
+                        self.buf.push(Reg::Rbp);
+                        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+                        self.buf.push(Reg::Rbx);
+                        self.buf.push(Reg::R12);
+                        self.buf.sub_rsp_imm32(32); // [rsp+0..16]=sockaddr_in, [rsp+16..24]=one
+                        self.buf.movsxd(Reg::R12, Reg::Rdi); // port
+                        let fail_no_close = self.buf.new_label();
+                        let fail_close = self.buf.new_label();
+                        let bad_port = self.buf.new_label();
+                        // Validate 0 <= port <= 65535; return -EINVAL (-22) if out of range.
+                        self.buf.test_rr(true, Reg::R12, Reg::R12);
+                        self.buf.jcc(Cond::L, bad_port);
+                        self.buf.cmp_r_imm32(true, Reg::R12, 65535);
+                        self.buf.jcc(Cond::G, bad_port);
+                        // 1. socket(AF_INET=2, SOCK_STREAM=1, 0)
+                        self.buf.mov_imm32(Reg::Rdi, 2);
+                        self.buf.mov_imm32(Reg::Rsi, 1);
+                        self.buf.mov_imm32(Reg::Rdx, 0);
+                        self.buf.mov_imm32(Reg::Rax, 41); // SYS_socket
+                        self.buf.syscall();
+                        self.buf.test_rr(true, Reg::Rax, Reg::Rax);
+                        self.buf.jcc(Cond::L, fail_no_close);
+                        self.buf.mov_rr(Reg::Rbx, Reg::Rax); // fd
+                        // 2. setsockopt(fd, SOL_SOCKET=1, SO_REUSEADDR=2, &one, 4)
+                        self.buf.mov_imm32(Reg::Rax, 1);
+                        self.buf.mov_mr_disp32(Reg::Rsp, 16, Reg::Rax);
+                        self.buf.mov_rr(Reg::Rdi, Reg::Rbx);
+                        self.buf.mov_imm32(Reg::Rsi, 1);
+                        self.buf.mov_imm32(Reg::Rdx, 2);
+                        self.buf.lea_rm_disp32(Reg::R10, Reg::Rsp, 16);
+                        self.buf.mov_imm32(Reg::R8, 4);
+                        self.buf.mov_imm32(Reg::Rax, 54); // SYS_setsockopt
+                        self.buf.syscall();
+                        // 3. Build sockaddr_in at [rsp+0..16]: AF_INET(2) | htons(port)<<16 | 127.0.0.1<<32
+                        self.buf.mov_rr(Reg::Rax, Reg::R12);
+                        self.buf.and_u8_mask(Reg::Rax);
+                        self.buf.shl_imm(true, Reg::Rax, 8);
+                        self.buf.mov_rr(Reg::Rcx, Reg::R12);
+                        self.buf.shr_imm(true, Reg::Rcx, 8);
+                        self.buf.and_u8_mask(Reg::Rcx);
+                        self.buf.or_rr(true, Reg::Rax, Reg::Rcx); // htons(port)
+                        self.buf.shl_imm(true, Reg::Rax, 16);
+                        self.buf.mov_imm32(Reg::Rcx, 2); // AF_INET
+                        self.buf.or_rr(true, Reg::Rax, Reg::Rcx);
+                        self.buf.mov_imm64(Reg::Rcx, 0x0100_007Fu64 << 32); // 127.0.0.1
+                        self.buf.or_rr(true, Reg::Rax, Reg::Rcx);
+                        self.buf.mov_mr_disp32(Reg::Rsp, 0, Reg::Rax);
+                        self.buf.mov_imm32(Reg::Rcx, 0);
+                        self.buf.mov_mr_disp32(Reg::Rsp, 8, Reg::Rcx);
+                        // 4. bind(fd, rsp, 16)
+                        self.buf.mov_rr(Reg::Rdi, Reg::Rbx);
+                        self.buf.mov_rr(Reg::Rsi, Reg::Rsp);
+                        self.buf.mov_imm32(Reg::Rdx, 16);
+                        self.buf.mov_imm32(Reg::Rax, 49); // SYS_bind
+                        self.buf.syscall();
+                        self.buf.test_rr(true, Reg::Rax, Reg::Rax);
+                        self.buf.jcc(Cond::L, fail_close);
+                        // 5. listen(fd, 128)
+                        self.buf.mov_rr(Reg::Rdi, Reg::Rbx);
+                        self.buf.mov_imm32(Reg::Rsi, 128);
+                        self.buf.mov_imm32(Reg::Rax, 50); // SYS_listen
+                        self.buf.syscall();
+                        self.buf.test_rr(true, Reg::Rax, Reg::Rax);
+                        self.buf.jcc(Cond::L, fail_close);
+                        self.buf.mov_rr(Reg::Rax, Reg::Rbx);
+                        self.buf.add_rsp_imm32(32);
+                        self.buf.pop(Reg::R12);
+                        self.buf.pop(Reg::Rbx);
+                        self.buf.pop(Reg::Rbp);
+                        self.buf.ret();
+
+                        self.buf.bind(bad_port);
+                        self.buf.mov_imm64(Reg::Rax, (-22i64) as u64); // -EINVAL
+                        self.buf.jmp(fail_no_close);
+
+                        self.buf.bind(fail_close);
+                        self.buf.mov_rr(Reg::R12, Reg::Rax);
+                        self.buf.mov_rr(Reg::Rdi, Reg::Rbx);
+                        self.buf.mov_imm32(Reg::Rax, 3); // SYS_close
+                        self.buf.syscall();
+                        self.buf.mov_rr(Reg::Rax, Reg::R12);
+                        self.buf.bind(fail_no_close);
+                        self.buf.add_rsp_imm32(32);
+                        self.buf.pop(Reg::R12);
+                        self.buf.pop(Reg::Rbx);
+                        self.buf.pop(Reg::Rbp);
+                        self.buf.ret();
+                    }
+                    Platform::WindowsX86_64 => {
+                        self.buf.mov_imm64(Reg::Rax, (-1i64) as u64);
+                        self.buf.ret();
+                    }
+                    Platform::MacOsArm64 | Platform::LinuxAarch64 => unreachable!(),
+                }
+            }
+            "__asm_rt_tcp_connect" => {
+                match self.platform {
+                    Platform::LinuxX86_64 => {
+                        self.buf.push(Reg::Rbp);
+                        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+                        self.buf.push(Reg::Rbx);
+                        self.buf.push(Reg::R12);
+                        self.buf.push(Reg::R13);
+                        self.buf.sub_rsp_imm32(24); // [rsp+0..16]=sockaddr_in, rsp%16==0
+                        self.buf.mov_rr32(Reg::R13, Reg::Rdi); // ipv4_be zero-extended
+                        self.buf.mov_rr(Reg::R12, Reg::Rsi); // port
+                        let fail_no_close = self.buf.new_label();
+                        let fail_close = self.buf.new_label();
+                        self.buf.mov_imm32(Reg::Rdi, 2);
+                        self.buf.mov_imm32(Reg::Rsi, 1);
+                        self.buf.mov_imm32(Reg::Rdx, 0);
+                        self.buf.mov_imm32(Reg::Rax, 41); // SYS_socket
+                        self.buf.syscall();
+                        self.buf.test_rr(true, Reg::Rax, Reg::Rax);
+                        self.buf.jcc(Cond::L, fail_no_close);
+                        self.buf.mov_rr(Reg::Rbx, Reg::Rax);
+                        // sockaddr_in: AF_INET(2) | (htons(port) << 16) | (ipv4_be << 32)
+                        self.buf.mov_rr(Reg::Rax, Reg::R12);
+                        self.buf.and_u8_mask(Reg::Rax);
+                        self.buf.shl_imm(true, Reg::Rax, 8);
+                        self.buf.mov_rr(Reg::Rcx, Reg::R12);
+                        self.buf.shr_imm(true, Reg::Rcx, 8);
+                        self.buf.and_u8_mask(Reg::Rcx);
+                        self.buf.or_rr(true, Reg::Rax, Reg::Rcx);
+                        self.buf.shl_imm(true, Reg::Rax, 16);
+                        self.buf.mov_imm32(Reg::Rcx, 2);
+                        self.buf.or_rr(true, Reg::Rax, Reg::Rcx);
+                        self.buf.mov_rr(Reg::Rcx, Reg::R13);
+                        self.buf.shl_imm(true, Reg::Rcx, 32);
+                        self.buf.or_rr(true, Reg::Rax, Reg::Rcx);
+                        self.buf.mov_mr_disp32(Reg::Rsp, 0, Reg::Rax);
+                        self.buf.mov_imm32(Reg::Rcx, 0);
+                        self.buf.mov_mr_disp32(Reg::Rsp, 8, Reg::Rcx);
+                        self.buf.mov_rr(Reg::Rdi, Reg::Rbx);
+                        self.buf.mov_rr(Reg::Rsi, Reg::Rsp);
+                        self.buf.mov_imm32(Reg::Rdx, 16);
+                        self.buf.mov_imm32(Reg::Rax, 42); // SYS_connect
+                        self.buf.syscall();
+                        self.buf.test_rr(true, Reg::Rax, Reg::Rax);
+                        self.buf.jcc(Cond::L, fail_close);
+                        self.buf.mov_rr(Reg::Rax, Reg::Rbx);
+                        self.buf.add_rsp_imm32(24);
+                        self.buf.pop(Reg::R13);
+                        self.buf.pop(Reg::R12);
+                        self.buf.pop(Reg::Rbx);
+                        self.buf.pop(Reg::Rbp);
+                        self.buf.ret();
+
+                        self.buf.bind(fail_close);
+                        self.buf.mov_rr(Reg::R12, Reg::Rax);
+                        self.buf.mov_rr(Reg::Rdi, Reg::Rbx);
+                        self.buf.mov_imm32(Reg::Rax, 3);
+                        self.buf.syscall();
+                        self.buf.mov_rr(Reg::Rax, Reg::R12);
+                        self.buf.bind(fail_no_close);
+                        self.buf.add_rsp_imm32(24);
+                        self.buf.pop(Reg::R13);
+                        self.buf.pop(Reg::R12);
+                        self.buf.pop(Reg::Rbx);
+                        self.buf.pop(Reg::Rbp);
+                        self.buf.ret();
+                    }
+                    Platform::WindowsX86_64 => {
+                        self.buf.mov_imm64(Reg::Rax, (-1i64) as u64);
+                        self.buf.ret();
+                    }
+                    Platform::MacOsArm64 | Platform::LinuxAarch64 => unreachable!(),
+                }
             }
             "__asm_rt_mem_load64" => {
                 self.buf.movsxd(Reg::Rsi, Reg::Rsi);

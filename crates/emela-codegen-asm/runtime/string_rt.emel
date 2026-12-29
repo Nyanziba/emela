@@ -1,0 +1,433 @@
+# Pure-Emela Self-Hosted Runtime: Unicode 17.0.0 String Operations
+#
+# Implements:
+# - `String.length` (UAX #29 Extended Grapheme Clusters GB3..GB13, Unicode 17.0.0)
+# - `String.contains`, `String.starts_with`, `String.ends_with`
+# - `String.trim` (exact 25 Unicode White_Space code points)
+# - `String.to_ascii_lowercase` (`ascii_lower`), `String.to_ascii_uppercase` (`ascii_upper`)
+#
+# Compiled directly by Emela's own `--target asm` pipeline into `.text` for all 4 platforms
+# over minimal low-level runtime intrinsics (`__asm_rt_*`).
+#
+# Runtime lifetime invariant: `String` buffers on `--target asm` are arena/bump-allocated and
+# NOT freed by Perceus RC `Drop`, so `rt_string_to_ptr(s)` remains valid for the full function
+# scope. If `String` later gains RC reclamation, callers must keep `s` live past the final load.
+
+@external(c, "__asm_rt_string_to_ptr")
+fn rt_string_to_ptr(s: String) -> Int64 uses {}
+
+@external(c, "__asm_rt_ptr_to_string")
+fn rt_ptr_to_string(addr: Int64) -> String uses {}
+
+@external(c, "__asm_rt_alloc_string")
+fn rt_alloc_string(len: Int) -> Int64 uses {}
+
+@external(c, "__asm_rt_mem_load64")
+fn rt_mem_load64(addr: Int64, off: Int) -> Int64 uses {}
+
+@external(c, "__asm_rt_mem_load8")
+fn rt_mem_load8(addr: Int64, off: Int) -> Int uses {}
+
+@external(c, "__asm_rt_mem_store8")
+fn rt_mem_store8(addr: Int64, off: Int, val: Int) -> () uses {}
+
+@external(c, "__asm_rt_ucd_table")
+fn rt_ucd_table(kind: Int) -> Int64 uses {}
+
+fn str_len(p: Int64) -> Int {
+  Int64.to_int(rt_mem_load64(p, 0))
+}
+
+fn str_byte(p: Int64, idx: Int) -> Int {
+  rt_mem_load8(p, 8 + idx)
+}
+
+fn bytes_match(a: Int64, a_off: Int, b: Int64, b_off: Int, count: Int) -> Bool {
+  loop eq(i: 0) {
+    if i >= count {
+      True
+    } else if str_byte(a, a_off + i) != str_byte(b, b_off + i) {
+      False
+    } else {
+      eq(i + 1)
+    }
+  }
+}
+
+pub fn string_eq(a: String, b: String) -> Bool {
+  pa = rt_string_to_ptr(a)
+  pb = rt_string_to_ptr(b)
+  if pa == pb {
+    True
+  } else {
+    na = str_len(pa)
+    nb = str_len(pb)
+    if na != nb { False } else { bytes_match(pa, 0, pb, 0, na) }
+  }
+}
+
+pub fn string_ne(a: String, b: String) -> Bool {
+  !string_eq(a, b)
+}
+
+fn string_cmp(a: String, b: String) -> Int {
+  pa = rt_string_to_ptr(a)
+  pb = rt_string_to_ptr(b)
+  if pa == pb {
+    0
+  } else {
+    na = str_len(pa)
+    nb = str_len(pb)
+    min_n = if na < nb { na } else { nb }
+    loop cmp_lp(i: 0) {
+      if i >= min_n {
+        if na < nb { -1 } else if na > nb { 1 } else { 0 }
+      } else {
+        ba = str_byte(pa, i)
+        bb = str_byte(pb, i)
+        if ba < bb {
+          -1
+        } else if ba > bb {
+          1
+        } else {
+          cmp_lp(i + 1)
+        }
+      }
+    }
+  }
+}
+
+pub fn string_lt(a: String, b: String) -> Bool {
+  string_cmp(a, b) < 0
+}
+
+pub fn string_le(a: String, b: String) -> Bool {
+  string_cmp(a, b) <= 0
+}
+
+pub fn string_gt(a: String, b: String) -> Bool {
+  string_cmp(a, b) > 0
+}
+
+pub fn string_ge(a: String, b: String) -> Bool {
+  string_cmp(a, b) >= 0
+}
+
+pub fn string_starts_with(s: String, prefix: String) -> Bool {
+  ps = rt_string_to_ptr(s)
+  pp = rt_string_to_ptr(prefix)
+  n = str_len(ps)
+  m = str_len(pp)
+  if m > n { False } else { bytes_match(ps, 0, pp, 0, m) }
+}
+
+pub fn string_ends_with(s: String, suffix: String) -> Bool {
+  ps = rt_string_to_ptr(s)
+  px = rt_string_to_ptr(suffix)
+  n = str_len(ps)
+  m = str_len(px)
+  if m > n { False } else { bytes_match(ps, n - m, px, 0, m) }
+}
+
+pub fn string_contains(s: String, sub: String) -> Bool {
+  ps = rt_string_to_ptr(s)
+  pb = rt_string_to_ptr(sub)
+  n = str_len(ps)
+  m = str_len(pb)
+  if m == 0 {
+    True
+  } else if m > n {
+    False
+  } else {
+    first = str_byte(pb, 0)
+    limit = n - m
+    loop scan(i: 0) {
+      if i > limit {
+        False
+      } else if str_byte(ps, i) == first && bytes_match(ps, i, pb, 0, m) {
+        True
+      } else {
+        scan(i + 1)
+      }
+    }
+  }
+}
+
+fn ascii_case(s: String, lo: Int, hi: Int, delta: Int) -> String {
+  ps = rt_string_to_ptr(s)
+  n = str_len(ps)
+  out = rt_alloc_string(n)
+  _ = loop cp(i: 0) {
+    if i >= n {
+      0
+    } else {
+      c = str_byte(ps, i)
+      mapped = if c >= lo && c <= hi { c + delta } else { c }
+      rt_mem_store8(out, 8 + i, mapped)
+      cp(i + 1)
+    }
+  }
+  rt_ptr_to_string(out)
+}
+
+pub fn string_ascii_lower(s: String) -> String {
+  ascii_case(s, 65, 90, 32)
+}
+
+pub fn string_ascii_upper(s: String) -> String {
+  ascii_case(s, 97, 122, -32)
+}
+
+# UTF-8 decoder helpers (valid UTF-8 guaranteed by Emela String invariant).
+fn utf8_seq_len(b: Int) -> Int {
+  if b < 128 {
+    1
+  } else if b < 224 {
+    2
+  } else if b < 240 {
+    3
+  } else {
+    4
+  }
+}
+
+fn utf8_decode_cp(p: Int64, idx: Int) -> Int {
+  b0 = str_byte(p, idx)
+  if b0 < 128 {
+    b0
+  } else if b0 < 224 {
+    b1 = str_byte(p, idx + 1)
+    Int.bit_or(Int.shift_left(Int.bit_and(b0, 31), 6), Int.bit_and(b1, 63))
+  } else if b0 < 240 {
+    b1 = str_byte(p, idx + 1)
+    b2 = str_byte(p, idx + 2)
+    Int.bit_or(
+      Int.bit_or(Int.shift_left(Int.bit_and(b0, 15), 12), Int.shift_left(Int.bit_and(b1, 63), 6)),
+      Int.bit_and(b2, 63),
+    )
+  } else {
+    b1 = str_byte(p, idx + 1)
+    b2 = str_byte(p, idx + 2)
+    b3 = str_byte(p, idx + 3)
+    Int.bit_or(
+      Int.bit_or(
+        Int.shift_left(Int.bit_and(b0, 7), 18),
+        Int.shift_left(Int.bit_and(b1, 63), 12),
+      ),
+      Int.bit_or(Int.shift_left(Int.bit_and(b2, 63), 6), Int.bit_and(b3, 63)),
+    )
+  }
+}
+
+# Exact 25 Unicode White_Space code points (spec 16.2).
+fn is_white_space(c: Int) -> Bool {
+  ((c >= 9 && c <= 13) ||
+    c == 32 ||
+    c == 133 ||
+    c == 160 ||
+    c == 5760 ||
+    (c >= 8192 && c <= 8202) ||
+    c == 8232 ||
+    c == 8233 ||
+    c == 8239 ||
+    c == 8287 ||
+    c == 12288)
+}
+
+pub fn string_trim(s: String) -> String {
+  ps = rt_string_to_ptr(s)
+  n = str_len(ps)
+  start = loop find_start(i: 0) {
+    if i >= n {
+      n
+    } else {
+      cp = utf8_decode_cp(ps, i)
+      if is_white_space(cp) {
+        find_start(i + utf8_seq_len(str_byte(ps, i)))
+      } else {
+        i
+      }
+    }
+  }
+  end = loop find_end(e: n) {
+    if e <= start {
+      start
+    } else {
+      at = loop back_lead(j: e - 1) {
+        if j > start && Int.bit_and(str_byte(ps, j), 192) == 128 {
+          back_lead(j - 1)
+        } else {
+          j
+        }
+      }
+      cp = utf8_decode_cp(ps, at)
+      if is_white_space(cp) { find_end(at) } else { e }
+    }
+  }
+  out_len = end - start
+  out = rt_alloc_string(out_len)
+  _ = loop cp_slice(i: 0) {
+    if i >= out_len {
+      0
+    } else {
+      rt_mem_store8(out, 8 + i, str_byte(ps, start + i))
+      cp_slice(i + 1)
+    }
+  }
+  rt_ptr_to_string(out)
+}
+
+# Binary search in packed UCD table: `[count: u64, (first: u32 | ((last | (cls << 24)) << 32))...]`.
+fn ucd_class(tbl: Int64, cp: Int) -> Int {
+  count = Int64.to_int(rt_mem_load64(tbl, 0))
+  if count == 0 {
+    0
+  } else {
+    mask32 = Int64.from_int(65535) * Int64.from_int(65536) + Int64.from_int(65535)
+    w0 = rt_mem_load64(tbl, 8)
+    first0 = Int64.to_int(Int64.bit_and(w0, mask32))
+    if cp < first0 {
+      0
+    } else {
+      lo = loop bsearch(l: 0, h: count) {
+        if h - l <= 1 {
+          l
+        } else {
+          mid = l + (h - l) / 2
+          wm = rt_mem_load64(tbl, (mid + 1) * 8)
+          fm = Int64.to_int(Int64.bit_and(wm, mask32))
+          if fm <= cp { bsearch(mid, h) } else { bsearch(l, mid) }
+        }
+      }
+      wl = rt_mem_load64(tbl, (lo + 1) * 8)
+      hi32 = Int64.to_int(Int64.shift_right_unsigned(wl, 32))
+      last = Int.bit_and(hi32, 16777215)
+      if cp <= last { Int.bit_and(Int.shift_right(hi32, 24), 255) } else { 0 }
+    }
+  }
+}
+
+# GCB class constants (matching unicode_tables.rs):
+# CR=1, LF=2, CONTROL=3, EXTEND=4, ZWJ=5, RI=6, PREPEND=7, SPACING_MARK=8,
+# L=9, V=10, T=11, LV=12, LVT=13.
+fn gcb_class(cp: Int) -> Int {
+  if cp < 128 {
+    if cp == 13 {
+      1
+    } else if cp == 10 {
+      2
+    } else if cp < 32 || cp == 127 {
+      3
+    } else {
+      0
+    }
+  } else if cp >= 44032 && cp <= 55203 {
+    # Hangul syllables U+AC00..=U+D7A3
+    if (cp - 44032) % 28 == 0 { 12 } else { 13 }
+  } else {
+    ucd_class(rt_ucd_table(0), cp)
+  }
+}
+
+fn is_ext_pict(cp: Int) -> Bool {
+  if cp < 128 { False } else { ucd_class(rt_ucd_table(1), cp) != 0 }
+}
+
+fn incb_class(cp: Int) -> Int {
+  if cp < 128 { 0 } else { ucd_class(rt_ucd_table(2), cp) }
+}
+
+fn is_gcb_control(cls: Int) -> Bool {
+  cls == 1 || cls == 2 || cls == 3
+}
+
+# Returns byte offset of the end of the grapheme cluster starting at `start` (`start < n`).
+fn grapheme_end(p: Int64, n: Int, start: Int) -> Int {
+  b0 = str_byte(p, start)
+  cp0 = utf8_decode_cp(p, start)
+  i0 = start + utf8_seq_len(b0)
+  # ASCII fast path: non-CR ASCII followed by ASCII or EOF is always 1 grapheme cluster.
+  if cp0 < 128 && cp0 != 13 && (i0 >= n || str_byte(p, i0) < 128) {
+    i0
+  } else {
+    p0 = gcb_class(cp0)
+    ep0 = if is_ext_pict(cp0) { 1 } else { 0 }
+    ri0 = if p0 == 6 { 1 } else { 0 }
+    ch0 = if incb_class(cp0) == 1 { 1 } else { 0 }
+    loop walk(i: i0, prev: p0, ep: ep0, ri: ri0, chain: ch0) {
+      if i >= n {
+        n
+      } else {
+        len = utf8_seq_len(str_byte(p, i))
+        cp = utf8_decode_cp(p, i)
+        cls = gcb_class(cp)
+        cur = incb_class(cp)
+        pict = is_ext_pict(cp)
+        no_break = ((prev == 1 && cls == 2) ||
+          (!is_gcb_control(prev) && !is_gcb_control(cls) && (
+            (prev == 9 && (cls == 9 || cls == 10 || cls == 12 || cls == 13)) ||
+              ((prev == 12 || prev == 10) && (cls == 10 || cls == 11)) ||
+              ((prev == 13 || prev == 11) && cls == 11) ||
+              cls == 4 ||
+              cls == 5 ||
+              cls == 8 ||
+              prev == 7 ||
+              (cur == 1 && chain == 2) ||
+              (ep == 2 && pict) ||
+              (prev == 6 && cls == 6 && ri % 2 == 1)
+          )))
+        if !no_break {
+          i
+        } else {
+          next_ep = if pict || (cls == 4 && ep == 1) {
+            1
+          } else if cls == 5 && ep == 1 {
+            2
+          } else {
+            0
+          }
+          next_ri = if cls == 6 { ri + 1 } else { 0 }
+          next_chain = if cur == 1 {
+            1
+          } else if chain >= 1 && cur == 2 {
+            2
+          } else if chain >= 1 && cur == 3 {
+            chain
+          } else {
+            0
+          }
+          walk(i + len, cls, next_ep, next_ri, next_chain)
+        }
+      }
+    }
+  }
+}
+
+pub fn string_length(s: String) -> Int {
+  ps = rt_string_to_ptr(s)
+  n = str_len(ps)
+  loop count_lp(i: 0, acc: 0) {
+    if i >= n {
+      acc
+    } else {
+      count_lp(grapheme_end(ps, n, i), acc + 1)
+    }
+  }
+}
+
+# Dummy root so the driver lowers all String runtime entrypoints; pruned by `prepare_runtime_lir`.
+fn main() {
+  _ = string_eq("a", "a")
+  _ = string_ne("a", "b")
+  _ = string_lt("a", "b")
+  _ = string_le("a", "b")
+  _ = string_gt("b", "a")
+  _ = string_ge("b", "a")
+  _ = string_length("a")
+  _ = string_contains("ab", "a")
+  _ = string_starts_with("ab", "a")
+  _ = string_ends_with("ab", "b")
+  _ = string_trim(" a ")
+  _ = string_ascii_lower("A")
+  _ = string_ascii_upper("a")
+}

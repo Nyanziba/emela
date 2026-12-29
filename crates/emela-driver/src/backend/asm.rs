@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use emela_codegen_asm::{
-    AsmError, AsmErrorKind, Entry, RUNTIME_FLOAT_TO_STRING_SRC, TestEntry,
-    compile_for_platform_with_runtime, platform::Platform, prepare_runtime_lir,
+    AsmError, AsmErrorKind, AsmRuntimes, Entry, RUNTIME_FLOAT_TO_STRING_SRC, RUNTIME_STRING_SRC,
+    TestEntry, compile_for_platform_with_runtime, platform::Platform, prepare_runtime_lir,
+    prepare_runtime_lir_multi,
 };
 
 use crate::backend::testing::{TestBackend, TestModule};
@@ -39,6 +40,51 @@ fn rt_float_to_string_lir() -> &'static emela_lir::Module {
         prepare_runtime_lir(&core_mod, "float_to_string")
             .expect("bundled asm runtime float_to_string prepares LIR")
     })
+}
+
+fn rt_string_lir() -> &'static emela_lir::Module {
+    static CACHE: OnceLock<emela_lir::Module> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let fs = MemoryFiles::new([("/rt/string_rt.emel", RUNTIME_STRING_SRC)]);
+        let input = Input::resolve(&fs, Path::new("/rt/string_rt.emel"))
+            .expect("bundled asm string runtime input resolves");
+        let mut frontend = Lower::default()
+            .with_target(Target::Native)
+            .with_optimize(false);
+        let (analysis, core_mod) = crate::check(&fs, &input, &mut frontend);
+        assert!(
+            !analysis.has_errors(),
+            "bundled asm string runtime check failed: {:?}",
+            analysis.diagnostics
+        );
+        let core_mod = core_mod.expect("bundled asm string runtime lowers");
+        prepare_runtime_lir_multi(
+            &core_mod,
+            &[
+                "string_eq",
+                "string_ne",
+                "string_lt",
+                "string_le",
+                "string_gt",
+                "string_ge",
+                "string_length",
+                "string_contains",
+                "string_starts_with",
+                "string_ends_with",
+                "string_trim",
+                "string_ascii_lower",
+                "string_ascii_upper",
+            ],
+        )
+        .expect("bundled asm string runtime prepares LIR")
+    })
+}
+
+pub fn asm_runtimes() -> AsmRuntimes<'static> {
+    AsmRuntimes {
+        float_to_string: Some(rt_float_to_string_lir()),
+        string: Some(rt_string_lir()),
+    }
 }
 
 /// Turns the Core IR directly into a standalone executable (`emela build --target asm`).
@@ -92,7 +138,7 @@ impl Backend<emela_core::Module> for CoreAsm {
             platform,
             self.optimize,
             self.lir_options,
-            Some(rt_float_to_string_lir()),
+            asm_runtimes(),
         )
         .map_err(diagnostics)?;
         Ok(BuildOutput {
@@ -136,7 +182,7 @@ impl TestBackend<TestModule> for CoreAsm {
             platform,
             self.optimize,
             self.lir_options,
-            Some(rt_float_to_string_lir()),
+            asm_runtimes(),
         )
         .map_err(diagnostics)?;
         Ok(BuildOutput {

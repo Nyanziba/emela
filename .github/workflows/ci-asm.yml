@@ -55,6 +55,9 @@ jobs:
       - name: Differential parity, strict XFAIL ledger, and proptest fuzzer (JS oracle vs asm)
         run: cargo test -p emela-driver --test asm_parity --locked
 
+      - name: Pure-Emela standalone HTTP/1.1 server (4-platform cross-compile + live Unix TCP E2E)
+        run: cargo test -p emela-driver --test asm_http_server --locked
+
       - name: Build emela CLI
         run: cargo build -p emela-cli --locked
 
