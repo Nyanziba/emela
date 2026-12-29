@@ -45,7 +45,20 @@ fn every_file_is_a_module() {
             dir.with_extension("rs")
         }
     };
-    let own: &[&str] = &["parity", "wasm_corpus", "wasm_parity"];
+    let own: &[&str] = &[
+        "parity",
+        "wasm_corpus",
+        "wasm_parity",
+        "asm_parity",
+        "asm_bytes_parity",
+        "asm_numeric_parity",
+        "asm_host_const_parity",
+        "asm_effects_parity",
+        "asm_fiber_parity",
+        "asm_http_server",
+        "runtime_layers",
+        "thumb2_stm32",
+    ];
     let mut files = Vec::new();
     rust_files(&tests, &mut files);
     for path in files {

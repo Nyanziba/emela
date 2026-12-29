@@ -53,7 +53,8 @@ fn build_and_run_asm_opt(
             .join("\n"));
     }
     let out = output.expect("asm output");
-    let bin = std::fs::read(tmp.path().join("main")).expect("read asm binary");
+    let exe_name = if cfg!(windows) { "main.exe" } else { "main" };
+    let bin = std::fs::read(tmp.path().join(exe_name)).expect("read asm binary");
     Ok((
         out.code,
         String::from_utf8_lossy(&out.stdout).into_owned(),
