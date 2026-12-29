@@ -227,7 +227,9 @@ fn program(name: &str) -> String {
         return REPEATED.to_owned();
     }
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../emela-codegen-c/tests/programs");
-    let src = std::fs::read_to_string(dir.join(format!("{name}.emel"))).expect("read a program");
+    let src = std::fs::read_to_string(dir.join(format!("{name}.emel")))
+        .expect("read a program")
+        .replace("\r\n", "\n");
     let src = if name == "operation_unwinding" {
         src.replace("Clock, SystemClock", "Clock, TestClock")
             .replace(
