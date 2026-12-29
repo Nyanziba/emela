@@ -3,16 +3,43 @@
 //! external assembler, and zero external linker or signer.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use emela_codegen_asm::{
-    AsmError, AsmErrorKind, Entry, TestEntry, compile_for_platform, platform::Platform,
+    AsmError, AsmErrorKind, Entry, RUNTIME_FLOAT_TO_STRING_SRC, TestEntry,
+    compile_for_platform_with_runtime, platform::Platform, prepare_runtime_lir,
 };
 
 use crate::backend::testing::{TestBackend, TestModule};
 use crate::check::analysis::Analysis;
 use crate::diagnostic::{Diagnostic, Location, code};
+use crate::frontend::Lower;
 use crate::output::{BuildOutput, OutputFile};
 use crate::pipeline::{Backend, Runner};
+use crate::project::Input;
+use crate::source::MemoryFiles;
+use crate::target::Target;
+
+fn rt_float_to_string_lir() -> &'static emela_lir::Module {
+    static CACHE: OnceLock<emela_lir::Module> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let fs = MemoryFiles::new([("/rt/float_to_string.emel", RUNTIME_FLOAT_TO_STRING_SRC)]);
+        let input = Input::resolve(&fs, Path::new("/rt/float_to_string.emel"))
+            .expect("bundled asm runtime input resolves");
+        let mut frontend = Lower::default()
+            .with_target(Target::Native)
+            .with_optimize(false);
+        let (analysis, core_mod) = crate::check(&fs, &input, &mut frontend);
+        assert!(
+            !analysis.has_errors(),
+            "bundled asm runtime float_to_string check failed: {:?}",
+            analysis.diagnostics
+        );
+        let core_mod = core_mod.expect("bundled asm runtime float_to_string lowers");
+        prepare_runtime_lir(&core_mod, "float_to_string")
+            .expect("bundled asm runtime float_to_string prepares LIR")
+    })
+}
 
 /// Turns the Core IR directly into a standalone executable (`emela build --target asm`).
 #[derive(Debug, Clone, Copy)]
@@ -59,12 +86,13 @@ impl Backend<emela_core::Module> for CoreAsm {
         _: &Analysis,
     ) -> Result<BuildOutput, Vec<Diagnostic>> {
         let platform = self.target_platform()?;
-        let out = compile_for_platform(
+        let out = compile_for_platform_with_runtime(
             module,
             &Entry::Main,
             platform,
             self.optimize,
             self.lir_options,
+            Some(rt_float_to_string_lir()),
         )
         .map_err(diagnostics)?;
         Ok(BuildOutput {
@@ -102,12 +130,13 @@ impl TestBackend<TestModule> for CoreAsm {
                 function: program.tests[i].function,
             })
             .collect();
-        let out = compile_for_platform(
+        let out = compile_for_platform_with_runtime(
             &program.module,
             &Entry::Tests(tests),
             platform,
             self.optimize,
             self.lir_options,
+            Some(rt_float_to_string_lir()),
         )
         .map_err(diagnostics)?;
         Ok(BuildOutput {

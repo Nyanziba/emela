@@ -61,6 +61,11 @@ struct X86Emitter<'a> {
     drop_list_helper: Label,
     drop_list_block_helper: Label,
     drop_list_of_list_helper: Label,
+    drop_list_fn_helper: Label,
+    drop_array_fn_helper: Label,
+    array_set_rc_helper: Label,
+    deep_drop_plans: FxHashMap<emela_core::TypeId, super::DeepDropPlan>,
+    deep_drop_labels: FxHashMap<emela_core::TypeId, Label>,
     int_to_str_helper: Label,
     uint_to_str_helper: Label,
     concat2_helper: Label,
@@ -115,7 +120,7 @@ pub(crate) fn emit_x86_64(
 
     for (id, f) in m.functions.iter() {
         if f.external.is_some() {
-            if f.name == "Std.Process.set_exit_code" {
+            if f.name == "Std.Process.set_exit_code" || f.name.starts_with(crate::ASM_RT_PREFIX) {
                 let lbl = e.buf.new_label();
                 e.fn_labels.insert(id, lbl);
                 continue;
@@ -142,18 +147,33 @@ pub(crate) fn emit_x86_64(
         e.fused_array_labels.insert(*cid, (lbl, fb.clone()));
     }
 
+    let deep_drop_plans = super::build_deep_drop_plans(m);
+    let needed_deep_types = super::collect_needed_deep_drop_types(m, &deep_drop_plans);
+    for &ty in &needed_deep_types {
+        let lbl = e.buf.new_label();
+        e.deep_drop_labels.insert(ty, lbl);
+    }
+    e.deep_drop_plans = deep_drop_plans;
+
     let entry_offset = e.buf.len();
     e.buf.bind(entry_label);
     e.emit_entry(run);
     e.emit_runtime_helpers();
+    e.emit_deep_drop_helpers(&needed_deep_types);
 
     for (id, f) in m.functions.iter() {
         let lbl = e.fn_labels[&id];
         e.buf.bind(lbl);
-        if f.external.is_some() && f.name == "Std.Process.set_exit_code" {
-            // Arg 0 is in `rdi`; jump directly to `_em_exit`.
-            e.buf.jmp(e.exit_helper);
-            continue;
+        if f.external.is_some() {
+            if f.name == "Std.Process.set_exit_code" {
+                // Arg 0 is in `rdi`; jump directly to `_em_exit`.
+                e.buf.jmp(e.exit_helper);
+                continue;
+            }
+            if let Some(rt_name) = f.name.strip_prefix(crate::ASM_RT_PREFIX) {
+                e.emit_asm_rt_intrinsic(rt_name);
+                continue;
+            }
         }
         e.emit_function(id, f, None);
         if let Some(fb) = fused_builders.get(&id) {
@@ -219,6 +239,9 @@ impl<'a> X86Emitter<'a> {
         let drop_list_helper = buf.new_label();
         let drop_list_block_helper = buf.new_label();
         let drop_list_of_list_helper = buf.new_label();
+        let drop_list_fn_helper = buf.new_label();
+        let drop_array_fn_helper = buf.new_label();
+        let array_set_rc_helper = buf.new_label();
         let int_to_str_helper = buf.new_label();
         let uint_to_str_helper = buf.new_label();
         let concat2_helper = buf.new_label();
@@ -254,6 +277,11 @@ impl<'a> X86Emitter<'a> {
             drop_list_helper,
             drop_list_block_helper,
             drop_list_of_list_helper,
+            drop_list_fn_helper,
+            drop_array_fn_helper,
+            array_set_rc_helper,
+            deep_drop_plans: FxHashMap::default(),
+            deep_drop_labels: FxHashMap::default(),
             int_to_str_helper,
             uint_to_str_helper,
             concat2_helper,
@@ -291,6 +319,92 @@ impl<'a> X86Emitter<'a> {
         let lbl = self.buf.add_rodata(bits.to_le_bytes().to_vec());
         self.f64_lits.insert(bits, lbl);
         lbl
+    }
+
+    fn emit_asm_rt_intrinsic(&mut self, name: &str) {
+        match name {
+            "__asm_rt_float_to_bits" | "__asm_rt_ptr_to_string" => {
+                self.buf.mov_rr(Reg::Rax, Reg::Rdi);
+                self.buf.ret();
+            }
+            "__asm_rt_mem_load64" => {
+                self.buf.movsxd(Reg::Rsi, Reg::Rsi);
+                self.buf.add_rr(Reg::Rdi, Reg::Rsi);
+                self.buf.mov_rm_disp32(Reg::Rax, Reg::Rdi, 0);
+                self.buf.ret();
+            }
+            "__asm_rt_mem_store64" => {
+                self.buf.movsxd(Reg::Rsi, Reg::Rsi);
+                self.buf.add_rr(Reg::Rdi, Reg::Rsi);
+                self.buf.mov_mr_disp32(Reg::Rdi, 0, Reg::Rdx);
+                self.buf.ret();
+            }
+            "__asm_rt_mem_load8" => {
+                self.buf.movsxd(Reg::Rsi, Reg::Rsi);
+                self.buf.movzx_rm8_indexed(Reg::Rax, Reg::Rdi, Reg::Rsi);
+                self.buf.ret();
+            }
+            "__asm_rt_mem_store8" => {
+                self.buf.movsxd(Reg::Rsi, Reg::Rsi);
+                self.buf.mov_mr8_indexed(Reg::Rdi, Reg::Rsi, Reg::Rdx);
+                self.buf.ret();
+            }
+            "__asm_rt_alloc_string" => {
+                self.buf.push(Reg::Rbp);
+                self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+                self.buf.push(Reg::Rbx);
+                self.buf.sub_rsp_imm32(8); // rsp%16==0
+                self.buf.movsxd(Reg::Rbx, Reg::Rdi);
+                self.buf.lea_rm_disp32(Reg::Rdi, Reg::Rbx, 16);
+                self.buf.call(self.alloc_helper);
+                self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::Rbx);
+                self.buf.mov_rr(Reg::Rcx, Reg::Rbx);
+                self.buf.add_r_imm32(Reg::Rcx, 8);
+                self.buf.mov_imm32(Reg::Rdx, 0);
+                self.buf.mov_mr8_indexed(Reg::Rax, Reg::Rcx, Reg::Rdx);
+                self.buf.add_rsp_imm32(8);
+                self.buf.pop(Reg::Rbx);
+                self.buf.pop(Reg::Rbp);
+                self.buf.ret();
+            }
+            "__asm_rt_alloc_scratch" => {
+                let bump = self.buf.new_label();
+                self.buf.test_rr(true, Reg::R15, Reg::R15);
+                self.buf.jcc(Cond::E, bump);
+                self.buf.mov_rm_disp32(Reg::Rax, Reg::R15, 19 * 8);
+                self.buf.test_rr(true, Reg::Rax, Reg::Rax);
+                self.buf.jcc(Cond::E, bump);
+                self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rax, 0);
+                self.buf.mov_mr_disp32(Reg::R15, 19 * 8, Reg::Rcx);
+                self.buf.ret();
+                self.buf.bind(bump);
+                self.buf.push(Reg::Rbp);
+                self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+                self.buf.mov_imm32(Reg::Rdi, 2056);
+                self.buf.call(self.alloc_helper);
+                self.buf.mov_imm32(Reg::Rcx, 1);
+                self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::Rcx);
+                self.buf.add_r_imm32(Reg::Rax, 8);
+                self.buf.pop(Reg::Rbp);
+                self.buf.ret();
+            }
+            "__asm_rt_free_scratch" => {
+                let done = self.buf.new_label();
+                self.buf.test_rr(true, Reg::R15, Reg::R15);
+                self.buf.jcc(Cond::E, done);
+                self.buf.mov_rm_disp32(Reg::Rcx, Reg::R15, 19 * 8);
+                self.buf.mov_mr_disp32(Reg::Rdi, 0, Reg::Rcx);
+                self.buf.mov_mr_disp32(Reg::R15, 19 * 8, Reg::Rdi);
+                self.buf.bind(done);
+                self.buf.ret();
+            }
+            _ => {
+                self.errors.push(AsmError::new(
+                    AsmErrorKind::Internal,
+                    format!("unknown internal asm runtime intrinsic `{name}`"),
+                ));
+            }
+        }
     }
 
     fn emit_win_iat_call(&mut self, slot: usize) {
@@ -1159,6 +1273,177 @@ impl<'a> X86Emitter<'a> {
         self.buf.bind(dll_done);
         self.buf.ret();
 
+        // _em_drop_list_fn(rdi = list_ptr, rsi = elem_drop_fn_ptr) — iterative O(1) stack!
+        self.buf.bind(self.drop_list_fn_helper);
+        let dlf_done = self.buf.new_label();
+        let dlf_lp = self.buf.new_label();
+        let dlf_dec = self.buf.new_label();
+        let dlf_ret = self.buf.new_label();
+        let dlf_next_only = self.buf.new_label();
+        self.buf.test_rr(true, Reg::Rdi, Reg::Rdi);
+        self.buf.jcc(Cond::E, dlf_done);
+        self.buf.push(Reg::Rbp);
+        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+        self.buf.push(Reg::Rbx);
+        self.buf.push(Reg::R12);
+        self.buf.push(Reg::R13);
+        self.buf.sub_rsp_imm32(8); // 3 regs(24) + 8 = 32 -> rsp%16==0
+        self.buf.mov_rr(Reg::Rbx, Reg::Rdi); // cur
+        self.buf.mov_rr(Reg::R12, Reg::Rsi); // elem_drop_fn_ptr
+        self.buf.bind(dlf_lp);
+        self.buf.test_rr(true, Reg::Rbx, Reg::Rbx);
+        self.buf.jcc(Cond::E, dlf_ret);
+        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbx, -8); // rc
+        self.buf.test_rr(true, Reg::Rcx, Reg::Rcx);
+        self.buf.jcc(Cond::Le, dlf_ret);
+        self.buf.cmp_r_imm32(true, Reg::Rcx, 1);
+        self.buf.jcc(Cond::Ne, dlf_dec);
+        self.buf.mov_rm_disp32(Reg::Rdi, Reg::Rbx, 0); // head
+        self.buf.mov_rm_disp32(Reg::R13, Reg::Rbx, 8); // tail
+        self.buf.call_r(Reg::R12);
+        self.buf.test_rr(true, Reg::R15, Reg::R15);
+        self.buf.jcc(Cond::E, dlf_next_only);
+        self.buf.mov_rm_disp32(Reg::Rcx, Reg::R15, 8);
+        self.buf.mov_mr_disp32(Reg::Rbx, 0, Reg::Rcx);
+        self.buf.mov_mr_disp32(Reg::R15, 8, Reg::Rbx);
+        self.buf.bind(dlf_next_only);
+        self.buf.mov_rr(Reg::Rbx, Reg::R13);
+        self.buf.jmp(dlf_lp);
+        self.buf.bind(dlf_dec);
+        self.buf.sub_r_imm32(Reg::Rcx, 1);
+        self.buf.mov_mr_disp32(Reg::Rbx, -8, Reg::Rcx);
+        self.buf.bind(dlf_ret);
+        self.buf.add_rsp_imm32(8);
+        self.buf.pop(Reg::R13);
+        self.buf.pop(Reg::R12);
+        self.buf.pop(Reg::Rbx);
+        self.buf.pop(Reg::Rbp);
+        self.buf.bind(dlf_done);
+        self.buf.ret();
+
+        // _em_drop_array_fn(rdi = arr_ptr, rsi = elem_drop_fn_ptr)
+        self.buf.bind(self.drop_array_fn_helper);
+        let daf_done = self.buf.new_label();
+        let daf_dec = self.buf.new_label();
+        let daf_lp = self.buf.new_label();
+        let daf_lp_done = self.buf.new_label();
+        self.buf.test_rr(true, Reg::Rdi, Reg::Rdi);
+        self.buf.jcc(Cond::E, daf_done);
+        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rdi, -8);
+        self.buf.test_rr(true, Reg::Rcx, Reg::Rcx);
+        self.buf.jcc(Cond::Le, daf_done);
+        self.buf.cmp_r_imm32(true, Reg::Rcx, 1);
+        self.buf.jcc(Cond::Ne, daf_dec);
+        self.buf.push(Reg::Rbp);
+        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+        self.buf.push(Reg::Rbx);
+        self.buf.push(Reg::R12);
+        self.buf.push(Reg::R13);
+        self.buf.sub_rsp_imm32(24); // [rbp-32] = idx, rsp%16==0
+        self.buf.mov_rr(Reg::Rbx, Reg::Rdi); // arr
+        self.buf.mov_rr(Reg::R12, Reg::Rsi); // elem_drop_fn
+        self.buf.mov_rm_disp32(Reg::R13, Reg::Rbx, 0); // len
+        self.buf.mov_imm32(Reg::Rax, 1);
+        self.buf.mov_mr_disp32(Reg::Rbp, -32, Reg::Rax); // idx = 1
+        self.buf.bind(daf_lp);
+        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbp, -32);
+        self.buf.cmp_rr(Reg::Rcx, Reg::R13);
+        self.buf.jcc(Cond::G, daf_lp_done);
+        self.buf.mov_rm_indexed8(Reg::Rdi, Reg::Rbx, Reg::Rcx);
+        self.buf.call_r(Reg::R12);
+        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbp, -32);
+        self.buf.add_r_imm32(Reg::Rcx, 1);
+        self.buf.mov_mr_disp32(Reg::Rbp, -32, Reg::Rcx);
+        self.buf.jmp(daf_lp);
+        self.buf.bind(daf_lp_done);
+        self.buf.mov_rr(Reg::Rax, Reg::Rbx);
+        self.buf.call(self.recycle_array_helper);
+        self.buf.add_rsp_imm32(24);
+        self.buf.pop(Reg::R13);
+        self.buf.pop(Reg::R12);
+        self.buf.pop(Reg::Rbx);
+        self.buf.pop(Reg::Rbp);
+        self.buf.ret();
+        self.buf.bind(daf_dec);
+        self.buf.sub_r_imm32(Reg::Rcx, 1);
+        self.buf.mov_mr_disp32(Reg::Rdi, -8, Reg::Rcx);
+        self.buf.bind(daf_done);
+        self.buf.ret();
+
+        // _em_array_set_rc(rdi = arr, rsi = i32 idx, rdx = val, rcx = elem_drop_fn) -> rax = Array[T]
+        self.buf.bind(self.array_set_rc_helper);
+        self.buf.movsxd(Reg::Rsi, Reg::Rsi);
+        self.buf.mov_rm_disp32(Reg::R8, Reg::Rdi, 0); // len
+        self.buf.cmp_rr(Reg::Rsi, Reg::R8);
+        self.buf.jcc(Cond::Ae, self.defect_array_bounds);
+        // Dup `val` (rdx) first (preserves rdi, rsi, rdx, rcx!).
+        self.emit_rc_dup_reg_preserve_rcx(Reg::Rdx);
+        self.buf.push(Reg::Rbp);
+        self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+        self.buf.push(Reg::Rbx);
+        self.buf.push(Reg::R12);
+        self.buf.push(Reg::R13);
+        self.buf.sub_rsp_imm32(24); // [rbp-32] = elem_drop_fn / len, rsp%16==0
+        self.buf.mov_rr(Reg::Rbx, Reg::Rdi); // arr
+        self.buf.mov_rr(Reg::R12, Reg::Rsi);
+        self.buf.add_r_imm32(Reg::R12, 1); // word_idx = idx + 1
+        self.buf.mov_rr(Reg::R13, Reg::Rdx); // val
+        self.buf.mov_mr_disp32(Reg::Rbp, -32, Reg::Rcx); // elem_drop_fn
+        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rbx, -8); // arr.rc
+        let asr_cow = self.buf.new_label();
+        self.buf.cmp_r_imm32(true, Reg::Rcx, 1);
+        self.buf.jcc(Cond::Ne, asr_cow);
+        // Unique (rc == 1): in-place update + drop old element!
+        self.buf.mov_rm_indexed8(Reg::Rdi, Reg::Rbx, Reg::R12); // old elem
+        self.buf.mov_mr_indexed8(Reg::Rbx, Reg::R12, Reg::R13); // arr[idx+1] = val
+        self.buf.mov_rm_disp32(Reg::Rax, Reg::Rbp, -32);
+        self.buf.call_r(Reg::Rax);
+        self.buf.mov_rr(Reg::Rax, Reg::Rbx);
+        self.buf.add_rsp_imm32(24);
+        self.buf.pop(Reg::R13);
+        self.buf.pop(Reg::R12);
+        self.buf.pop(Reg::Rbx);
+        self.buf.pop(Reg::Rbp);
+        self.buf.ret();
+        // Shared (rc != 1): dec arr.rc (if > 0), allocate copy, dup all elements except word_idx!
+        self.buf.bind(asr_cow);
+        let asr_dec_skip = self.buf.new_label();
+        self.buf.test_rr(true, Reg::Rcx, Reg::Rcx);
+        self.buf.jcc(Cond::Le, asr_dec_skip);
+        self.buf.sub_r_imm32(Reg::Rcx, 1);
+        self.buf.mov_mr_disp32(Reg::Rbx, -8, Reg::Rcx);
+        self.buf.bind(asr_dec_skip);
+        self.buf.mov_rm_disp32(Reg::Rdi, Reg::Rbx, 0); // len
+        self.buf.mov_mr_disp32(Reg::Rbp, -32, Reg::Rdi);
+        self.buf.call(self.alloc_array_helper); // rax = new_arr
+        self.buf.mov_rm_disp32(Reg::R8, Reg::Rbp, -32); // len
+        self.buf.mov_imm32(Reg::R9, 1); // j = 1
+        let asr_cp = self.buf.new_label();
+        let asr_cp_done = self.buf.new_label();
+        let asr_store_new = self.buf.new_label();
+        let asr_next = self.buf.new_label();
+        self.buf.bind(asr_cp);
+        self.buf.cmp_rr(Reg::R9, Reg::R8);
+        self.buf.jcc(Cond::G, asr_cp_done);
+        self.buf.cmp_rr(Reg::R9, Reg::R12);
+        self.buf.jcc(Cond::E, asr_store_new);
+        self.buf.mov_rm_indexed8(Reg::Rdx, Reg::Rbx, Reg::R9);
+        self.emit_rc_dup_reg(Reg::Rdx);
+        self.buf.mov_mr_indexed8(Reg::Rax, Reg::R9, Reg::Rdx);
+        self.buf.jmp(asr_next);
+        self.buf.bind(asr_store_new);
+        self.buf.mov_mr_indexed8(Reg::Rax, Reg::R9, Reg::R13);
+        self.buf.bind(asr_next);
+        self.buf.add_r_imm32(Reg::R9, 1);
+        self.buf.jmp(asr_cp);
+        self.buf.bind(asr_cp_done);
+        self.buf.add_rsp_imm32(24);
+        self.buf.pop(Reg::R13);
+        self.buf.pop(Reg::R12);
+        self.buf.pop(Reg::Rbx);
+        self.buf.pop(Reg::Rbp);
+        self.buf.ret();
+
         // _em_array_from_list(rdi = List[A]) -> rax = Array[A] ([u64 len, elem_0..])
         self.buf.bind(self.array_from_list_helper);
         self.buf.push(Reg::Rbp);
@@ -1480,6 +1765,200 @@ impl<'a> X86Emitter<'a> {
         self.buf.ret();
     }
 
+    fn emit_drop_field_action_from_reg(
+        &mut self,
+        base_reg: Reg,
+        off: u32,
+        action: super::DropFieldAction,
+    ) {
+        match action {
+            super::DropFieldAction::List(super::ListDropMode::Plain) => {
+                self.buf.mov_rm_disp32(Reg::Rax, base_reg, off as i32);
+                self.buf.call(self.drop_list_helper);
+            }
+            super::DropFieldAction::List(super::ListDropMode::BlockElem(c)) => {
+                self.buf.mov_rm_disp32(Reg::Rax, base_reg, off as i32);
+                self.buf.mov_imm32(Reg::R11, c as u32);
+                self.buf.call(self.drop_list_block_helper);
+            }
+            super::DropFieldAction::List(super::ListDropMode::ListOfList(None)) => {
+                self.buf.mov_rm_disp32(Reg::Rax, base_reg, off as i32);
+                self.buf.mov_imm64(Reg::R11, u64::MAX);
+                self.buf.call(self.drop_list_of_list_helper);
+            }
+            super::DropFieldAction::List(super::ListDropMode::ListOfList(Some(c))) => {
+                self.buf.mov_rm_disp32(Reg::Rax, base_reg, off as i32);
+                self.buf.mov_imm32(Reg::R11, c as u32);
+                self.buf.call(self.drop_list_of_list_helper);
+            }
+            super::DropFieldAction::List(super::ListDropMode::DeepElem(elem_ty)) => {
+                let drop_lbl = self.deep_drop_labels[&elem_ty];
+                self.buf.mov_rm_disp32(Reg::Rdi, base_reg, off as i32);
+                self.buf.lea_rip_label(Reg::Rsi, drop_lbl);
+                self.buf.call(self.drop_list_fn_helper);
+            }
+            super::DropFieldAction::DeepType(child_ty) => {
+                let drop_lbl = self.deep_drop_labels[&child_ty];
+                self.buf.mov_rm_disp32(Reg::Rdi, base_reg, off as i32);
+                self.buf.call(drop_lbl);
+            }
+            super::DropFieldAction::Array(Some(elem_ty)) => {
+                let drop_lbl = self.deep_drop_labels[&elem_ty];
+                self.buf.mov_rm_disp32(Reg::Rdi, base_reg, off as i32);
+                self.buf.lea_rip_label(Reg::Rsi, drop_lbl);
+                self.buf.call(self.drop_array_fn_helper);
+            }
+            super::DropFieldAction::Array(None) => {
+                let f_skip = self.buf.new_label();
+                let f_dec = self.buf.new_label();
+                self.buf.mov_rm_disp32(Reg::Rax, base_reg, off as i32);
+                self.buf.test_rr(true, Reg::Rax, Reg::Rax);
+                self.buf.jcc(Cond::E, f_skip);
+                self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rax, -8);
+                self.buf.test_rr(true, Reg::Rcx, Reg::Rcx);
+                self.buf.jcc(Cond::Le, f_skip);
+                self.buf.cmp_r_imm32(true, Reg::Rcx, 1);
+                self.buf.jcc(Cond::Ne, f_dec);
+                self.buf.call(self.recycle_array_helper);
+                self.buf.jmp(f_skip);
+                self.buf.bind(f_dec);
+                self.buf.sub_r_imm32(Reg::Rcx, 1);
+                self.buf.mov_mr_disp32(Reg::Rax, -8, Reg::Rcx);
+                self.buf.bind(f_skip);
+            }
+            super::DropFieldAction::Block(c) => {
+                let f_skip = self.buf.new_label();
+                let f_dec = self.buf.new_label();
+                self.buf.mov_rm_disp32(Reg::Rax, base_reg, off as i32);
+                self.buf.test_rr(true, Reg::Rax, Reg::Rax);
+                self.buf.jcc(Cond::E, f_skip);
+                self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rax, -8);
+                self.buf.test_rr(true, Reg::Rcx, Reg::Rcx);
+                self.buf.jcc(Cond::Le, f_skip);
+                self.buf.cmp_r_imm32(true, Reg::Rcx, 1);
+                self.buf.jcc(Cond::Ne, f_dec);
+                self.buf.test_rr(true, Reg::R15, Reg::R15);
+                self.buf.jcc(Cond::E, f_skip);
+                self.buf.mov_rm_disp32(Reg::Rcx, Reg::R15, (c * 8) as i32);
+                self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::Rcx);
+                self.buf.mov_mr_disp32(Reg::R15, (c * 8) as i32, Reg::Rax);
+                self.buf.jmp(f_skip);
+                self.buf.bind(f_dec);
+                self.buf.sub_r_imm32(Reg::Rcx, 1);
+                self.buf.mov_mr_disp32(Reg::Rax, -8, Reg::Rcx);
+                self.buf.bind(f_skip);
+            }
+        }
+    }
+
+    fn emit_deep_drop_helpers(&mut self, needed: &[emela_core::TypeId]) {
+        for &ty in needed {
+            let lbl = self.deep_drop_labels[&ty];
+            let plan = self.deep_drop_plans[&ty].clone();
+            self.buf.bind(lbl);
+            let fast_ret = self.buf.new_label();
+            let dec_only = self.buf.new_label();
+            let recycle = self.buf.new_label();
+            let pop_ret = self.buf.new_label();
+            self.buf.test_rr(true, Reg::Rdi, Reg::Rdi);
+            self.buf.jcc(Cond::E, fast_ret);
+            self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rdi, -8);
+            self.buf.test_rr(true, Reg::Rcx, Reg::Rcx);
+            self.buf.jcc(Cond::Le, fast_ret);
+            self.buf.cmp_r_imm32(true, Reg::Rcx, 1);
+            self.buf.jcc(Cond::Ne, dec_only);
+
+            self.buf.push(Reg::Rbp);
+            self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
+            self.buf.push(Reg::Rbx);
+            self.buf.sub_rsp_imm32(8); // 1 reg(8) + 8 = 16 -> rsp%16==0
+            self.buf.mov_rr(Reg::Rbx, Reg::Rdi);
+
+            let non_empty: Vec<(usize, Vec<(u32, super::DropFieldAction)>)> = plan
+                .variants
+                .iter()
+                .enumerate()
+                .filter(|(_, fs)| !fs.is_empty())
+                .map(|(i, fs)| (i, fs.clone()))
+                .collect();
+
+            // Emit variant fields with O(1)-stack tail-jump when last RC field is self-recursive.
+            let emit_variant_fields = |this: &mut Self,
+                                       fs: &[(u32, super::DropFieldAction)],
+                                       recycle_lbl: Label,
+                                       tail_lbl: Label| {
+                if let Some(&(tail_off, super::DropFieldAction::DeepType(t))) = fs.last()
+                    && t == ty
+                {
+                    for &(off, act) in &fs[..fs.len() - 1] {
+                        this.emit_drop_field_action_from_reg(Reg::Rbx, off, act);
+                    }
+                    this.buf.mov_rm_disp32(Reg::Rdi, Reg::Rbx, tail_off as i32);
+                    let skip_push = this.buf.new_label();
+                    this.buf.test_rr(true, Reg::R15, Reg::R15);
+                    this.buf.jcc(Cond::E, skip_push);
+                    this.buf
+                        .mov_rm_disp32(Reg::Rcx, Reg::R15, (plan.class * 8) as i32);
+                    this.buf.mov_mr_disp32(Reg::Rbx, 0, Reg::Rcx);
+                    this.buf
+                        .mov_mr_disp32(Reg::R15, (plan.class * 8) as i32, Reg::Rbx);
+                    this.buf.bind(skip_push);
+                    this.buf.add_rsp_imm32(8);
+                    this.buf.pop(Reg::Rbx);
+                    this.buf.pop(Reg::Rbp);
+                    this.buf.jmp(tail_lbl);
+                } else {
+                    for &(off, act) in fs {
+                        this.emit_drop_field_action_from_reg(Reg::Rbx, off, act);
+                    }
+                    this.buf.jmp(recycle_lbl);
+                }
+            };
+
+            if plan.is_enum && plan.variants.len() > 1 {
+                if !non_empty.is_empty() {
+                    self.buf.mov_rm_disp32(Reg::Rax, Reg::Rbx, 0); // tag
+                    let var_lbls: Vec<(Label, Vec<(u32, super::DropFieldAction)>)> = non_empty
+                        .into_iter()
+                        .map(|(v_idx, fs)| {
+                            let vl = self.buf.new_label();
+                            self.buf.cmp_r_imm32(true, Reg::Rax, v_idx as i32);
+                            self.buf.jcc(Cond::E, vl);
+                            (vl, fs)
+                        })
+                        .collect();
+                    self.buf.jmp(recycle);
+                    for (vl, fs) in var_lbls {
+                        self.buf.bind(vl);
+                        emit_variant_fields(self, &fs, recycle, lbl);
+                    }
+                }
+            } else if let Some((_, fs)) = non_empty.first() {
+                emit_variant_fields(self, fs, recycle, lbl);
+            }
+
+            self.buf.bind(recycle);
+            self.buf.test_rr(true, Reg::R15, Reg::R15);
+            self.buf.jcc(Cond::E, pop_ret);
+            self.buf
+                .mov_rm_disp32(Reg::Rcx, Reg::R15, (plan.class * 8) as i32);
+            self.buf.mov_mr_disp32(Reg::Rbx, 0, Reg::Rcx);
+            self.buf
+                .mov_mr_disp32(Reg::R15, (plan.class * 8) as i32, Reg::Rbx);
+            self.buf.bind(pop_ret);
+            self.buf.add_rsp_imm32(8);
+            self.buf.pop(Reg::Rbx);
+            self.buf.pop(Reg::Rbp);
+            self.buf.ret();
+
+            self.buf.bind(dec_only);
+            self.buf.sub_r_imm32(Reg::Rcx, 1);
+            self.buf.mov_mr_disp32(Reg::Rdi, -8, Reg::Rcx);
+            self.buf.bind(fast_ret);
+            self.buf.ret();
+        }
+    }
+
     fn is_array_var(&self, f: &Function, v: VarId) -> bool {
         matches!(self.m.core.ty(f.vars[v].ty), emela_core::Type::Array(_))
     }
@@ -1503,11 +1982,7 @@ impl<'a> X86Emitter<'a> {
         matches!(op, Operand::Var(v) if self.is_rc_tracked_var(f, *v))
     }
 
-    fn emit_rc_dup(&mut self, f: &Function, ctx: &FnCtx, v: VarId) {
-        if !self.is_rc_tracked_var(f, v) {
-            return;
-        }
-        let r = self.gpr_operand(ctx, &Operand::Var(v), Reg::Rax);
+    fn emit_rc_dup_reg(&mut self, r: Reg) {
         let tmp = if r == Reg::Rcx { Reg::Rdx } else { Reg::Rcx };
         let skip = self.buf.new_label();
         self.buf.test_rr(true, r, r);
@@ -1520,27 +1995,68 @@ impl<'a> X86Emitter<'a> {
         self.buf.bind(skip);
     }
 
+    fn emit_rc_dup_reg_preserve_rcx(&mut self, r: Reg) {
+        let tmp = if r == Reg::R11 { Reg::R10 } else { Reg::R11 };
+        let skip = self.buf.new_label();
+        self.buf.test_rr(true, r, r);
+        self.buf.jcc(Cond::E, skip);
+        self.buf.mov_rm_disp32(tmp, r, -8);
+        self.buf.test_rr(true, tmp, tmp);
+        self.buf.jcc(Cond::Le, skip);
+        self.buf.add_r_imm32(tmp, 1);
+        self.buf.mov_mr_disp32(r, -8, tmp);
+        self.buf.bind(skip);
+    }
+
+    fn emit_rc_dup(&mut self, f: &Function, ctx: &FnCtx, v: VarId) {
+        if !self.is_rc_tracked_var(f, v) {
+            return;
+        }
+        let r = self.gpr_operand(ctx, &Operand::Var(v), Reg::Rax);
+        self.emit_rc_dup_reg(r);
+    }
+
     fn emit_rc_drop(&mut self, f: &Function, ctx: &FnCtx, v: VarId) {
         if self.is_list_var(f, v) {
-            self.load_var(ctx, v, Reg::Rax);
-            match super::list_drop_mode(&self.m.core, f.vars[v].ty) {
-                super::ListDropMode::Plain => self.buf.call(self.drop_list_helper),
+            match super::list_drop_mode(&self.m.core, &self.deep_drop_plans, f.vars[v].ty) {
+                super::ListDropMode::Plain => {
+                    self.load_var(ctx, v, Reg::Rax);
+                    self.buf.call(self.drop_list_helper);
+                }
                 super::ListDropMode::BlockElem(class) => {
+                    self.load_var(ctx, v, Reg::Rax);
                     self.buf.mov_imm32(Reg::R11, class as u32);
                     self.buf.call(self.drop_list_block_helper);
                 }
                 super::ListDropMode::ListOfList(None) => {
+                    self.load_var(ctx, v, Reg::Rax);
                     self.buf.mov_imm64(Reg::R11, u64::MAX);
                     self.buf.call(self.drop_list_of_list_helper);
                 }
                 super::ListDropMode::ListOfList(Some(class)) => {
+                    self.load_var(ctx, v, Reg::Rax);
                     self.buf.mov_imm32(Reg::R11, class as u32);
                     self.buf.call(self.drop_list_of_list_helper);
+                }
+                super::ListDropMode::DeepElem(elem_ty) => {
+                    let drop_lbl = self.deep_drop_labels[&elem_ty];
+                    self.load_var(ctx, v, Reg::Rdi);
+                    self.buf.lea_rip_label(Reg::Rsi, drop_lbl);
+                    self.buf.call(self.drop_list_fn_helper);
                 }
             }
             return;
         }
         if self.is_array_var(f, v) {
+            if let Some(elem_ty) =
+                super::array_deep_elem(&self.m.core, &self.deep_drop_plans, f.vars[v].ty)
+            {
+                let drop_lbl = self.deep_drop_labels[&elem_ty];
+                self.load_var(ctx, v, Reg::Rdi);
+                self.buf.lea_rip_label(Reg::Rsi, drop_lbl);
+                self.buf.call(self.drop_array_fn_helper);
+                return;
+            }
             let r = self.gpr_operand(ctx, &Operand::Var(v), Reg::Rax);
             let tmp = if r == Reg::Rcx { Reg::Rdx } else { Reg::Rcx };
             let skip = self.buf.new_label();
@@ -1566,7 +2082,15 @@ impl<'a> X86Emitter<'a> {
         let Some(class) = super::rc_block_size_class(&self.m.core, f.vars[v].ty) else {
             return;
         };
-        let shallow_fields = super::shallow_rc_fields(&self.m.core, f.vars[v].ty);
+        let shallow_fields =
+            super::shallow_rc_fields(&self.m.core, &self.deep_drop_plans, f.vars[v].ty);
+        if shallow_fields.is_none()
+            && let Some(&drop_lbl) = self.deep_drop_labels.get(&f.vars[v].ty)
+        {
+            self.load_var(ctx, v, Reg::Rdi);
+            self.buf.call(drop_lbl);
+            return;
+        }
         let r = self.gpr_operand(ctx, &Operand::Var(v), Reg::Rax);
         let tmp = if r == Reg::Rcx { Reg::Rdx } else { Reg::Rcx };
         let skip = self.buf.new_label();
@@ -1625,6 +2149,9 @@ impl<'a> X86Emitter<'a> {
                 super::ShallowDropField::List(super::ListDropMode::ListOfList(Some(c))) => {
                     self.buf.mov_imm32(Reg::R11, c as u32);
                     self.buf.call(self.drop_list_of_list_helper);
+                }
+                super::ShallowDropField::List(super::ListDropMode::DeepElem(_)) => {
+                    unreachable!("DeepElem lists are handled via deep_drop_plans, never shallow")
                 }
                 super::ShallowDropField::Array => {
                     let f_skip = self.buf.new_label();
@@ -2471,7 +2998,7 @@ impl<'a> X86Emitter<'a> {
         if let Some(fb) = &fused_builder {
             coalesced.retain(|_, &mut lv| lv != fb.iv);
         }
-        let is_leaf = !super::fn_has_calls(f, body);
+        let is_leaf = !super::fn_has_calls(&self.m.core, &self.deep_drop_plans, f, body);
 
         // Assign straight-line call-free local integer temporaries to caller-saved scratch regs:
         // - Non-leaf functions use `[R8, R9, R10]` (reused across disjoint `If`/`Switch` arms).
@@ -4202,17 +4729,37 @@ impl<'a> X86Emitter<'a> {
                         self.store_var(ctx, d, Reg::Rax);
                     } else {
                         // Heap enum/record object: [u64 tag, field_0, field_1, ...]
-                        let shallow = super::shallow_rc_fields(&self.m.core, f.vars[d].ty);
+                        let shallow = super::shallow_rc_fields(
+                            &self.m.core,
+                            &self.deep_drop_plans,
+                            f.vars[d].ty,
+                        );
+                        let has_deep = self.deep_drop_plans.contains_key(&f.vars[d].ty);
                         if let Some(old_v) = reuse_var {
                             // Perceus static constructor reuse (`LirRules::reuse`)!
                             debug_assert_eq!(f.vars[old_v].ty, f.vars[d].ty);
                             self.load_var(ctx, old_v, Reg::Rax);
-                            if let Some(old_fields) =
-                                super::shallow_rc_fields(&self.m.core, f.vars[old_v].ty)
-                                && !old_fields.is_empty()
+                            if let Some(old_fields) = super::shallow_rc_fields(
+                                &self.m.core,
+                                &self.deep_drop_plans,
+                                f.vars[old_v].ty,
+                            ) && !old_fields.is_empty()
                             {
                                 self.buf.push(Reg::Rax);
                                 self.emit_drop_shallow_fields_on_stack(&old_fields);
+                                self.buf.pop(Reg::Rax);
+                            } else if let Some(plan) = self.deep_drop_plans.get(&f.vars[old_v].ty)
+                                && let Some(v_fields) = plan.variants.get(ctor.variant)
+                                && !v_fields.is_empty()
+                            {
+                                let v_fields = v_fields.clone();
+                                self.buf.push(Reg::Rax);
+                                self.buf.sub_rsp_imm32(8); // keep rsp%16==0 for deep drop calls
+                                for (off, act) in v_fields {
+                                    self.buf.mov_rm_disp32(Reg::Rax, Reg::Rsp, 8);
+                                    self.emit_drop_field_action_from_reg(Reg::Rax, off, act);
+                                }
+                                self.buf.add_rsp_imm32(8);
                                 self.buf.pop(Reg::Rax);
                             }
                         } else if let Some(class) =
@@ -4226,7 +4773,7 @@ impl<'a> X86Emitter<'a> {
                         self.store_var(ctx, d, Reg::Rax);
                         self.buf.mov_imm64(Reg::Rcx, ctor.variant as u64);
                         self.buf.mov_mr_disp32(Reg::Rax, 0, Reg::Rcx);
-                        let pin_fields = shallow.is_none();
+                        let pin_fields = shallow.is_none() && !has_deep;
                         for (i, arg) in args.iter().enumerate() {
                             if pin_fields && self.is_rc_tracked_operand(f, arg) {
                                 self.load_operand(ctx, arg, Reg::Rax);
@@ -4286,8 +4833,13 @@ impl<'a> X86Emitter<'a> {
                             self.emit_inline_alloc(bytes);
                         }
                         self.store_var(ctx, d, Reg::Rax);
-                        let pin_fields =
-                            super::shallow_rc_fields(&self.m.core, f.vars[d].ty).is_none();
+                        let pin_fields = super::shallow_rc_fields(
+                            &self.m.core,
+                            &self.deep_drop_plans,
+                            f.vars[d].ty,
+                        )
+                        .is_none()
+                            && !self.deep_drop_plans.contains_key(&f.vars[d].ty);
                         for (i, elem) in elems.iter().enumerate() {
                             self.load_operand(ctx, elem, Reg::Rax);
                             if pin_fields && self.is_rc_tracked_operand(f, elem) {
@@ -4322,7 +4874,15 @@ impl<'a> X86Emitter<'a> {
                         self.buf.sub_rr_sized(false, Reg::Rcx, iv_r);
                         let arr_r = self.gpr_operand(ctx, &Operand::Var(fb.acc), Reg::R11);
                         self.load_operand(ctx, &elems[0], Reg::Rax);
-                        if self.is_rc_tracked_operand(f, &elems[0]) {
+                        if !matches!(
+                            super::list_drop_mode(
+                                &self.m.core,
+                                &self.deep_drop_plans,
+                                f.vars[d].ty
+                            ),
+                            super::ListDropMode::DeepElem(_)
+                        ) && self.is_rc_tracked_operand(f, &elems[0])
+                        {
                             self.emit_pin_rc_shared_reg(Reg::Rax);
                         }
                         self.buf.mov_mr_indexed8(arr_r, Reg::Rcx, Reg::Rax);
@@ -4337,7 +4897,7 @@ impl<'a> X86Emitter<'a> {
                     }
                     self.store_var(ctx, d, Reg::Rax);
                     let pin_elems = matches!(
-                        super::list_drop_mode(&self.m.core, f.vars[d].ty),
+                        super::list_drop_mode(&self.m.core, &self.deep_drop_plans, f.vars[d].ty),
                         super::ListDropMode::Plain
                     );
                     for elem in elems.iter().rev() {
@@ -5103,7 +5663,22 @@ impl<'a> X86Emitter<'a> {
                 self.load_operand(ctx, &args[0], Reg::Rdi);
                 self.buf.call(self.array_from_list_helper);
                 if let Some(d) = dst {
-                    if let emela_core::Type::Array(inner) = self.m.core.ty(f.vars[d].ty)
+                    if super::array_deep_elem(&self.m.core, &self.deep_drop_plans, f.vars[d].ty)
+                        .is_some()
+                    {
+                        self.buf.mov_rm_disp32(Reg::R11, Reg::Rax, 0); // len
+                        self.buf.mov_imm32(Reg::Rdx, 1);
+                        let dup_lp = self.buf.new_label();
+                        let dup_done = self.buf.new_label();
+                        self.buf.bind(dup_lp);
+                        self.buf.cmp_rr(Reg::Rdx, Reg::R11);
+                        self.buf.jcc(Cond::G, dup_done);
+                        self.buf.mov_rm_indexed8(Reg::Rsi, Reg::Rax, Reg::Rdx);
+                        self.emit_rc_dup_reg(Reg::Rsi);
+                        self.buf.add_r_imm32(Reg::Rdx, 1);
+                        self.buf.jmp(dup_lp);
+                        self.buf.bind(dup_done);
+                    } else if let emela_core::Type::Array(inner) = self.m.core.ty(f.vars[d].ty)
                         && self.is_rc_tracked_type(*inner)
                     {
                         // Uses R11 (len), Rdx (idx), Rsi (elem), Rcx (scratch) — never touches R8..R10!
@@ -5127,6 +5702,22 @@ impl<'a> X86Emitter<'a> {
                 self.load_operand(ctx, &args[0], Reg::Rdi);
                 self.buf.call(self.array_to_list_helper);
                 if let Some(d) = dst {
+                    if matches!(
+                        super::list_drop_mode(&self.m.core, &self.deep_drop_plans, f.vars[d].ty),
+                        super::ListDropMode::DeepElem(_)
+                    ) {
+                        self.buf.mov_rr(Reg::R11, Reg::Rax);
+                        let dl_lp = self.buf.new_label();
+                        let dl_done = self.buf.new_label();
+                        self.buf.bind(dl_lp);
+                        self.buf.test_rr(true, Reg::R11, Reg::R11);
+                        self.buf.jcc(Cond::E, dl_done);
+                        self.buf.mov_rm_disp32(Reg::Rsi, Reg::R11, 0);
+                        self.emit_rc_dup_reg(Reg::Rsi);
+                        self.buf.mov_rm_disp32(Reg::R11, Reg::R11, 8);
+                        self.buf.jmp(dl_lp);
+                        self.buf.bind(dl_done);
+                    }
                     self.store_var(ctx, d, Reg::Rax);
                 }
             }
@@ -5142,6 +5733,22 @@ impl<'a> X86Emitter<'a> {
                 self.load_operand(ctx, &args[1], Reg::Rsi);
                 self.buf.call(self.array_get_helper);
                 if let Some(d) = dst {
+                    if let Operand::Var(arr_v) = &args[0]
+                        && super::array_deep_elem(
+                            &self.m.core,
+                            &self.deep_drop_plans,
+                            f.vars[*arr_v].ty,
+                        )
+                        .is_some()
+                    {
+                        let ag_none = self.buf.new_label();
+                        self.buf.mov_rm_disp32(Reg::Rcx, Reg::Rax, 0);
+                        self.buf.test_rr(true, Reg::Rcx, Reg::Rcx);
+                        self.buf.jcc(Cond::Ne, ag_none);
+                        self.buf.mov_rm_disp32(Reg::Rsi, Reg::Rax, 8);
+                        self.emit_rc_dup_reg(Reg::Rsi);
+                        self.buf.bind(ag_none);
+                    }
                     self.store_var(ctx, d, Reg::Rax);
                 }
             }
@@ -5167,6 +5774,15 @@ impl<'a> X86Emitter<'a> {
                     } else {
                         let out = Self::gpr_dst(ctx, dst, Reg::Rax);
                         self.buf.mov_rm_indexed8_disp8(out, arr, idx, 8);
+                        if super::array_deep_elem(
+                            &self.m.core,
+                            &self.deep_drop_plans,
+                            f.vars[*arr_v].ty,
+                        )
+                        .is_some()
+                        {
+                            self.emit_rc_dup_reg(out);
+                        }
                         self.finish_gpr_dst(ctx, dst, out);
                     }
                     return;
@@ -5197,6 +5813,16 @@ impl<'a> X86Emitter<'a> {
                     self.buf.bind(oob);
                     self.load_operand(ctx, &args[2], out);
                     self.buf.bind(done);
+                    if let Operand::Var(arr_v) = &args[0]
+                        && super::array_deep_elem(
+                            &self.m.core,
+                            &self.deep_drop_plans,
+                            f.vars[*arr_v].ty,
+                        )
+                        .is_some()
+                    {
+                        self.emit_rc_dup_reg(out);
+                    }
                     self.finish_gpr_dst(ctx, dst, out);
                 }
             }
@@ -5219,6 +5845,16 @@ impl<'a> X86Emitter<'a> {
                 } else {
                     let out = Self::gpr_dst(ctx, dst, Reg::Rax);
                     self.buf.mov_rm_indexed8_disp8(out, arr, idx, 8);
+                    if let Operand::Var(arr_v) = &args[0]
+                        && super::array_deep_elem(
+                            &self.m.core,
+                            &self.deep_drop_plans,
+                            f.vars[*arr_v].ty,
+                        )
+                        .is_some()
+                    {
+                        self.emit_rc_dup_reg(out);
+                    }
                     self.finish_gpr_dst(ctx, dst, out);
                 }
             }
@@ -5226,10 +5862,22 @@ impl<'a> X86Emitter<'a> {
                 self.load_operand(ctx, &args[0], Reg::Rdi);
                 self.load_operand(ctx, &args[1], Reg::Rsi);
                 self.load_operand(ctx, &args[2], Reg::Rdx);
-                if self.is_rc_tracked_operand(f, &args[2]) {
-                    self.emit_pin_rc_shared_reg(Reg::Rdx);
+                if let Operand::Var(arr_v) = &args[0]
+                    && let Some(elem_ty) = super::array_deep_elem(
+                        &self.m.core,
+                        &self.deep_drop_plans,
+                        f.vars[*arr_v].ty,
+                    )
+                {
+                    let drop_lbl = self.deep_drop_labels[&elem_ty];
+                    self.buf.lea_rip_label(Reg::Rcx, drop_lbl);
+                    self.buf.call(self.array_set_rc_helper);
+                } else {
+                    if self.is_rc_tracked_operand(f, &args[2]) {
+                        self.emit_pin_rc_shared_reg(Reg::Rdx);
+                    }
+                    self.buf.call(self.array_set_helper);
                 }
-                self.buf.call(self.array_set_helper);
                 if let Some(d) = dst {
                     self.store_var(ctx, d, Reg::Rax);
                 }
@@ -5240,6 +5888,22 @@ impl<'a> X86Emitter<'a> {
                 self.load_operand(ctx, &args[2], Reg::Rdx);
                 self.buf.call(self.array_slice_helper);
                 if let Some(d) = dst {
+                    if super::array_deep_elem(&self.m.core, &self.deep_drop_plans, f.vars[d].ty)
+                        .is_some()
+                    {
+                        self.buf.mov_rm_disp32(Reg::R11, Reg::Rax, 0);
+                        self.buf.mov_imm32(Reg::Rdx, 1);
+                        let dup_lp = self.buf.new_label();
+                        let dup_done = self.buf.new_label();
+                        self.buf.bind(dup_lp);
+                        self.buf.cmp_rr(Reg::Rdx, Reg::R11);
+                        self.buf.jcc(Cond::G, dup_done);
+                        self.buf.mov_rm_indexed8(Reg::Rsi, Reg::Rax, Reg::Rdx);
+                        self.emit_rc_dup_reg(Reg::Rsi);
+                        self.buf.add_r_imm32(Reg::Rdx, 1);
+                        self.buf.jmp(dup_lp);
+                        self.buf.bind(dup_done);
+                    }
                     self.store_var(ctx, d, Reg::Rax);
                 }
             }
@@ -5247,6 +5911,22 @@ impl<'a> X86Emitter<'a> {
                 self.load_operand(ctx, &args[0], Reg::Rdi);
                 self.buf.call(self.array_concat_helper);
                 if let Some(d) = dst {
+                    if super::array_deep_elem(&self.m.core, &self.deep_drop_plans, f.vars[d].ty)
+                        .is_some()
+                    {
+                        self.buf.mov_rm_disp32(Reg::R11, Reg::Rax, 0);
+                        self.buf.mov_imm32(Reg::Rdx, 1);
+                        let dup_lp = self.buf.new_label();
+                        let dup_done = self.buf.new_label();
+                        self.buf.bind(dup_lp);
+                        self.buf.cmp_rr(Reg::Rdx, Reg::R11);
+                        self.buf.jcc(Cond::G, dup_done);
+                        self.buf.mov_rm_indexed8(Reg::Rsi, Reg::Rax, Reg::Rdx);
+                        self.emit_rc_dup_reg(Reg::Rsi);
+                        self.buf.add_r_imm32(Reg::Rdx, 1);
+                        self.buf.jmp(dup_lp);
+                        self.buf.bind(dup_done);
+                    }
                     self.store_var(ctx, d, Reg::Rax);
                 }
             }
@@ -5256,7 +5936,9 @@ impl<'a> X86Emitter<'a> {
                 self.load_operand(ctx, &args[2], Reg::Rdx);
                 self.buf.call(self.array_map_range_helper);
                 if let Some(d) = dst {
-                    if let emela_core::Type::Array(inner) = self.m.core.ty(f.vars[d].ty)
+                    if super::array_deep_elem(&self.m.core, &self.deep_drop_plans, f.vars[d].ty)
+                        .is_none()
+                        && let emela_core::Type::Array(inner) = self.m.core.ty(f.vars[d].ty)
                         && self.is_rc_tracked_type(*inner)
                     {
                         self.buf.mov_rm_disp32(Reg::Rdx, Reg::Rax, 0); // len

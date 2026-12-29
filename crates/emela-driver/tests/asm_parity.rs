@@ -10,7 +10,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use emela_driver::{
-    Analysis, CoreAsm, CoreJs, Input, Lower, OsFs, Output, RunOptions, RunOutput, Target, run,
+    Analysis, CoreAsm, CoreJs, Input, Lower, OsFs, Output, RunOptions, RunOutput, Target, build,
+    run,
 };
 use proptest::prelude::*;
 
@@ -77,15 +78,61 @@ fn run_source(
             |_, _| {},
         ),
         Target::Asm => {
-            let mut backend = CoreAsm::default().with_optimize(optimize);
-            run(
-                &OsFs,
-                &input,
-                &mut frontend,
-                &mut backend,
-                &options,
-                |_, _| {},
-            )
+            if std::env::var_os("EMELA_ASM_DOCKER_X64").is_some() {
+                let mut backend = CoreAsm::default()
+                    .with_optimize(optimize)
+                    .with_platform(emela_codegen_asm::platform::Platform::LinuxX86_64);
+                let (analysis, entry) =
+                    build(&OsFs, &input, &mut frontend, &mut backend, &options.out_dir);
+                let output = if !analysis.has_errors()
+                    && let Some(exe) = entry
+                {
+                    let mount = format!("{}:/work:ro", options.out_dir.display());
+                    let bin_name = exe.file_name().expect("bin name").to_string_lossy();
+                    let out = Command::new("docker")
+                        .args([
+                            "run",
+                            "--rm",
+                            "--platform",
+                            "linux/amd64",
+                            "-v",
+                            &mount,
+                            "alpine:latest",
+                            &format!("/work/{bin_name}"),
+                        ])
+                        .output()
+                        .expect("run docker linux/amd64");
+                    let code = out.status.code().unwrap_or_else(|| {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::process::ExitStatusExt;
+                            out.status.signal().map_or(-1, |s| 128 + s)
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            -1
+                        }
+                    });
+                    Some(RunOutput {
+                        code,
+                        stdout: out.stdout,
+                        stderr: out.stderr,
+                    })
+                } else {
+                    None
+                };
+                (analysis, output)
+            } else {
+                let mut backend = CoreAsm::default().with_optimize(optimize);
+                run(
+                    &OsFs,
+                    &input,
+                    &mut frontend,
+                    &mut backend,
+                    &options,
+                    |_, _| {},
+                )
+            }
         }
         Target::Native | Target::Wasm => unreachable!("asm_parity only runs js and asm"),
     };
@@ -531,6 +578,25 @@ fn main() {
 "#;
     assert_parity("external_unreachable", unreachable_src, &[]);
 
+    // Reachable user `@external` MUST fail with E5001 on `--target asm` (even if trying to spoof
+    // an internal `__asm_rt_*` runtime symbol!).
+    let spoof_src = r#"
+@external(c, "__asm_rt_mem_load64")
+fn spoof(addr: Int64, off: Int) -> Int64 uses {}
+
+fn main() {
+  _ = dbg(spoof(Int64.from_int(0), 0))
+}
+"#;
+    let spoof_err = run_source("external_spoof_rt", spoof_src, &[], Target::Asm, true)
+        .expect_err("user code must not invoke internal __asm_rt_* intrinsics");
+    let spoof_codes: Vec<Option<&str>> = spoof_err.diagnostics.iter().map(|d| d.code).collect();
+    assert!(
+        spoof_codes.contains(&Some("E5001")),
+        "expected E5001 for spoofed __asm_rt_*, got: {:?}",
+        diag_summary(&spoof_err)
+    );
+
     // Reachable user `@external` MUST fail with E5001 on `--target asm`.
     let reachable_src = r#"
 @external(js, "Math.abs")
@@ -800,15 +866,6 @@ fn main() {
 ///    must remove it from `XFAIL_CASES` and promote it to the parity suite!
 const XFAIL_CASES: &[(&str, &str)] = &[
     (
-        "float_to_string",
-        r#"
-fn f(x: Float) -> Float { x }
-fn main() {
-  _ = dbg(f(1.25))
-}
-"#,
-    ),
-    (
         "string_length_grapheme",
         r#"
 fn id(s: String) -> String { s }
@@ -1000,6 +1057,8 @@ proptest! {
                _ = dbg(a <= b)\n\
                _ = dbg(a > b)\n\
                _ = dbg(a >= b)\n\
+               _ = dbg(a)\n\
+               _ = dbg(b)\n\
                _ = dbg({round_fn}(a))\n\
              }}\n"
         );
@@ -1186,6 +1245,176 @@ fn main() {
   _ = dbg(check_mod_zero(id(-7)))
   _ = dbg(check_mod_zero(id(-8)))
   _ = dbg(check_mod_zero(id(-2147483647 - 1)))
+}
+"#,
+        &[],
+    );
+}
+
+#[test]
+fn parity_float_to_string_pure_emela_dragon4() {
+    assert_parity(
+        "float_to_string_dragon4",
+        r#"
+fn f(x: Float) -> Float { x }
+
+fn main() {
+  nan = f(0.0) / f(0.0)
+  inf = f(1.0) / f(0.0)
+  ninf = f(-1.0) / f(0.0)
+
+  # Special values & signed zero (`-0.0` formats as `0.0` per JS/Emela spec!)
+  _ = dbg(nan)
+  _ = dbg(inf)
+  _ = dbg(ninf)
+  _ = dbg(f(0.0))
+  _ = dbg(f(-0.0))
+
+  # Integral values (`k <= n <= 21` get `.0`)
+  _ = dbg(f(1.0))
+  _ = dbg(f(-1.0))
+  _ = dbg(f(42.0))
+  _ = dbg(f(1000000.0))
+  _ = dbg(f(1.0e20))
+  _ = dbg(f(-1.0e20))
+
+  # Fixed decimal & shortest round-trip tricky numbers
+  _ = dbg(f(0.1))
+  _ = dbg(f(0.2))
+  _ = dbg(f(0.3))
+  _ = dbg(f(0.1) + f(0.2))
+  _ = dbg(f(1.25))
+  _ = dbg(f(-3.141592653589793))
+  _ = dbg(f(0.9999999999999999))
+  _ = dbg(f(1.0000000000000002))
+  _ = dbg(f(0.000001))
+  _ = dbg(f(-0.000001))
+  _ = dbg(f(0.0000012345))
+
+  # Scientific thresholds (`n > 21` and `n <= -6`)
+  _ = dbg(f(1.0e21))
+  _ = dbg(f(-1.0e21))
+  _ = dbg(f(1.5e21))
+  _ = dbg(f(1.0e-7))
+  _ = dbg(f(-1.0e-7))
+  _ = dbg(f(1.2345e-7))
+  _ = dbg(f(1.0e100))
+  _ = dbg(f(1.0e-100))
+
+  # Extreme normals, powers of 2, and subnormals
+  _ = dbg(f(1.7976931348623157e308))
+  _ = dbg(f(-1.7976931348623157e308))
+  _ = dbg(f(2.2250738585072014e-308))
+  _ = dbg(f(2.225073858507201e-308))
+  _ = dbg(f(5.0e-324))
+  _ = dbg(f(-5.0e-324))
+  _ = dbg(f(1.0) / f(3.0))
+  _ = dbg(f(1.0) / f(7.0))
+
+  # Direct Float.to_string & string interpolation
+  _ = dbg("val=#{f(1.25)} zero=#{f(-0.0)} big=#{f(1.0e21)}")
+}
+"#,
+        &[],
+    );
+}
+
+#[test]
+fn parity_recursive_vnode_and_array_deep_rc() {
+    assert_parity(
+        "recursive_vnode_and_array_deep_rc",
+        r#"
+import Std.Array.{Array}
+
+enum VNode {
+  Text(Int, Int)
+  Elem(Int, List[VNode])
+  KeyedItem(Int, Int, Int)
+}
+
+fn sum_vnode(n: VNode) -> Int {
+  n match {
+    Text(a, b) -> a + b
+    KeyedItem(k, a, b) -> k + a + b
+    Elem(id, cs) -> id + sum_list(cs, 0)
+  }
+}
+
+fn sum_list(xs: List[VNode], acc: Int) -> Int {
+  xs match {
+    [] -> acc
+    [h, ..t] -> sum_list(t, acc + sum_vnode(h))
+  }
+}
+
+fn build_rows(n: Int, frame: Int) -> Array[VNode] {
+  seed = KeyedItem(0, 0, 0)
+  buf = Array.repeat(seed, n)
+  loop go(i: 0, out: buf) {
+    if i >= n {
+      out
+    } else {
+      go(i + 1, Array.set(out, i, KeyedItem(i, frame, i * 3 + frame)))
+    }
+  }
+}
+
+fn sum_rows(rows: Array[VNode]) -> Int {
+  n = Array.size(rows)
+  seed = Text(0, 0)
+  loop go(i: 0, acc: 0) {
+    if i >= n {
+      acc
+    } else {
+      go(i + 1, acc + sum_vnode(Array.get(rows, i).or(seed)))
+    }
+  }
+}
+
+fn run_frames(frames: Int) -> Int {
+  loop go(f: 0, acc: 0, prev: build_rows(16, 0)) {
+    if f >= frames {
+      acc + sum_rows(prev)
+    } else {
+      # Also exercise COW aliasing on Array[VNode], Option[VNode], List[VNode], recursive Elem!
+      next = build_rows(16, f + 1)
+      cow = Array.set(prev, 2, Elem(f, [Text(f, 1), KeyedItem(2, 3, f)]))
+      opt = Array.get(cow, 2)
+      ov = opt match {
+        Some(v) -> sum_vnode(v)
+        None -> 0
+      }
+      sl = Array.slice(next, 1, 5)
+      cat = Array.concat([sl, Array.from_list([Text(f, 7)])])
+      ls = Array.to_list(cat)
+      tree = Elem(f, ls)
+      go(f + 1, acc + ov + sum_vnode(tree) + sum_rows(prev), next)
+    }
+  }
+}
+
+enum Chain {
+  End
+  Link(Int, Chain)
+}
+
+fn build_chain(n: Int) -> Chain {
+  loop go(i: 0, acc: End) {
+    if i >= n { acc } else { go(i + 1, Link(i, acc)) }
+  }
+}
+
+fn sum_chain_head(c: Chain) -> Int {
+  c match {
+    End -> 0
+    Link(v, _) -> v
+  }
+}
+
+fn main() {
+  _ = dbg(run_frames(50))
+  # O(1)-stack tail-recursive drop of a 200,000-node user-defined recursive enum!
+  _ = dbg(sum_chain_head(build_chain(200000)))
 }
 "#,
         &[],

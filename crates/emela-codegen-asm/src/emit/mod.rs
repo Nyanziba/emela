@@ -51,6 +51,13 @@ struct AArch64Emitter<'a> {
     drop_list_helper: Label,
     drop_list_block_helper: Label,
     drop_list_of_list_helper: Label,
+    drop_list_fn_helper: Label,
+    drop_array_fn_helper: Label,
+    array_set_rc_helper: Label,
+    /// Per-type recursive drop plans (multi-variant/generic/nested enums & tuples).
+    deep_drop_plans: FxHashMap<emela_core::TypeId, DeepDropPlan>,
+    /// Labels for lazily-emitted `_em_drop_ty_<TypeId>(x0 = obj_ptr)` helpers.
+    deep_drop_labels: FxHashMap<emela_core::TypeId, Label>,
     int_to_str_helper: Label,
     uint_to_str_helper: Label,
     concat2_helper: Label,
@@ -419,7 +426,12 @@ pub(super) struct GuardedArrayLoop {
     pub(super) has_nested_guards: bool,
 }
 
-pub(super) fn fn_has_calls(f: &Function, seq_id: SeqId) -> bool {
+pub(super) fn fn_has_calls(
+    core: &emela_core::Module,
+    deep_plans: &FxHashMap<emela_core::TypeId, DeepDropPlan>,
+    f: &Function,
+    seq_id: SeqId,
+) -> bool {
     let seq = &f.seqs[seq_id];
     for &stmt_id in &seq.stmts {
         match &f.stmts[stmt_id] {
@@ -572,23 +584,43 @@ pub(super) fn fn_has_calls(f: &Function, seq_id: SeqId) -> bool {
                 | Value::AsError { .. } => {}
             },
             Stmt::If { then, else_, .. } => {
-                if fn_has_calls(f, *then) || fn_has_calls(f, *else_) {
+                if fn_has_calls(core, deep_plans, f, *then)
+                    || fn_has_calls(core, deep_plans, f, *else_)
+                {
                     return true;
                 }
             }
             Stmt::Switch { cases, default, .. } => {
-                if cases.iter().any(|c| fn_has_calls(f, c.body))
-                    || default.is_some_and(|d| fn_has_calls(f, d))
+                if cases
+                    .iter()
+                    .any(|c| fn_has_calls(core, deep_plans, f, c.body))
+                    || default.is_some_and(|d| fn_has_calls(core, deep_plans, f, d))
                 {
                     return true;
                 }
             }
             Stmt::Loop { body, .. } | Stmt::Block { body, .. } => {
-                if fn_has_calls(f, *body) {
+                if fn_has_calls(core, deep_plans, f, *body) {
                     return true;
                 }
             }
-            Stmt::Dup(_) | Stmt::Drop(_) | Stmt::Protect { .. } => {}
+            Stmt::Drop(v) => {
+                let ty = f.vars[*v].ty;
+                if matches!(core.ty(ty), emela_core::Type::List(_)) {
+                    if matches!(
+                        list_drop_mode(core, deep_plans, ty),
+                        ListDropMode::DeepElem(_)
+                    ) {
+                        return true;
+                    }
+                } else if array_deep_elem(core, deep_plans, ty).is_some()
+                    || (shallow_rc_fields(core, deep_plans, ty).is_none()
+                        && deep_plans.contains_key(&ty))
+                {
+                    return true;
+                }
+            }
+            Stmt::Dup(_) | Stmt::Protect { .. } => {}
         }
     }
     false
@@ -997,7 +1029,8 @@ fn count_stmt_var_reads(stmt: &Stmt, target: VarId) -> u32 {
             SwitchOn::Tag(v) | SwitchOn::Lit(v) => u32::from(v == target),
         },
         Stmt::Loop { inits, .. } => inits.iter().map(op_cnt).sum(),
-        Stmt::Block { .. } | Stmt::Dup(_) | Stmt::Drop(_) | Stmt::Protect { .. } => 0,
+        Stmt::Block { .. } | Stmt::Protect { .. } => 0,
+        Stmt::Dup(v) | Stmt::Drop(v) => u32::from(*v == target),
     }
 }
 
@@ -1604,7 +1637,7 @@ fn match_f64_dot_loop(
 }
 
 /// How `Drop` on a `Type::List(elem_ty)` releases its cons cells and elements.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum ListDropMode {
     /// Recycle cons cells only (elements are scalars or sticky-pinned on `Value::List`).
     Plain,
@@ -1614,10 +1647,92 @@ pub(super) enum ListDropMode {
     /// `List[List[T]]` where inner list is `Plain` (`None`) or `BlockElem(c)` (`Some(c)`):
     /// `Value::List` does NOT pin the inner `List[T]`; dropping the outer list drops every inner list!
     ListOfList(Option<usize>),
+    /// `List[T]` where `T` has a generated `_em_drop_ty_<T>` helper (e.g. `List[VNode]`, `List[Tree]`):
+    /// `Value::List` does NOT pin `T`; dropping calls `_em_drop_list_fn(list, _em_drop_ty_<T>)`!
+    DeepElem(emela_core::TypeId),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum DropFieldAction {
+    Array(Option<emela_core::TypeId>),
+    Block(usize),
+    List(ListDropMode),
+    DeepType(emela_core::TypeId),
+}
+
+pub(super) fn array_deep_elem(
+    core: &emela_core::Module,
+    deep_plans: &FxHashMap<emela_core::TypeId, DeepDropPlan>,
+    arr_ty: emela_core::TypeId,
+) -> Option<emela_core::TypeId> {
+    let emela_core::Type::Array(elem_ty) = core.ty(arr_ty) else {
+        return None;
+    };
+    deep_plans.contains_key(elem_ty).then_some(*elem_ty)
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct DeepDropPlan {
+    pub(super) class: usize,
+    pub(super) is_enum: bool,
+    pub(super) variants: Vec<Vec<(u32, DropFieldAction)>>,
+}
+
+fn type_contains_param(core: &emela_core::Module, ty: emela_core::TypeId) -> bool {
+    match core.ty(ty) {
+        emela_core::Type::Param(_) => true,
+        emela_core::Type::Array(inner)
+        | emela_core::Type::List(inner)
+        | emela_core::Type::Cell(inner) => type_contains_param(core, *inner),
+        emela_core::Type::Tuple(fields) => fields.iter().any(|&f| type_contains_param(core, f)),
+        emela_core::Type::Enum(_, args) => args.iter().any(|&a| type_contains_param(core, a)),
+        emela_core::Type::Int
+        | emela_core::Type::Int64
+        | emela_core::Type::UInt8
+        | emela_core::Type::UInt
+        | emela_core::Type::UInt64
+        | emela_core::Type::Float
+        | emela_core::Type::Bool
+        | emela_core::Type::Unit
+        | emela_core::Type::Never
+        | emela_core::Type::String
+        | emela_core::Type::Bytes
+        | emela_core::Type::Fn(_)
+        | emela_core::Type::Handler(_)
+        | emela_core::Type::Evidence
+        | emela_core::Type::FiberScope
+        | emela_core::Type::Any
+        | emela_core::Type::Set(_) => false,
+    }
+}
+
+fn list_drop_mode_for_elem(
+    core: &emela_core::Module,
+    deep_eligible: &FxHashSet<emela_core::TypeId>,
+    elem_ty: emela_core::TypeId,
+) -> ListDropMode {
+    if let Some(c) = block_rc_size_class(core, elem_ty) {
+        return ListDropMode::BlockElem(c);
+    }
+    if deep_eligible.contains(&elem_ty) {
+        return ListDropMode::DeepElem(elem_ty);
+    }
+    if let emela_core::Type::List(inner_ty) = core.ty(elem_ty) {
+        if let Some(c) = block_rc_size_class(core, *inner_ty) {
+            return ListDropMode::ListOfList(Some(c));
+        }
+        if !matches!(core.ty(*inner_ty), emela_core::Type::List(_))
+            && !deep_eligible.contains(inner_ty)
+        {
+            return ListDropMode::ListOfList(None);
+        }
+    }
+    ListDropMode::Plain
 }
 
 pub(super) fn list_drop_mode(
     core: &emela_core::Module,
+    deep_plans: &FxHashMap<emela_core::TypeId, DeepDropPlan>,
     list_ty: emela_core::TypeId,
 ) -> ListDropMode {
     let emela_core::Type::List(elem_ty) = core.ty(list_ty) else {
@@ -1626,15 +1741,450 @@ pub(super) fn list_drop_mode(
     if let Some(c) = block_rc_size_class(core, *elem_ty) {
         return ListDropMode::BlockElem(c);
     }
+    if deep_plans.contains_key(elem_ty) {
+        return ListDropMode::DeepElem(*elem_ty);
+    }
     if let emela_core::Type::List(inner_ty) = core.ty(*elem_ty) {
         if let Some(c) = block_rc_size_class(core, *inner_ty) {
             return ListDropMode::ListOfList(Some(c));
         }
-        if !matches!(core.ty(*inner_ty), emela_core::Type::List(_)) {
+        if !matches!(core.ty(*inner_ty), emela_core::Type::List(_))
+            && !deep_plans.contains_key(inner_ty)
+        {
             return ListDropMode::ListOfList(None);
         }
     }
     ListDropMode::Plain
+}
+
+fn subst_field_action(
+    core: &emela_core::Module,
+    deep_eligible: &FxHashSet<emela_core::TypeId>,
+    ft: emela_core::TypeId,
+    type_args: &[emela_core::TypeId],
+) -> Result<Option<DropFieldAction>, ()> {
+    let resolved = match core.ty(ft) {
+        emela_core::Type::Param(p) => {
+            let Some(&arg) = type_args.get(*p) else {
+                return Err(());
+            };
+            arg
+        }
+        emela_core::Type::List(inner) => {
+            if let emela_core::Type::Param(p) = core.ty(*inner) {
+                let Some(&arg) = type_args.get(*p) else {
+                    return Err(());
+                };
+                if type_contains_param(core, arg) {
+                    return Err(());
+                }
+                return Ok(Some(DropFieldAction::List(list_drop_mode_for_elem(
+                    core,
+                    deep_eligible,
+                    arg,
+                ))));
+            }
+            if type_contains_param(core, *inner) {
+                return Err(());
+            }
+            return Ok(Some(DropFieldAction::List(list_drop_mode_for_elem(
+                core,
+                deep_eligible,
+                *inner,
+            ))));
+        }
+        emela_core::Type::Array(inner) => {
+            if let emela_core::Type::Param(p) = core.ty(*inner) {
+                let Some(&arg) = type_args.get(*p) else {
+                    return Err(());
+                };
+                if type_contains_param(core, arg) {
+                    return Err(());
+                }
+                let deep = deep_eligible.contains(&arg).then_some(arg);
+                return Ok(Some(DropFieldAction::Array(deep)));
+            }
+            if type_contains_param(core, *inner) {
+                return Err(());
+            }
+            let deep = deep_eligible.contains(inner).then_some(*inner);
+            return Ok(Some(DropFieldAction::Array(deep)));
+        }
+        emela_core::Type::Int
+        | emela_core::Type::Int64
+        | emela_core::Type::UInt8
+        | emela_core::Type::UInt
+        | emela_core::Type::UInt64
+        | emela_core::Type::Float
+        | emela_core::Type::Bool
+        | emela_core::Type::Unit
+        | emela_core::Type::Never
+        | emela_core::Type::String
+        | emela_core::Type::Bytes
+        | emela_core::Type::Tuple(_)
+        | emela_core::Type::Enum(_, _)
+        | emela_core::Type::Fn(_)
+        | emela_core::Type::Handler(_)
+        | emela_core::Type::Evidence
+        | emela_core::Type::Cell(_)
+        | emela_core::Type::FiberScope
+        | emela_core::Type::Any
+        | emela_core::Type::Set(_) => {
+            if type_contains_param(core, ft) {
+                return Err(());
+            }
+            ft
+        }
+    };
+    if type_contains_param(core, resolved) {
+        return Err(());
+    }
+    match core.ty(resolved) {
+        emela_core::Type::Array(inner) => {
+            let deep = deep_eligible.contains(inner).then_some(*inner);
+            Ok(Some(DropFieldAction::Array(deep)))
+        }
+        emela_core::Type::List(inner) => Ok(Some(DropFieldAction::List(list_drop_mode_for_elem(
+            core,
+            deep_eligible,
+            *inner,
+        )))),
+        emela_core::Type::Tuple(_) | emela_core::Type::Enum(_, _) => {
+            if let Some(c) = block_rc_size_class(core, resolved) {
+                Ok(Some(DropFieldAction::Block(c)))
+            } else if deep_eligible.contains(&resolved) {
+                Ok(Some(DropFieldAction::DeepType(resolved)))
+            } else if rc_block_size_class(core, resolved).is_some() {
+                Err(())
+            } else {
+                Ok(None)
+            }
+        }
+        emela_core::Type::Int
+        | emela_core::Type::Int64
+        | emela_core::Type::UInt8
+        | emela_core::Type::UInt
+        | emela_core::Type::UInt64
+        | emela_core::Type::Float
+        | emela_core::Type::Bool
+        | emela_core::Type::Unit
+        | emela_core::Type::Never
+        | emela_core::Type::String
+        | emela_core::Type::Bytes
+        | emela_core::Type::Fn(_)
+        | emela_core::Type::Handler(_)
+        | emela_core::Type::Evidence
+        | emela_core::Type::Cell(_)
+        | emela_core::Type::FiberScope
+        | emela_core::Type::Any
+        | emela_core::Type::Param(_)
+        | emela_core::Type::Set(_) => Ok(None),
+    }
+}
+
+/// Computes co-inductive recursive RC drop plans for every eligible non-`Block` `Enum`/`Tuple`
+/// type reachable in `m` (e.g. multi-variant recursive `VNode`, `Tree`, `Option[T]`, `Result[T, E]`).
+pub(super) fn build_deep_drop_plans(m: &Module) -> FxHashMap<emela_core::TypeId, DeepDropPlan> {
+    let core = &m.core;
+    let mut visited: FxHashSet<emela_core::TypeId> = FxHashSet::default();
+    let mut work: Vec<emela_core::TypeId> = Vec::new();
+    for (_, f) in m.functions.iter() {
+        for (_, v) in f.vars.iter() {
+            if visited.insert(v.ty) {
+                work.push(v.ty);
+            }
+        }
+    }
+    while let Some(ty) = work.pop() {
+        match core.ty(ty) {
+            emela_core::Type::List(inner) | emela_core::Type::Array(inner) => {
+                if visited.insert(*inner) {
+                    work.push(*inner);
+                }
+            }
+            emela_core::Type::Tuple(fields) => {
+                for &ft in fields {
+                    if visited.insert(ft) {
+                        work.push(ft);
+                    }
+                }
+            }
+            emela_core::Type::Enum(id, args) => {
+                for &a in args {
+                    if visited.insert(a) {
+                        work.push(a);
+                    }
+                }
+                let def = &core.enums[*id];
+                if !def.external && !def.error {
+                    for v in &def.variants {
+                        for &ft in &v.tys {
+                            if let emela_core::Type::Param(p) = core.ty(ft) {
+                                if let Some(&a) = args.get(*p)
+                                    && visited.insert(a)
+                                {
+                                    work.push(a);
+                                }
+                            } else if !type_contains_param(core, ft) && visited.insert(ft) {
+                                work.push(ft);
+                            }
+                        }
+                    }
+                }
+            }
+            emela_core::Type::Int
+            | emela_core::Type::Int64
+            | emela_core::Type::UInt8
+            | emela_core::Type::UInt
+            | emela_core::Type::UInt64
+            | emela_core::Type::Float
+            | emela_core::Type::Bool
+            | emela_core::Type::Unit
+            | emela_core::Type::Never
+            | emela_core::Type::String
+            | emela_core::Type::Bytes
+            | emela_core::Type::Fn(_)
+            | emela_core::Type::Handler(_)
+            | emela_core::Type::Evidence
+            | emela_core::Type::Cell(_)
+            | emela_core::Type::FiberScope
+            | emela_core::Type::Any
+            | emela_core::Type::Param(_)
+            | emela_core::Type::Set(_) => {}
+        }
+    }
+
+    // Seed co-inductive candidate set with all non-Block `rc_block_size_class` concrete types.
+    let mut eligible: FxHashSet<emela_core::TypeId> = FxHashSet::default();
+    for &ty in &visited {
+        if !type_contains_param(core, ty)
+            && rc_block_size_class(core, ty).is_some()
+            && block_rc_size_class(core, ty).is_none()
+        {
+            eligible.insert(ty);
+        }
+    }
+
+    // Greatest fixed point: remove any candidate whose fields contain an unsupported RC type.
+    loop {
+        let mut to_remove = Vec::new();
+        for &ty in &eligible {
+            let ok = match core.ty(ty) {
+                emela_core::Type::Tuple(fields) => fields
+                    .iter()
+                    .all(|&ft| subst_field_action(core, &eligible, ft, &[]).is_ok()),
+                emela_core::Type::Enum(id, args) => {
+                    let def = &core.enums[*id];
+                    !def.external
+                        && !def.error
+                        && def.variants.iter().all(|v| {
+                            v.tys
+                                .iter()
+                                .all(|&ft| subst_field_action(core, &eligible, ft, args).is_ok())
+                        })
+                }
+                emela_core::Type::Int
+                | emela_core::Type::Int64
+                | emela_core::Type::UInt8
+                | emela_core::Type::UInt
+                | emela_core::Type::UInt64
+                | emela_core::Type::Float
+                | emela_core::Type::Bool
+                | emela_core::Type::Unit
+                | emela_core::Type::Never
+                | emela_core::Type::String
+                | emela_core::Type::Bytes
+                | emela_core::Type::Array(_)
+                | emela_core::Type::List(_)
+                | emela_core::Type::Fn(_)
+                | emela_core::Type::Handler(_)
+                | emela_core::Type::Evidence
+                | emela_core::Type::Cell(_)
+                | emela_core::Type::FiberScope
+                | emela_core::Type::Any
+                | emela_core::Type::Param(_)
+                | emela_core::Type::Set(_) => false,
+            };
+            if !ok {
+                to_remove.push(ty);
+            }
+        }
+        if to_remove.is_empty() {
+            break;
+        }
+        for ty in to_remove {
+            eligible.remove(&ty);
+        }
+    }
+
+    let mut plans = FxHashMap::default();
+    for &ty in &eligible {
+        let Some(class) = rc_block_size_class(core, ty) else {
+            continue;
+        };
+        let (is_enum, variants) = match core.ty(ty) {
+            emela_core::Type::Tuple(fields) => {
+                let mut v = Vec::new();
+                for (i, &ft) in fields.iter().enumerate() {
+                    if let Ok(Some(act)) = subst_field_action(core, &eligible, ft, &[]) {
+                        v.push(((i as u32) * 8, act));
+                    }
+                }
+                (false, vec![v])
+            }
+            emela_core::Type::Enum(id, args) => {
+                let def = &core.enums[*id];
+                let mut vs = Vec::with_capacity(def.variants.len());
+                for var in &def.variants {
+                    let mut v = Vec::new();
+                    for (i, &ft) in var.tys.iter().enumerate() {
+                        if let Ok(Some(act)) = subst_field_action(core, &eligible, ft, args) {
+                            v.push((((i + 1) as u32) * 8, act));
+                        }
+                    }
+                    vs.push(v);
+                }
+                (true, vs)
+            }
+            emela_core::Type::Int
+            | emela_core::Type::Int64
+            | emela_core::Type::UInt8
+            | emela_core::Type::UInt
+            | emela_core::Type::UInt64
+            | emela_core::Type::Float
+            | emela_core::Type::Bool
+            | emela_core::Type::Unit
+            | emela_core::Type::Never
+            | emela_core::Type::String
+            | emela_core::Type::Bytes
+            | emela_core::Type::Array(_)
+            | emela_core::Type::List(_)
+            | emela_core::Type::Fn(_)
+            | emela_core::Type::Handler(_)
+            | emela_core::Type::Evidence
+            | emela_core::Type::Cell(_)
+            | emela_core::Type::FiberScope
+            | emela_core::Type::Any
+            | emela_core::Type::Param(_)
+            | emela_core::Type::Set(_) => continue,
+        };
+        plans.insert(
+            ty,
+            DeepDropPlan {
+                class,
+                is_enum,
+                variants,
+            },
+        );
+    }
+    plans
+}
+
+/// Returns the deterministic sorted list of `TypeId`s whose `_em_drop_ty_<TypeId>` helpers are
+/// actually needed by `Stmt::Drop` (or transitively by another needed deep drop helper).
+pub(super) fn collect_needed_deep_drop_types(
+    m: &Module,
+    plans: &FxHashMap<emela_core::TypeId, DeepDropPlan>,
+) -> Vec<emela_core::TypeId> {
+    let mut needed: FxHashSet<emela_core::TypeId> = FxHashSet::default();
+    let mut work: Vec<emela_core::TypeId> = Vec::new();
+    let mark = |ty: emela_core::TypeId, needed: &mut FxHashSet<_>, work: &mut Vec<_>| {
+        if plans.contains_key(&ty) && needed.insert(ty) {
+            work.push(ty);
+        }
+    };
+    for (_, f) in m.functions.iter() {
+        for (_, stmt) in f.stmts.iter() {
+            match stmt {
+                Stmt::Drop(v) => {
+                    let ty = f.vars[*v].ty;
+                    if matches!(m.core.ty(ty), emela_core::Type::List(_)) {
+                        if let ListDropMode::DeepElem(elem_ty) = list_drop_mode(&m.core, plans, ty)
+                        {
+                            mark(elem_ty, &mut needed, &mut work);
+                        }
+                    } else if let Some(elem_ty) = array_deep_elem(&m.core, plans, ty) {
+                        mark(elem_ty, &mut needed, &mut work);
+                    } else if shallow_rc_fields(&m.core, plans, ty).is_none() {
+                        mark(ty, &mut needed, &mut work);
+                    }
+                }
+                Stmt::Let {
+                    value:
+                        Value::Builtin {
+                            op: Builtin::ArraySet,
+                            args,
+                        },
+                    ..
+                } => {
+                    if let Some(Operand::Var(arr_v)) = args.first()
+                        && let Some(elem_ty) = array_deep_elem(&m.core, plans, f.vars[*arr_v].ty)
+                    {
+                        mark(elem_ty, &mut needed, &mut work);
+                    }
+                }
+                Stmt::Let { .. }
+                | Stmt::If { .. }
+                | Stmt::Switch { .. }
+                | Stmt::Loop { .. }
+                | Stmt::Block { .. }
+                | Stmt::Dup(_)
+                | Stmt::Protect { .. } => {}
+            }
+        }
+        // Also seed types referenced by `f.reuse` if they use a deep drop plan.
+        for (&make_sid, &old_v) in &f.reuse {
+            let _ = make_sid;
+            let ty = f.vars[old_v].ty;
+            if shallow_rc_fields(&m.core, plans, ty).is_none()
+                && let Some(plan) = plans.get(&ty)
+            {
+                for var in &plan.variants {
+                    for &(_, act) in var {
+                        match act {
+                            DropFieldAction::DeepType(t)
+                            | DropFieldAction::List(ListDropMode::DeepElem(t))
+                            | DropFieldAction::Array(Some(t)) => {
+                                mark(t, &mut needed, &mut work);
+                            }
+                            DropFieldAction::Array(None)
+                            | DropFieldAction::Block(_)
+                            | DropFieldAction::List(
+                                ListDropMode::Plain
+                                | ListDropMode::BlockElem(_)
+                                | ListDropMode::ListOfList(_),
+                            ) => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    while let Some(ty) = work.pop() {
+        if let Some(plan) = plans.get(&ty) {
+            for var in &plan.variants {
+                for &(_, act) in var {
+                    match act {
+                        DropFieldAction::DeepType(t)
+                        | DropFieldAction::List(ListDropMode::DeepElem(t))
+                        | DropFieldAction::Array(Some(t)) => {
+                            mark(t, &mut needed, &mut work);
+                        }
+                        DropFieldAction::Array(None)
+                        | DropFieldAction::Block(_)
+                        | DropFieldAction::List(
+                            ListDropMode::Plain
+                            | ListDropMode::BlockElem(_)
+                            | ListDropMode::ListOfList(_),
+                        ) => {}
+                    }
+                }
+            }
+        }
+    }
+    let mut sorted: Vec<emela_core::TypeId> = needed.into_iter().collect();
+    sorted.sort_unstable();
+    sorted
 }
 
 #[derive(Clone, Copy)]
@@ -1646,9 +2196,10 @@ pub(super) enum ShallowDropField {
 
 /// For a `Type::Tuple` or non-generic single-variant non-error non-external `Type::Enum` with
 /// `rc_block_size_class == Some(_)`, returns `Some(fields)` if every RC-tracked field can be
-/// dropped directly (1-level: `List`, `Array`, or `Block`) without sticky-pinning!
+/// dropped directly inline (leaf-safe 1-level: `List(Plain/BlockElem/ListOfList)`, `Array`, or `Block`)!
 pub(super) fn shallow_rc_fields(
     core: &emela_core::Module,
+    deep_plans: &FxHashMap<emela_core::TypeId, DeepDropPlan>,
     ty: emela_core::TypeId,
 ) -> Option<Vec<(u32, ShallowDropField)>> {
     rc_block_size_class(core, ty)?;
@@ -1687,9 +2238,18 @@ pub(super) fn shallow_rc_fields(
     for (i, &ft) in field_tys.iter().enumerate() {
         let off = (base_word_offset + i as u32) * 8;
         match core.ty(ft) {
-            emela_core::Type::Array(_) => out.push((off, ShallowDropField::Array)),
+            emela_core::Type::Array(_) => {
+                if array_deep_elem(core, deep_plans, ft).is_some() {
+                    return None; // Needs non-leaf `_em_drop_array_fn` -> handled by `deep_drop_plans`!
+                }
+                out.push((off, ShallowDropField::Array));
+            }
             emela_core::Type::List(_) => {
-                out.push((off, ShallowDropField::List(list_drop_mode(core, ft))));
+                let mode = list_drop_mode(core, deep_plans, ft);
+                if matches!(mode, ListDropMode::DeepElem(_)) {
+                    return None; // Needs non-leaf `_em_drop_list_fn` -> handled by `deep_drop_plans`!
+                }
+                out.push((off, ShallowDropField::List(mode)));
             }
             emela_core::Type::Tuple(_) | emela_core::Type::Enum(_, _) => {
                 if let Some(c) = block_rc_size_class(core, ft) {
@@ -3346,11 +3906,12 @@ pub(super) fn match_array_from_list_call_fusion(
     else {
         return None;
     };
-    if use_counts.get(list_v).copied().unwrap_or(0) != 1 {
-        return None;
-    }
     let mut j = idx + 1;
     while j < stmts.len() && matches!(f.stmts[stmts[j]], Stmt::Dup(_) | Stmt::Drop(_)) {
+        // Cannot fuse if `list_v` itself is dup'd/dropped before `ArrayFromList`.
+        if matches!(f.stmts[stmts[j]], Stmt::Dup(v) | Stmt::Drop(v) if v == *list_v) {
+            return None;
+        }
         j += 1;
     }
     if j >= stmts.len() {
@@ -3372,7 +3933,18 @@ pub(super) fn match_array_from_list_call_fusion(
     if afl_args.first() != Some(&Operand::Var(*list_v)) {
         return None;
     }
-    Some((*cid, args.clone(), *arr_dst, j + 1 - idx))
+    // Consume any immediately-following `Drop(list_v)` so the fused path never drops an
+    // unallocated list variable, and verify `list_v` has no other uses anywhere.
+    let mut end = j + 1;
+    let mut expected_uses = 1u32;
+    if end < stmts.len() && matches!(f.stmts[stmts[end]], Stmt::Drop(v) if v == *list_v) {
+        end += 1;
+        expected_uses += 1;
+    }
+    if use_counts.get(list_v).copied().unwrap_or(0) != expected_uses {
+        return None;
+    }
+    Some((*cid, args.clone(), *arr_dst, end - idx))
 }
 
 fn collect_needed_fused_builders_in_seq(
@@ -3459,8 +4031,12 @@ pub(super) fn collect_if_conv_protection(
 fn stmt_is_barrier_for_caller_saved(f: &Function, stmt: &Stmt) -> bool {
     match stmt {
         Stmt::Let { dst, value, .. } => !value_is_pure_fast_step(f, *dst, value),
-        Stmt::If { .. } | Stmt::Switch { .. } | Stmt::Loop { .. } | Stmt::Block { .. } => true,
-        Stmt::Dup(_) | Stmt::Drop(_) | Stmt::Protect { .. } => false,
+        Stmt::If { .. }
+        | Stmt::Switch { .. }
+        | Stmt::Loop { .. }
+        | Stmt::Block { .. }
+        | Stmt::Drop(_) => true,
+        Stmt::Dup(_) | Stmt::Protect { .. } => false,
     }
 }
 
@@ -4636,7 +5212,10 @@ pub(super) fn analyze_seq(
                 }
                 analyze_seq(f, *body, loop_depth, def_depth, scores, uses);
             }
-            Stmt::Dup(_) | Stmt::Drop(_) | Stmt::Protect { .. } => {}
+            Stmt::Dup(v) | Stmt::Drop(v) => {
+                count_operand(&Operand::Var(*v), w, loop_depth, def_depth, scores, uses);
+            }
+            Stmt::Protect { .. } => {}
         }
     }
     match &seq.term {
@@ -4675,7 +5254,7 @@ pub(crate) fn emit_aarch64(
     // any user `@external` or unimplemented host external is E5001).
     for (id, f) in m.functions.iter() {
         if f.external.is_some() {
-            if f.name == "Std.Process.set_exit_code" {
+            if f.name == "Std.Process.set_exit_code" || f.name.starts_with(crate::ASM_RT_PREFIX) {
                 let lbl = e.buf.new_label();
                 e.fn_labels.insert(id, lbl);
                 continue;
@@ -4702,6 +5281,14 @@ pub(crate) fn emit_aarch64(
         e.fused_array_labels.insert(*cid, (lbl, fb.clone()));
     }
 
+    let deep_drop_plans = build_deep_drop_plans(m);
+    let needed_deep_types = collect_needed_deep_drop_types(m, &deep_drop_plans);
+    for &ty in &needed_deep_types {
+        let lbl = e.buf.new_label();
+        e.deep_drop_labels.insert(ty, lbl);
+    }
+    e.deep_drop_plans = deep_drop_plans;
+
     // 1. Entrypoint `_start` / `LC_MAIN` at offset 0.
     let entry_offset = e.buf.cur_offset();
     e.buf.bind(entry_label);
@@ -4710,14 +5297,23 @@ pub(crate) fn emit_aarch64(
     // 2. Runtime helpers (write_stdout, write_stderr, exit, defects, int_to_string).
     e.emit_runtime_helpers();
 
+    // 2b. Per-type recursive enum/tuple RC drop helpers (`_em_drop_ty_<TypeId>`).
+    e.emit_deep_drop_helpers(&needed_deep_types);
+
     // 3. Emit every function body (and bundled runtime shims).
     for (id, f) in m.functions.iter() {
         let lbl = e.fn_labels[&id];
         e.buf.bind(lbl);
-        if f.external.is_some() && f.name == "Std.Process.set_exit_code" {
-            // x0 holds the exit code (0..255); exit immediately via OS syscall.
-            e.buf.b(e.exit_helper);
-            continue;
+        if f.external.is_some() {
+            if f.name == "Std.Process.set_exit_code" {
+                // x0 holds the exit code (0..255); exit immediately via OS syscall.
+                e.buf.b(e.exit_helper);
+                continue;
+            }
+            if let Some(rt_name) = f.name.strip_prefix(crate::ASM_RT_PREFIX) {
+                e.emit_asm_rt_intrinsic(rt_name);
+                continue;
+            }
         }
         e.emit_function(id, f, None);
         if let Some(fb) = fused_builders.get(&id) {
@@ -4777,6 +5373,9 @@ impl<'a> AArch64Emitter<'a> {
         let drop_list_helper = buf.new_label();
         let drop_list_block_helper = buf.new_label();
         let drop_list_of_list_helper = buf.new_label();
+        let drop_list_fn_helper = buf.new_label();
+        let drop_array_fn_helper = buf.new_label();
+        let array_set_rc_helper = buf.new_label();
         let int_to_str_helper = buf.new_label();
         let uint_to_str_helper = buf.new_label();
         let concat2_helper = buf.new_label();
@@ -4810,6 +5409,11 @@ impl<'a> AArch64Emitter<'a> {
             drop_list_helper,
             drop_list_block_helper,
             drop_list_of_list_helper,
+            drop_list_fn_helper,
+            drop_array_fn_helper,
+            array_set_rc_helper,
+            deep_drop_plans: FxHashMap::default(),
+            deep_drop_labels: FxHashMap::default(),
             int_to_str_helper,
             uint_to_str_helper,
             concat2_helper,
@@ -4838,6 +5442,85 @@ impl<'a> AArch64Emitter<'a> {
         let lbl = self.buf.add_rodata(blob);
         self.strings.insert(s.to_owned(), lbl);
         lbl
+    }
+
+    fn emit_asm_rt_intrinsic(&mut self, name: &str) {
+        match name {
+            "__asm_rt_float_to_bits" | "__asm_rt_ptr_to_string" => {
+                // Internal ABI already passes Float bits / raw pointer in x0 and returns in x0.
+                self.buf.ret();
+            }
+            "__asm_rt_mem_load64" => {
+                self.buf.sxtw(1, 1);
+                self.buf.add_reg(true, 9, 0, 1);
+                self.buf.ldr_uoff64(0, 9, 0);
+                self.buf.ret();
+            }
+            "__asm_rt_mem_store64" => {
+                self.buf.sxtw(1, 1);
+                self.buf.add_reg(true, 9, 0, 1);
+                self.buf.str_uoff64(2, 9, 0);
+                self.buf.ret();
+            }
+            "__asm_rt_mem_load8" => {
+                self.buf.sxtw(1, 1);
+                self.buf.ldrb_reg(0, 0, 1);
+                self.buf.ret();
+            }
+            "__asm_rt_mem_store8" => {
+                self.buf.sxtw(1, 1);
+                self.buf.strb_reg(2, 0, 1);
+                self.buf.ret();
+            }
+            "__asm_rt_alloc_string" => {
+                // Allocates `[len: u64, bytes[len], 0]` via `_em_alloc`.
+                self.buf.stp_pre(29, 30, 31, -16);
+                self.buf.stp_pre(19, 20, 31, -16);
+                self.buf.sxtw(19, 0);
+                self.buf.add_imm64(0, 19, 16);
+                self.buf.bl(self.alloc_helper);
+                self.buf.str_uoff64(19, 0, 0);
+                self.buf.add_reg(true, 9, 0, 19);
+                self.buf.strb_uoff(31, 9, 8);
+                self.buf.ldp_post(19, 20, 31, 16);
+                self.buf.ldp_post(29, 30, 31, 16);
+                self.buf.ret();
+            }
+            "__asm_rt_alloc_scratch" => {
+                // Pops a 2048-byte slab from slot 19 (`[x28 + 152]`), or bumps 2056B (`[rc=1, 256 words]`).
+                let bump = self.buf.new_label();
+                self.buf.cbz(true, 28, bump);
+                self.buf.ldr_uoff64(0, 28, 19 * 8);
+                self.buf.cbz(true, 0, bump);
+                self.buf.ldr_uoff64(9, 0, 0);
+                self.buf.str_uoff64(9, 28, 19 * 8);
+                self.buf.ret();
+                self.buf.bind(bump);
+                self.buf.stp_pre(29, 30, 31, -16);
+                self.buf.movz(0, 2056, 0);
+                self.buf.bl(self.alloc_helper);
+                self.buf.movz(9, 1, 0);
+                self.buf.str_uoff64(9, 0, 0);
+                self.buf.add_imm64(0, 0, 8);
+                self.buf.ldp_post(29, 30, 31, 16);
+                self.buf.ret();
+            }
+            "__asm_rt_free_scratch" => {
+                let done = self.buf.new_label();
+                self.buf.cbz(true, 28, done);
+                self.buf.ldr_uoff64(9, 28, 19 * 8);
+                self.buf.str_uoff64(9, 0, 0);
+                self.buf.str_uoff64(0, 28, 19 * 8);
+                self.buf.bind(done);
+                self.buf.ret();
+            }
+            _ => {
+                self.errors.push(AsmError::new(
+                    AsmErrorKind::Internal,
+                    format!("unknown internal asm runtime intrinsic `{name}`"),
+                ));
+            }
+        }
     }
 
     fn emit_os_write(&mut self, fd: u16) {
@@ -5648,6 +6331,153 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.bind(dll_done);
         self.buf.ret();
 
+        // _em_drop_list_fn(x0 = list_ptr, x1 = elem_drop_fn_ptr) — iterative O(1) stack!
+        // Drops each element via `blr x20` and recycles every cons cell onto slot 1.
+        self.buf.bind(self.drop_list_fn_helper);
+        let dlf_done = self.buf.new_label();
+        let dlf_lp = self.buf.new_label();
+        let dlf_dec = self.buf.new_label();
+        let dlf_ret = self.buf.new_label();
+        let dlf_next_only = self.buf.new_label();
+        self.buf.cbz(true, 0, dlf_done);
+        self.buf.stp_pre(29, 30, 31, -16);
+        self.buf.stp_pre(19, 20, 31, -16);
+        self.buf.stp_pre(21, 22, 31, -16);
+        self.buf.mov_reg(19, 0); // cur
+        self.buf.mov_reg(20, 1); // elem_drop_fn_ptr
+        self.buf.bind(dlf_lp);
+        self.buf.cbz(true, 19, dlf_ret);
+        self.buf.ldur64(9, 19, -8); // rc
+        self.buf.cmp_imm(true, 9, 0);
+        self.buf.b_cond(Cond::Le, dlf_ret);
+        self.buf.cmp_imm(true, 9, 1);
+        self.buf.b_cond(Cond::Ne, dlf_dec);
+        self.buf.ldr_uoff64(0, 19, 0); // head
+        self.buf.ldr_uoff64(21, 19, 8); // tail
+        self.buf.blr(20);
+        self.buf.cbz(true, 28, dlf_next_only);
+        self.buf.ldr_uoff64(9, 28, 8);
+        self.buf.str_uoff64(9, 19, 0);
+        self.buf.str_uoff64(19, 28, 8);
+        self.buf.bind(dlf_next_only);
+        self.buf.mov_reg(19, 21);
+        self.buf.b(dlf_lp);
+        self.buf.bind(dlf_dec);
+        self.buf.sub_imm64(9, 9, 1);
+        self.buf.stur64(9, 19, -8);
+        self.buf.bind(dlf_ret);
+        self.buf.ldp_post(21, 22, 31, 16);
+        self.buf.ldp_post(19, 20, 31, 16);
+        self.buf.ldp_post(29, 30, 31, 16);
+        self.buf.bind(dlf_done);
+        self.buf.ret();
+
+        // _em_drop_array_fn(x0 = arr_ptr, x1 = elem_drop_fn_ptr)
+        // Decrements array RC; when rc == 1, drops every element `1..=len` via `blr x20` and recycles!
+        self.buf.bind(self.drop_array_fn_helper);
+        let daf_done = self.buf.new_label();
+        let daf_dec = self.buf.new_label();
+        let daf_lp = self.buf.new_label();
+        let daf_lp_done = self.buf.new_label();
+        self.buf.cbz(true, 0, daf_done);
+        self.buf.ldur64(9, 0, -8);
+        self.buf.cmp_imm(true, 9, 0);
+        self.buf.b_cond(Cond::Le, daf_done);
+        self.buf.cmp_imm(true, 9, 1);
+        self.buf.b_cond(Cond::Ne, daf_dec);
+        self.buf.stp_pre(29, 30, 31, -16);
+        self.buf.stp_pre(19, 20, 31, -16);
+        self.buf.stp_pre(21, 22, 31, -16);
+        self.buf.mov_reg(19, 0); // arr
+        self.buf.mov_reg(20, 1); // elem_drop_fn
+        self.buf.ldr_uoff64(21, 19, 0); // len
+        self.buf.movz(22, 1, 0); // idx = 1
+        self.buf.bind(daf_lp);
+        self.buf.cmp_reg(true, 22, 21);
+        self.buf.b_cond(Cond::Gt, daf_lp_done);
+        self.buf.ldr_reg_lsl3(0, 19, 22);
+        self.buf.blr(20);
+        self.buf.add_imm64(22, 22, 1);
+        self.buf.b(daf_lp);
+        self.buf.bind(daf_lp_done);
+        self.buf.mov_reg(9, 19);
+        self.buf.bl(self.recycle_array_helper);
+        self.buf.ldp_post(21, 22, 31, 16);
+        self.buf.ldp_post(19, 20, 31, 16);
+        self.buf.ldp_post(29, 30, 31, 16);
+        self.buf.ret();
+        self.buf.bind(daf_dec);
+        self.buf.sub_imm64(9, 9, 1);
+        self.buf.stur64(9, 0, -8);
+        self.buf.bind(daf_done);
+        self.buf.ret();
+
+        // _em_array_set_rc(x0 = arr, x1 = i32 idx, x2 = val, x3 = elem_drop_fn) -> x0 = Array[T]
+        // Dup's `val`; if `arr.rc == 1`, overwrites in-place and drops old `arr[idx]`;
+        // if shared, COW-copies and dup's every unchanged element.
+        self.buf.bind(self.array_set_rc_helper);
+        self.buf.sxtw(1, 1);
+        self.buf.ldr_uoff64(9, 0, 0); // len
+        self.buf.cmp_reg(true, 1, 9);
+        self.buf.b_cond(Cond::Cs, self.defect_array_bounds);
+        // Dup `val` (x2) first (safe even if `val == old arr[idx]`).
+        self.emit_rc_dup_reg(2);
+        self.buf.stp_pre(29, 30, 31, -16);
+        self.buf.stp_pre(19, 20, 31, -16);
+        self.buf.stp_pre(21, 22, 31, -16);
+        self.buf.mov_reg(19, 0); // arr
+        self.buf.add_imm64(20, 1, 1); // word_idx = idx + 1
+        self.buf.mov_reg(21, 2); // val
+        self.buf.mov_reg(22, 3); // elem_drop_fn
+        self.buf.ldur64(9, 19, -8); // arr.rc
+        let asr_cow = self.buf.new_label();
+        self.buf.cmp_imm(true, 9, 1);
+        self.buf.b_cond(Cond::Ne, asr_cow);
+        // Unique (rc == 1): in-place update + drop old element!
+        self.buf.ldr_reg_lsl3(0, 19, 20); // old elem
+        self.buf.str_reg_lsl3(21, 19, 20); // arr[idx+1] = val
+        self.buf.blr(22); // elem_drop_fn(old)
+        self.buf.mov_reg(0, 19);
+        self.buf.ldp_post(21, 22, 31, 16);
+        self.buf.ldp_post(19, 20, 31, 16);
+        self.buf.ldp_post(29, 30, 31, 16);
+        self.buf.ret();
+        // Shared (rc != 1): dec arr.rc (if > 0), allocate copy, dup all elements except word_idx!
+        self.buf.bind(asr_cow);
+        let asr_dec_skip = self.buf.new_label();
+        self.buf.cmp_imm(true, 9, 0);
+        self.buf.b_cond(Cond::Le, asr_dec_skip);
+        self.buf.sub_imm64(9, 9, 1);
+        self.buf.stur64(9, 19, -8);
+        self.buf.bind(asr_dec_skip);
+        self.buf.ldr_uoff64(0, 19, 0); // len
+        self.buf.bl(self.alloc_array_helper); // x0 = new_arr
+        self.buf.ldr_uoff64(11, 19, 0); // len
+        self.buf.movz(12, 1, 0); // j = 1
+        let asr_cp = self.buf.new_label();
+        let asr_cp_done = self.buf.new_label();
+        let asr_store_new = self.buf.new_label();
+        let asr_next = self.buf.new_label();
+        self.buf.bind(asr_cp);
+        self.buf.cmp_reg(true, 12, 11);
+        self.buf.b_cond(Cond::Gt, asr_cp_done);
+        self.buf.cmp_reg(true, 12, 20);
+        self.buf.b_cond(Cond::Eq, asr_store_new);
+        self.buf.ldr_reg_lsl3(13, 19, 12);
+        self.emit_rc_dup_reg(13);
+        self.buf.str_reg_lsl3(13, 0, 12);
+        self.buf.b(asr_next);
+        self.buf.bind(asr_store_new);
+        self.buf.str_reg_lsl3(21, 0, 12);
+        self.buf.bind(asr_next);
+        self.buf.add_imm64(12, 12, 1);
+        self.buf.b(asr_cp);
+        self.buf.bind(asr_cp_done);
+        self.buf.ldp_post(21, 22, 31, 16);
+        self.buf.ldp_post(19, 20, 31, 16);
+        self.buf.ldp_post(29, 30, 31, 16);
+        self.buf.ret();
+
         // _em_array_from_list(x0 = List[A]) -> x0 = Array[A] ([rc@-8, u64 len@0, elem_0@8..])
         self.buf.bind(self.array_from_list_helper);
         self.buf.stp_pre(29, 30, 31, -16);
@@ -5922,6 +6752,194 @@ impl<'a> AArch64Emitter<'a> {
         self.buf.ret();
     }
 
+    fn emit_drop_field_action_from_reg(
+        &mut self,
+        base_reg: u32,
+        off: u32,
+        action: DropFieldAction,
+    ) {
+        match action {
+            DropFieldAction::List(ListDropMode::Plain) => {
+                self.buf.ldr_uoff64(9, base_reg, off);
+                self.buf.bl(self.drop_list_helper);
+            }
+            DropFieldAction::List(ListDropMode::BlockElem(c)) => {
+                self.buf.ldr_uoff64(9, base_reg, off);
+                self.buf.movz(17, c as u16, 0);
+                self.buf.bl(self.drop_list_block_helper);
+            }
+            DropFieldAction::List(ListDropMode::ListOfList(None)) => {
+                self.buf.ldr_uoff64(9, base_reg, off);
+                self.buf.movn(17, 0, 0);
+                self.buf.bl(self.drop_list_of_list_helper);
+            }
+            DropFieldAction::List(ListDropMode::ListOfList(Some(c))) => {
+                self.buf.ldr_uoff64(9, base_reg, off);
+                self.buf.movz(17, c as u16, 0);
+                self.buf.bl(self.drop_list_of_list_helper);
+            }
+            DropFieldAction::List(ListDropMode::DeepElem(elem_ty)) => {
+                let drop_lbl = self.deep_drop_labels[&elem_ty];
+                self.buf.ldr_uoff64(0, base_reg, off);
+                self.buf.adr(1, drop_lbl);
+                self.buf.bl(self.drop_list_fn_helper);
+            }
+            DropFieldAction::DeepType(child_ty) => {
+                let drop_lbl = self.deep_drop_labels[&child_ty];
+                self.buf.ldr_uoff64(0, base_reg, off);
+                self.buf.bl(drop_lbl);
+            }
+            DropFieldAction::Array(Some(elem_ty)) => {
+                let drop_lbl = self.deep_drop_labels[&elem_ty];
+                self.buf.ldr_uoff64(0, base_reg, off);
+                self.buf.adr(1, drop_lbl);
+                self.buf.bl(self.drop_array_fn_helper);
+            }
+            DropFieldAction::Array(None) => {
+                let f_skip = self.buf.new_label();
+                let f_dec = self.buf.new_label();
+                self.buf.ldr_uoff64(9, base_reg, off);
+                self.buf.cbz(true, 9, f_skip);
+                self.buf.ldur64(10, 9, -8);
+                self.buf.cmp_imm(true, 10, 0);
+                self.buf.b_cond(Cond::Le, f_skip);
+                self.buf.cmp_imm(true, 10, 1);
+                self.buf.b_cond(Cond::Ne, f_dec);
+                self.buf.bl(self.recycle_array_helper);
+                self.buf.b(f_skip);
+                self.buf.bind(f_dec);
+                self.buf.sub_imm64(10, 10, 1);
+                self.buf.stur64(10, 9, -8);
+                self.buf.bind(f_skip);
+            }
+            DropFieldAction::Block(c) => {
+                let f_skip = self.buf.new_label();
+                let f_dec = self.buf.new_label();
+                self.buf.ldr_uoff64(9, base_reg, off);
+                self.buf.cbz(true, 9, f_skip);
+                self.buf.ldur64(10, 9, -8);
+                self.buf.cmp_imm(true, 10, 0);
+                self.buf.b_cond(Cond::Le, f_skip);
+                self.buf.cmp_imm(true, 10, 1);
+                self.buf.b_cond(Cond::Ne, f_dec);
+                self.buf.cbz(true, 28, f_skip);
+                self.buf.ldr_uoff64(10, 28, (c * 8) as u32);
+                self.buf.str_uoff64(10, 9, 0);
+                self.buf.str_uoff64(9, 28, (c * 8) as u32);
+                self.buf.b(f_skip);
+                self.buf.bind(f_dec);
+                self.buf.sub_imm64(10, 10, 1);
+                self.buf.stur64(10, 9, -8);
+                self.buf.bind(f_skip);
+            }
+        }
+    }
+
+    fn emit_deep_drop_helpers(&mut self, needed: &[emela_core::TypeId]) {
+        for &ty in needed {
+            let lbl = self.deep_drop_labels[&ty];
+            let plan = self.deep_drop_plans[&ty].clone();
+            self.buf.bind(lbl);
+            let fast_ret = self.buf.new_label();
+            let dec_only = self.buf.new_label();
+            let recycle = self.buf.new_label();
+            let pop_ret = self.buf.new_label();
+            self.buf.cbz(true, 0, fast_ret);
+            self.buf.ldur64(9, 0, -8);
+            self.buf.cmp_imm(true, 9, 0);
+            self.buf.b_cond(Cond::Le, fast_ret);
+            self.buf.cmp_imm(true, 9, 1);
+            self.buf.b_cond(Cond::Ne, dec_only);
+
+            self.buf.stp_pre(29, 30, 31, -16);
+            self.buf.stp_pre(19, 20, 31, -16);
+            self.buf.mov_reg(19, 0);
+
+            let non_empty: Vec<(usize, Vec<(u32, DropFieldAction)>)> = plan
+                .variants
+                .iter()
+                .enumerate()
+                .filter(|(_, fs)| !fs.is_empty())
+                .map(|(i, fs)| (i, fs.clone()))
+                .collect();
+
+            // Helper to emit a variant's fields with O(1)-stack self-tail-recursion when the
+            // last RC field is `DropFieldAction::DeepType(ty)` (prevents stack overflow on
+            // arbitrarily deep user-defined linked lists / right-spine trees!).
+            let emit_variant_fields = |this: &mut Self,
+                                       fs: &[(u32, DropFieldAction)],
+                                       recycle_lbl: Label,
+                                       tail_lbl: Label| {
+                if let Some(&(tail_off, DropFieldAction::DeepType(t))) = fs.last()
+                    && t == ty
+                {
+                    for &(off, act) in &fs[..fs.len() - 1] {
+                        this.emit_drop_field_action_from_reg(19, off, act);
+                    }
+                    this.buf.ldr_uoff64(0, 19, tail_off); // next self-recursive child
+                    // Recycle current node `x19` onto `plan.class`, then tail-jump to `lbl`!
+                    let skip_push = this.buf.new_label();
+                    this.buf.cbz(true, 28, skip_push);
+                    this.buf.ldr_uoff64(9, 28, (plan.class * 8) as u32);
+                    this.buf.str_uoff64(9, 19, 0);
+                    this.buf.str_uoff64(19, 28, (plan.class * 8) as u32);
+                    this.buf.bind(skip_push);
+                    this.buf.ldp_post(19, 20, 31, 16);
+                    this.buf.ldp_post(29, 30, 31, 16);
+                    this.buf.b(tail_lbl);
+                } else {
+                    for &(off, act) in fs {
+                        this.emit_drop_field_action_from_reg(19, off, act);
+                    }
+                    this.buf.b(recycle_lbl);
+                }
+            };
+
+            if plan.is_enum && plan.variants.len() > 1 {
+                if !non_empty.is_empty() {
+                    self.buf.ldr_uoff64(9, 19, 0); // tag
+                    let var_lbls: Vec<(Label, Vec<(u32, DropFieldAction)>)> = non_empty
+                        .into_iter()
+                        .map(|(v_idx, fs)| {
+                            let vl = self.buf.new_label();
+                            if v_idx <= 4095 {
+                                self.buf.cmp_imm(true, 9, v_idx as u32);
+                            } else {
+                                self.buf.load_imm64(10, v_idx as u64);
+                                self.buf.cmp_reg(true, 9, 10);
+                            }
+                            self.buf.b_cond(Cond::Eq, vl);
+                            (vl, fs)
+                        })
+                        .collect();
+                    self.buf.b(recycle);
+                    for (vl, fs) in var_lbls {
+                        self.buf.bind(vl);
+                        emit_variant_fields(self, &fs, recycle, lbl);
+                    }
+                }
+            } else if let Some((_, fs)) = non_empty.first() {
+                emit_variant_fields(self, fs, recycle, lbl);
+            }
+
+            self.buf.bind(recycle);
+            self.buf.cbz(true, 28, pop_ret);
+            self.buf.ldr_uoff64(9, 28, (plan.class * 8) as u32);
+            self.buf.str_uoff64(9, 19, 0);
+            self.buf.str_uoff64(19, 28, (plan.class * 8) as u32);
+            self.buf.bind(pop_ret);
+            self.buf.ldp_post(19, 20, 31, 16);
+            self.buf.ldp_post(29, 30, 31, 16);
+            self.buf.ret();
+
+            self.buf.bind(dec_only);
+            self.buf.sub_imm64(9, 9, 1);
+            self.buf.stur64(9, 0, -8);
+            self.buf.bind(fast_ret);
+            self.buf.ret();
+        }
+    }
+
     fn is_array_var(&self, f: &Function, v: VarId) -> bool {
         matches!(self.m.core.ty(f.vars[v].ty), emela_core::Type::Array(_))
     }
@@ -5945,42 +6963,67 @@ impl<'a> AArch64Emitter<'a> {
         matches!(op, Operand::Var(v) if self.is_rc_tracked_var(f, *v))
     }
 
+    fn emit_rc_dup_reg(&mut self, r: u32) {
+        let tmp = if r == 10 { 9 } else { 10 };
+        let skip = self.buf.new_label();
+        self.buf.cbz(true, r, skip);
+        self.buf.ldur64(tmp, r, -8);
+        self.buf.cmp_imm(true, tmp, 0);
+        self.buf.b_cond(Cond::Le, skip); // rc == 0 (immortal .rodata) or rc < 0 (sticky-pinned)
+        self.buf.add_imm64(tmp, tmp, 1);
+        self.buf.stur64(tmp, r, -8);
+        self.buf.bind(skip);
+    }
+
     fn emit_rc_dup(&mut self, f: &Function, ctx: &FnCtx, v: VarId) {
         if !self.is_rc_tracked_var(f, v) {
             return;
         }
         let r = self.gpr_operand(ctx, &Operand::Var(v), 9);
-        let skip = self.buf.new_label();
-        self.buf.cbz(true, r, skip);
-        self.buf.ldur64(10, r, -8);
-        self.buf.cmp_imm(true, 10, 0);
-        self.buf.b_cond(Cond::Le, skip); // rc == 0 (immortal .rodata) or rc < 0 (sticky-pinned)
-        self.buf.add_imm64(10, 10, 1);
-        self.buf.stur64(10, r, -8);
-        self.buf.bind(skip);
+        self.emit_rc_dup_reg(r);
     }
 
     fn emit_rc_drop(&mut self, f: &Function, ctx: &FnCtx, v: VarId) {
         if self.is_list_var(f, v) {
-            self.load_var(ctx, v, 9);
-            match list_drop_mode(&self.m.core, f.vars[v].ty) {
-                ListDropMode::Plain => self.buf.bl(self.drop_list_helper),
+            match list_drop_mode(&self.m.core, &self.deep_drop_plans, f.vars[v].ty) {
+                ListDropMode::Plain => {
+                    self.load_var(ctx, v, 9);
+                    self.buf.bl(self.drop_list_helper);
+                }
                 ListDropMode::BlockElem(class) => {
+                    self.load_var(ctx, v, 9);
                     self.buf.movz(17, class as u16, 0);
                     self.buf.bl(self.drop_list_block_helper);
                 }
                 ListDropMode::ListOfList(None) => {
+                    self.load_var(ctx, v, 9);
                     self.buf.movn(17, 0, 0); // x17 = u64::MAX -> plain inner list
                     self.buf.bl(self.drop_list_of_list_helper);
                 }
                 ListDropMode::ListOfList(Some(class)) => {
+                    self.load_var(ctx, v, 9);
                     self.buf.movz(17, class as u16, 0);
                     self.buf.bl(self.drop_list_of_list_helper);
+                }
+                ListDropMode::DeepElem(elem_ty) => {
+                    let drop_lbl = self.deep_drop_labels[&elem_ty];
+                    self.load_var(ctx, v, 0);
+                    self.buf.adr(1, drop_lbl);
+                    self.buf.bl(self.drop_list_fn_helper);
                 }
             }
             return;
         }
         if self.is_array_var(f, v) {
+            if let Some(elem_ty) =
+                array_deep_elem(&self.m.core, &self.deep_drop_plans, f.vars[v].ty)
+            {
+                let drop_lbl = self.deep_drop_labels[&elem_ty];
+                self.load_var(ctx, v, 0);
+                self.buf.adr(1, drop_lbl);
+                self.buf.bl(self.drop_array_fn_helper);
+                return;
+            }
             let r = self.gpr_operand(ctx, &Operand::Var(v), 9);
             let skip = self.buf.new_label();
             let dec_only = self.buf.new_label();
@@ -6004,7 +7047,14 @@ impl<'a> AArch64Emitter<'a> {
         let Some(class) = rc_block_size_class(&self.m.core, f.vars[v].ty) else {
             return;
         };
-        let shallow_fields = shallow_rc_fields(&self.m.core, f.vars[v].ty);
+        let shallow_fields = shallow_rc_fields(&self.m.core, &self.deep_drop_plans, f.vars[v].ty);
+        if shallow_fields.is_none()
+            && let Some(&drop_lbl) = self.deep_drop_labels.get(&f.vars[v].ty)
+        {
+            self.load_var(ctx, v, 0);
+            self.buf.bl(drop_lbl);
+            return;
+        }
         let r = self.gpr_operand(ctx, &Operand::Var(v), 9);
         let skip = self.buf.new_label();
         let dec_only = self.buf.new_label();
@@ -6054,6 +7104,9 @@ impl<'a> AArch64Emitter<'a> {
                 ShallowDropField::List(ListDropMode::ListOfList(Some(c))) => {
                     self.buf.movz(17, c as u16, 0);
                     self.buf.bl(self.drop_list_of_list_helper);
+                }
+                ShallowDropField::List(ListDropMode::DeepElem(_)) => {
+                    unreachable!("DeepElem lists are handled via deep_drop_plans, never shallow")
                 }
                 ShallowDropField::Array => {
                     let f_skip = self.buf.new_label();
@@ -6904,7 +7957,7 @@ impl<'a> AArch64Emitter<'a> {
             // so `iv_next = iv + 1` must never overwrite `fb.iv` before the fused store!
             coalesced.retain(|_, &mut lv| lv != fb.iv);
         }
-        let is_leaf = !fn_has_calls(f, body);
+        let is_leaf = !fn_has_calls(&self.m.core, &self.deep_drop_plans, f, body);
 
         // Assign straight-line call-free local integer temporaries to caller-saved `x12..=x15`
         // (or `x12` inside `IfConvRecur` leaves so `x13..=x15` hold up to 3 leaf outputs with ZERO
@@ -9037,19 +10090,34 @@ impl<'a> AArch64Emitter<'a> {
                         self.store_var(ctx, d, 9);
                     } else {
                         // Heap enum/record object: [u64 tag, field_0, field_1, ...]
-                        let shallow = shallow_rc_fields(&self.m.core, f.vars[d].ty);
+                        let shallow =
+                            shallow_rc_fields(&self.m.core, &self.deep_drop_plans, f.vars[d].ty);
+                        let has_deep = self.deep_drop_plans.contains_key(&f.vars[d].ty);
                         if let Some(old_v) = reuse_var {
                             // Perceus static constructor reuse (`LirRules::reuse`): release old
-                            // shallow RC fields using `old_v`'s exact type before overwriting!
+                            // RC fields using `old_v`'s exact type before overwriting!
                             debug_assert_eq!(f.vars[old_v].ty, f.vars[d].ty);
                             self.load_var(ctx, old_v, 11);
-                            if let Some(old_fields) =
-                                shallow_rc_fields(&self.m.core, f.vars[old_v].ty)
-                                && !old_fields.is_empty()
+                            if let Some(old_fields) = shallow_rc_fields(
+                                &self.m.core,
+                                &self.deep_drop_plans,
+                                f.vars[old_v].ty,
+                            ) && !old_fields.is_empty()
                             {
                                 self.buf.mov_reg(16, 11);
                                 self.emit_drop_shallow_fields_x16(&old_fields);
                                 self.buf.mov_reg(11, 16);
+                            } else if let Some(plan) = self.deep_drop_plans.get(&f.vars[old_v].ty)
+                                && let Some(v_fields) = plan.variants.get(ctor.variant)
+                                && !v_fields.is_empty()
+                            {
+                                let v_fields = v_fields.clone();
+                                self.buf.stp_pre(11, 31, 31, -16);
+                                for (off, act) in v_fields {
+                                    self.buf.ldr_uoff64(11, 31, 0);
+                                    self.emit_drop_field_action_from_reg(11, off, act);
+                                }
+                                self.buf.ldp_post(11, 10, 31, 16);
                             }
                         } else if let Some(class) = rc_block_size_class(&self.m.core, f.vars[d].ty)
                         {
@@ -9065,7 +10133,7 @@ impl<'a> AArch64Emitter<'a> {
                             self.buf.load_imm64(9, ctor.variant as u64);
                             self.buf.str_uoff64(9, 11, 0);
                         }
-                        let pin_fields = shallow.is_none();
+                        let pin_fields = shallow.is_none() && !has_deep;
                         for (i, arg) in args.iter().enumerate() {
                             if pin_fields && self.is_rc_tracked_operand(f, arg) {
                                 self.load_operand(ctx, arg, 9);
@@ -9123,7 +10191,10 @@ impl<'a> AArch64Emitter<'a> {
                             self.emit_inline_alloc(bytes, 11);
                         }
                         self.store_var(ctx, d, 11);
-                        let pin_fields = shallow_rc_fields(&self.m.core, f.vars[d].ty).is_none();
+                        let pin_fields =
+                            shallow_rc_fields(&self.m.core, &self.deep_drop_plans, f.vars[d].ty)
+                                .is_none()
+                                && !self.deep_drop_plans.contains_key(&f.vars[d].ty);
                         for (i, elem) in elems.iter().enumerate() {
                             self.load_operand(ctx, elem, 9);
                             if pin_fields && self.is_rc_tracked_operand(f, elem) {
@@ -9154,7 +10225,11 @@ impl<'a> AArch64Emitter<'a> {
                         self.buf.sub_reg(false, 10, lim_r, iv_r);
                         let arr_r = self.gpr_operand(ctx, &Operand::Var(fb.acc), 11);
                         self.load_operand(ctx, &elems[0], 9);
-                        if self.is_rc_tracked_operand(f, &elems[0]) {
+                        if !matches!(
+                            list_drop_mode(&self.m.core, &self.deep_drop_plans, f.vars[d].ty),
+                            ListDropMode::DeepElem(_)
+                        ) && self.is_rc_tracked_operand(f, &elems[0])
+                        {
                             self.emit_pin_rc_shared_reg(9);
                         }
                         self.buf.str_reg_lsl3(9, arr_r, 10);
@@ -9169,7 +10244,7 @@ impl<'a> AArch64Emitter<'a> {
                     }
                     self.store_var(ctx, d, 9);
                     let pin_elems = matches!(
-                        list_drop_mode(&self.m.core, f.vars[d].ty),
+                        list_drop_mode(&self.m.core, &self.deep_drop_plans, f.vars[d].ty),
                         ListDropMode::Plain
                     );
                     for elem in elems.iter().rev() {
@@ -9845,7 +10920,22 @@ impl<'a> AArch64Emitter<'a> {
                 self.load_operand(ctx, &args[0], 0);
                 self.buf.bl(self.array_from_list_helper);
                 if let Some(d) = dst {
-                    if let emela_core::Type::Array(inner) = self.m.core.ty(f.vars[d].ty)
+                    if array_deep_elem(&self.m.core, &self.deep_drop_plans, f.vars[d].ty).is_some()
+                    {
+                        // Array owns a reference to each copied deep-drop element: dup `1..=len`!
+                        self.buf.ldr_uoff64(11, 0, 0); // len
+                        self.buf.movz(16, 1, 0);
+                        let dup_lp = self.buf.new_label();
+                        let dup_done = self.buf.new_label();
+                        self.buf.bind(dup_lp);
+                        self.buf.cmp_reg(true, 16, 11);
+                        self.buf.b_cond(Cond::Gt, dup_done);
+                        self.buf.ldr_reg_lsl3(9, 0, 16);
+                        self.emit_rc_dup_reg(9);
+                        self.buf.add_imm64(16, 16, 1);
+                        self.buf.b(dup_lp);
+                        self.buf.bind(dup_done);
+                    } else if let emela_core::Type::Array(inner) = self.m.core.ty(f.vars[d].ty)
                         && self.is_rc_tracked_type(*inner)
                     {
                         // Pin RC-tracked elements copied from List so dropping the List never frees them!
@@ -9870,6 +10960,22 @@ impl<'a> AArch64Emitter<'a> {
                 self.load_operand(ctx, &args[0], 0);
                 self.buf.bl(self.array_to_list_helper);
                 if let Some(d) = dst {
+                    if matches!(
+                        list_drop_mode(&self.m.core, &self.deep_drop_plans, f.vars[d].ty),
+                        ListDropMode::DeepElem(_)
+                    ) {
+                        // Returned List owns its deep-drop elements: dup every head!
+                        self.buf.mov_reg(11, 0);
+                        let dl_lp = self.buf.new_label();
+                        let dl_done = self.buf.new_label();
+                        self.buf.bind(dl_lp);
+                        self.buf.cbz(true, 11, dl_done);
+                        self.buf.ldr_uoff64(9, 11, 0);
+                        self.emit_rc_dup_reg(9);
+                        self.buf.ldr_uoff64(11, 11, 8);
+                        self.buf.b(dl_lp);
+                        self.buf.bind(dl_done);
+                    }
                     self.store_var(ctx, d, 0);
                 }
             }
@@ -9885,6 +10991,17 @@ impl<'a> AArch64Emitter<'a> {
                 self.load_operand(ctx, &args[1], 1);
                 self.buf.bl(self.array_get_helper);
                 if let Some(d) = dst {
+                    if let Operand::Var(arr_v) = &args[0]
+                        && array_deep_elem(&self.m.core, &self.deep_drop_plans, f.vars[*arr_v].ty)
+                            .is_some()
+                    {
+                        let ag_none = self.buf.new_label();
+                        self.buf.ldr_uoff64(9, 0, 0); // tag: 0 = Some, 1 = None
+                        self.buf.cbnz(true, 9, ag_none);
+                        self.buf.ldr_uoff64(9, 0, 8); // elem
+                        self.emit_rc_dup_reg(9);
+                        self.buf.bind(ag_none);
+                    }
                     self.store_var(ctx, d, 0);
                 }
             }
@@ -9916,6 +11033,11 @@ impl<'a> AArch64Emitter<'a> {
                     } else {
                         let out = Self::gpr_dst(ctx, dst, 9);
                         self.buf.ldr_reg_lsl3(out, arr, eff_idx);
+                        if array_deep_elem(&self.m.core, &self.deep_drop_plans, f.vars[*arr_v].ty)
+                            .is_some()
+                        {
+                            self.emit_rc_dup_reg(out);
+                        }
                         self.finish_gpr_dst(ctx, dst, out);
                     }
                     return;
@@ -9947,6 +11069,12 @@ impl<'a> AArch64Emitter<'a> {
                     self.buf.bind(oob);
                     self.load_operand(ctx, &args[2], out);
                     self.buf.bind(done);
+                    if let Operand::Var(arr_v) = &args[0]
+                        && array_deep_elem(&self.m.core, &self.deep_drop_plans, f.vars[*arr_v].ty)
+                            .is_some()
+                    {
+                        self.emit_rc_dup_reg(out);
+                    }
                     self.finish_gpr_dst(ctx, dst, out);
                 }
             }
@@ -9980,6 +11108,12 @@ impl<'a> AArch64Emitter<'a> {
                 } else {
                     let out = Self::gpr_dst(ctx, dst, 9);
                     self.buf.ldr_reg_lsl3(out, arr, eff_idx);
+                    if let Operand::Var(arr_v) = &args[0]
+                        && array_deep_elem(&self.m.core, &self.deep_drop_plans, f.vars[*arr_v].ty)
+                            .is_some()
+                    {
+                        self.emit_rc_dup_reg(out);
+                    }
                     self.finish_gpr_dst(ctx, dst, out);
                 }
             }
@@ -9987,10 +11121,19 @@ impl<'a> AArch64Emitter<'a> {
                 self.load_operand(ctx, &args[0], 0);
                 self.load_operand(ctx, &args[1], 1);
                 self.load_operand(ctx, &args[2], 2);
-                if self.is_rc_tracked_operand(f, &args[2]) {
-                    self.emit_pin_rc_shared_reg(2);
+                if let Operand::Var(arr_v) = &args[0]
+                    && let Some(elem_ty) =
+                        array_deep_elem(&self.m.core, &self.deep_drop_plans, f.vars[*arr_v].ty)
+                {
+                    let drop_lbl = self.deep_drop_labels[&elem_ty];
+                    self.buf.adr(3, drop_lbl);
+                    self.buf.bl(self.array_set_rc_helper);
+                } else {
+                    if self.is_rc_tracked_operand(f, &args[2]) {
+                        self.emit_pin_rc_shared_reg(2);
+                    }
+                    self.buf.bl(self.array_set_helper);
                 }
-                self.buf.bl(self.array_set_helper);
                 if let Some(d) = dst {
                     self.store_var(ctx, d, 0);
                 }
@@ -10001,6 +11144,21 @@ impl<'a> AArch64Emitter<'a> {
                 self.load_operand(ctx, &args[2], 2);
                 self.buf.bl(self.array_slice_helper);
                 if let Some(d) = dst {
+                    if array_deep_elem(&self.m.core, &self.deep_drop_plans, f.vars[d].ty).is_some()
+                    {
+                        self.buf.ldr_uoff64(11, 0, 0);
+                        self.buf.movz(16, 1, 0);
+                        let dup_lp = self.buf.new_label();
+                        let dup_done = self.buf.new_label();
+                        self.buf.bind(dup_lp);
+                        self.buf.cmp_reg(true, 16, 11);
+                        self.buf.b_cond(Cond::Gt, dup_done);
+                        self.buf.ldr_reg_lsl3(9, 0, 16);
+                        self.emit_rc_dup_reg(9);
+                        self.buf.add_imm64(16, 16, 1);
+                        self.buf.b(dup_lp);
+                        self.buf.bind(dup_done);
+                    }
                     self.store_var(ctx, d, 0);
                 }
             }
@@ -10008,6 +11166,21 @@ impl<'a> AArch64Emitter<'a> {
                 self.load_operand(ctx, &args[0], 0);
                 self.buf.bl(self.array_concat_helper);
                 if let Some(d) = dst {
+                    if array_deep_elem(&self.m.core, &self.deep_drop_plans, f.vars[d].ty).is_some()
+                    {
+                        self.buf.ldr_uoff64(11, 0, 0);
+                        self.buf.movz(16, 1, 0);
+                        let dup_lp = self.buf.new_label();
+                        let dup_done = self.buf.new_label();
+                        self.buf.bind(dup_lp);
+                        self.buf.cmp_reg(true, 16, 11);
+                        self.buf.b_cond(Cond::Gt, dup_done);
+                        self.buf.ldr_reg_lsl3(9, 0, 16);
+                        self.emit_rc_dup_reg(9);
+                        self.buf.add_imm64(16, 16, 1);
+                        self.buf.b(dup_lp);
+                        self.buf.bind(dup_done);
+                    }
                     self.store_var(ctx, d, 0);
                 }
             }
@@ -10017,10 +11190,11 @@ impl<'a> AArch64Emitter<'a> {
                 self.load_operand(ctx, &args[2], 2);
                 self.buf.bl(self.array_map_range_helper);
                 if let Some(d) = dst {
-                    if let emela_core::Type::Array(inner) = self.m.core.ty(f.vars[d].ty)
+                    if array_deep_elem(&self.m.core, &self.deep_drop_plans, f.vars[d].ty).is_none()
+                        && let emela_core::Type::Array(inner) = self.m.core.ty(f.vars[d].ty)
                         && self.is_rc_tracked_type(*inner)
                     {
-                        // Array of tracked RC elements (`Array[Array[_]]` / `Array[Point]`):
+                        // Array of untracked RC elements (`Array[Array[_]]` / `Array[Point]`):
                         // pin each element as sticky-shared using scratch-only regs (x9, x10, x11, x16)!
                         self.buf.ldr_uoff64(11, 0, 0); // len
                         self.buf.movz(16, 1, 0);
