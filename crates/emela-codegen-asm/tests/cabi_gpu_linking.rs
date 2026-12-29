@@ -48,10 +48,7 @@ impl DynBuilder {
     }
 
     fn import(&mut self, dylib_idx: usize, sym: &str) -> Label {
-        let mut flat = 0usize;
-        for d in 0..dylib_idx {
-            flat += self.dylib_syms[d].len();
-        }
+        let flat: usize = self.dylib_syms[..dylib_idx].iter().map(Vec::len).sum();
         if let Some(pos) = self.dylib_syms[dylib_idx].iter().position(|s| s == sym) {
             return self.stub_labels[flat + pos];
         }
@@ -95,8 +92,7 @@ impl DynBuilder {
     fn build(mut self, ident: &str, opts: DynamicMachoOptions<'_>) -> Vec<u8> {
         let text_len = self.asm.code_len();
         let total_imports = self.stub_labels.len();
-        for i in 0..total_imports {
-            let lbl = self.stub_labels[i];
+        for &lbl in &self.stub_labels {
             self.asm.bind(lbl);
             // 12-byte placeholder patched by `emit_arm64_dynamic_executable`
             self.asm.emit(0xD503_201F);

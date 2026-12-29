@@ -298,10 +298,7 @@ impl SysVX64Builder {
         }
     }
     fn import(&mut self, lib_idx: usize, sym: &str) -> Label {
-        let mut flat = 0usize;
-        for l in 0..lib_idx {
-            flat += self.lib_syms[l].len();
-        }
+        let flat: usize = self.lib_syms[..lib_idx].iter().map(Vec::len).sum();
         if let Some(pos) = self.lib_syms[lib_idx].iter().position(|s| s == sym) {
             return self.stub_labels[flat + pos];
         }
