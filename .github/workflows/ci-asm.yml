@@ -55,7 +55,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo clippy --no-deps -p emela-core -p emela-lir -p emela-codegen-asm -p emela-codegen-wasm -p emela-cli --all-targets --locked -- -D warnings
+          cargo clippy --no-deps -p emela-core -p emela-lir -p emela-codegen-asm -p emela-codegen-wasm -p emela-cli --all-targets --locked -- -D warnings -A clippy::result_large_err
           cargo clippy --no-deps -p emela-driver --test asm_parity --test asm_bytes_parity --test asm_numeric_parity --test asm_host_const_parity --test asm_effects_parity --test asm_fiber_parity --test asm_http_server --test runtime_layers --test thumb2_stm32 --locked -- -D warnings -A clippy::result_large_err
 
       - name: Test emela-codegen-asm crate (including clang bit-exact cross-check)

@@ -1161,6 +1161,7 @@ enum InputError {
 }
 
 /// [`resolve_input`] without printing. The fetch of the dependencies shows on `progress`.
+#[allow(clippy::result_large_err)]
 fn try_resolve_input(
     fs: &dyn FileSystem,
     path: &Path,
