@@ -402,20 +402,51 @@ fn display_name(name: &str) -> &str {
     name.split(['$', '[']).next().unwrap_or(name)
 }
 
-fn seq_has_fiber(f: &Function, seq_id: SeqId) -> bool {
+/// A single suspending strand also uses Scheduler.in_place and rethrows its
+/// result with CauseRaise. Classify the scheduler entry points that request
+/// concurrency, not the kernel operations shared by its implementation.
+fn uses_fibers(m: &Module, f: &Function) -> bool {
+    !f.name.starts_with("Rootstock.Scheduler.")
+        && f.body.is_some_and(|body| seq_has_fiber(m, f, body))
+}
+
+fn scheduler_concurrency(name: &str) -> bool {
+    matches!(
+        display_name(name),
+        "Rootstock.Scheduler.scope"
+            | "Rootstock.Scheduler.fork"
+            | "Rootstock.Scheduler.join"
+            | "Rootstock.Scheduler.attempt"
+            | "Rootstock.Scheduler.begin"
+            | "Rootstock.Scheduler.sleep_until"
+    )
+}
+
+fn seq_has_fiber(m: &Module, f: &Function, seq_id: SeqId) -> bool {
     let seq = &f.seqs[seq_id];
     for &sid in &seq.stmts {
         match &f.stmts[sid] {
             Stmt::Let {
                 value, on_defect, ..
             } => {
+                if let Value::Call {
+                    callee: crate::Callee::Direct(id),
+                    ..
+                }
+                | Value::FnRef(id) = value
+                    && scheduler_concurrency(&m.functions[*id].name)
+                {
+                    return true;
+                }
                 let hit = match value {
-                    Value::Fiber { .. } => true,
-                    Value::Closure(cls) => seq_has_fiber(f, cls.body),
+                    Value::Fiber { op, .. } => {
+                        !matches!(op, emela_core::FiberOp::CauseRaise { .. })
+                    }
+                    Value::Closure(cls) => seq_has_fiber(m, f, cls.body),
                     Value::Call {
                         on_fail: Some(OnFail::Handle { body, .. }),
                         ..
-                    } => seq_has_fiber(f, *body),
+                    } => seq_has_fiber(m, f, *body),
                     Value::Const(_)
                     | Value::Prim { .. }
                     | Value::Call { .. }
@@ -440,29 +471,29 @@ fn seq_has_fiber(f: &Function, seq_id: SeqId) -> bool {
                     | Value::Runtime { .. }
                     | Value::Coerce(_) => false,
                 };
-                if hit || on_defect.is_some_and(|d| seq_has_fiber(f, d)) {
+                if hit || on_defect.is_some_and(|d| seq_has_fiber(m, f, d)) {
                     return true;
                 }
             }
             Stmt::If { then, else_, .. } => {
-                if seq_has_fiber(f, *then) || seq_has_fiber(f, *else_) {
+                if seq_has_fiber(m, f, *then) || seq_has_fiber(m, f, *else_) {
                     return true;
                 }
             }
             Stmt::Switch { cases, default, .. } => {
-                if cases.iter().any(|c| seq_has_fiber(f, c.body))
-                    || default.is_some_and(|d| seq_has_fiber(f, d))
+                if cases.iter().any(|c| seq_has_fiber(m, f, c.body))
+                    || default.is_some_and(|d| seq_has_fiber(m, f, d))
                 {
                     return true;
                 }
             }
             Stmt::Loop { body, .. } | Stmt::Block { body, .. } => {
-                if seq_has_fiber(f, *body) {
+                if seq_has_fiber(m, f, *body) {
                     return true;
                 }
             }
             Stmt::Protect { body, cleanup, .. } => {
-                if seq_has_fiber(f, *body) || seq_has_fiber(f, *cleanup) {
+                if seq_has_fiber(m, f, *body) || seq_has_fiber(m, f, *cleanup) {
                     return true;
                 }
             }
@@ -483,16 +514,20 @@ fn seq_has_suspending(f: &Function, seq_id: SeqId) -> bool {
                     Value::Runtime { op, .. } => match op {
                         RuntimeOp::Hold
                         | RuntimeOp::Unhold
-                        | RuntimeOp::Yield
-                        | RuntimeOp::YieldPerform => true,
+                        | RuntimeOp::Released
+                        | RuntimeOp::Point => true,
                         RuntimeOp::ShowString
                         | RuntimeOp::Concat
                         | RuntimeOp::DebugPrint
-                        | RuntimeOp::Retire
+                        | RuntimeOp::Release
                         | RuntimeOp::Defect
                         | RuntimeOp::DefectAt
                         | RuntimeOp::DefectTake
-                        | RuntimeOp::DefectResume => false,
+                        | RuntimeOp::DefectResume
+                        | RuntimeOp::ReleaseFailed
+                        | RuntimeOp::ReleaseRaised
+                        | RuntimeOp::ArrayOwn
+                        | RuntimeOp::ArrayNew => false,
                     },
                     Value::Closure(cls) => cls.suspends || seq_has_suspending(f, cls.body),
                     Value::Call {
@@ -624,7 +659,7 @@ pub fn validate_capabilities_and_scheduler(
                         ),
                     );
                 }
-                if f.body.is_some_and(|body| seq_has_fiber(f, body)) {
+                if uses_fibers(m, f) {
                     push_unique(
                         &mut errors,
                         &mut seen,
@@ -639,7 +674,7 @@ pub fn validate_capabilities_and_scheduler(
                 }
             }
             SchedulerPolicy::DirectSuspend => {
-                if f.body.is_some_and(|body| seq_has_fiber(f, body)) {
+                if uses_fibers(m, f) {
                     push_unique(
                         &mut errors,
                         &mut seen,
@@ -969,17 +1004,21 @@ pub fn validate_no_heap(
 
 fn runtime_op_allocates(op: RuntimeOp) -> bool {
     match op {
-        RuntimeOp::ShowString | RuntimeOp::Concat => true,
+        RuntimeOp::ShowString | RuntimeOp::Concat | RuntimeOp::ArrayOwn | RuntimeOp::ArrayNew => {
+            true
+        }
         RuntimeOp::DebugPrint
-        | RuntimeOp::Retire
+        | RuntimeOp::Release
         | RuntimeOp::Defect
         | RuntimeOp::DefectAt
         | RuntimeOp::DefectTake
         | RuntimeOp::DefectResume
         | RuntimeOp::Hold
         | RuntimeOp::Unhold
-        | RuntimeOp::Yield
-        | RuntimeOp::YieldPerform => false,
+        | RuntimeOp::Released
+        | RuntimeOp::ReleaseFailed
+        | RuntimeOp::ReleaseRaised
+        | RuntimeOp::Point => false,
     }
 }
 
@@ -1040,9 +1079,11 @@ pub fn builtin_allocates(op: Builtin) -> bool {
         | Builtin::FloatRound
         | Builtin::FloatTruncate
         | Builtin::BytesSize
+        | Builtin::BytesGetOr
         | Builtin::ArraySize
         | Builtin::ArrayGetOr
         | Builtin::ArrayLoadUnchecked
+        | Builtin::ArrayStoreUnchecked
         | Builtin::Panic
         | Builtin::Todo
         | Builtin::Dbg
@@ -1099,6 +1140,7 @@ pub fn builtin_allocates(op: Builtin) -> bool {
         | Builtin::BytesDecodeValidUtf8
         | Builtin::ArrayFromList
         | Builtin::ArrayToList
+        | Builtin::ArrayFill
         | Builtin::ArrayGet
         | Builtin::ArraySet
         | Builtin::ArraySlice

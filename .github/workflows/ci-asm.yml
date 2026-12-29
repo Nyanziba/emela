@@ -55,7 +55,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo clippy --no-deps -p emela-core -p emela-lir -p emela-codegen-asm -p emela-codegen-wasm -p emela-cli --all-targets --locked -- -D warnings
+          cargo clippy --no-deps -p emela-core -p emela-lir -p emela-codegen-asm -p emela-codegen-wasm -p emela-cli --all-targets --locked -- -D warnings -A clippy::result_large_err
           cargo clippy --no-deps -p emela-driver --test asm_parity --test asm_bytes_parity --test asm_numeric_parity --test asm_host_const_parity --test asm_effects_parity --test asm_fiber_parity --test asm_http_server --test runtime_layers --test thumb2_stm32 --locked -- -D warnings -A clippy::result_large_err
 
       - name: Test emela-codegen-asm crate (including clang bit-exact cross-check)
@@ -110,7 +110,7 @@ jobs:
           [pome]
           name = "asm_ci_e2e"
           version = "0.1.0"
-          emela = "0.29.2"
+          emela = "0.29.3"
           EOF
           cat > "$TMP/src/main.emel" <<'EOF'
           import Std.Process.{ExitCode, exit_code}
@@ -616,7 +616,7 @@ jobs:
               with tempfile.TemporaryDirectory() as tmp:
                   os.makedirs(os.path.join(tmp, "src"))
                   with open(os.path.join(tmp, "Pome.toml"), "w") as f:
-                      f.write('[pome]\nname = "bench"\nversion = "0.1.0"\nemela = "0.29.2"\n')
+                      f.write('[pome]\nname = "bench"\nversion = "0.1.0"\nemela = "0.29.3"\n')
                   with open(os.path.join(tmp, "src", "main.emel"), "w") as f:
                       f.write(src)
 
@@ -708,7 +708,7 @@ jobs:
           [pome]
           name = "asm_selfhost_smoke"
           version = "0.1.0"
-          emela = "0.29.2"
+          emela = "0.29.3"
           EOF
           cat > "$TMP/src/main.emel" <<'EOF'
           import Std.Process.{ExitCode, exit_code}
@@ -748,7 +748,7 @@ jobs:
           [pome]
           name = "asm_selfhost_smoke"
           version = "0.1.0"
-          emela = "0.29.2"
+          emela = "0.29.3"
           "@
             Set-Content -Path (Join-Path $tmp "src\main.emel") -Value @"
           import Std.Process.{ExitCode, exit_code}

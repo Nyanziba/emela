@@ -7,6 +7,7 @@ use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
 use emela_resolve::{DiagnosticKind, DirEntry, Import, ModuleId, SourceFs};
+use emela_syntax::SyntaxFeatures;
 use la_arena::ArenaMap;
 
 use crate::check::analysis::Analysis;
@@ -20,6 +21,7 @@ use crate::ide::nav::{NavTarget, RenameError};
 use crate::ide::signature::SignatureInfo;
 use crate::ide::tokens::SemanticToken;
 use crate::output::{BuildOutput, write_output};
+use crate::profile::Profiler;
 use crate::project::{ENTRY_FILE, Input, PROJECT_FILE, TEST_DIR};
 use crate::run::{
     Output, ProgramCommand, RunOutput, native_command, node_command, wasmtime_command,
@@ -64,12 +66,13 @@ impl CoreSource {
 
 /// The path of the copy of a bundled module's source, relative to the directory of copies
 /// (`[lsp.bundled-source]`): `core/list.emel` for `List`, `core/prelude.emel` for the Prelude,
-/// `std/console.emel` for `Std.Console` and `std/dynamic/number.emel` for `Std.Dynamic.Number`.
+/// `std/console.emel` for `Std.Console`, `std/dynamic/number.emel` for `Std.Dynamic.Number` and
+/// `rootstock/repr.emel` for `Rootstock.Repr`.
 /// These are the paths of the sources under `lib/` in `emela-core`.
 pub fn bundled_path(module: &str) -> PathBuf {
     let mut path = PathBuf::from(emela_core::lib_dir(module));
     let rest = match module.split_once('.') {
-        Some((emela_core::STD, rest)) => rest,
+        Some((emela_core::STD | emela_core::ROOTSTOCK, rest)) => rest,
         _ => module,
     };
     push_module_path(&mut path, rest);
@@ -128,7 +131,15 @@ pub trait Frontend {
     ///
     /// Lexing is left to the frontend because `emela_syntax::parse` lexes again and returns the
     /// lexer diagnostics too; lexing in the pipeline as well would report them twice.
-    fn parse(&mut self, module: ModuleId, file: FileId, source: &SourceFile) -> Parsed;
+    ///
+    /// `features` are the experimental features of the module that change how it is read.
+    fn parse(
+        &mut self,
+        module: ModuleId,
+        file: FileId,
+        source: &SourceFile,
+        features: SyntaxFeatures,
+    ) -> Parsed;
 
     /// Called once after all read modules are parsed and imports checked. `order` is the
     /// dependency order of the read modules only. Not called if imports are cyclic, since there
@@ -319,6 +330,12 @@ pub trait Backend<P> {
     fn runner(&self) -> Runner {
         Runner::Node
     }
+
+    /// The profiler to run what [`Backend::finish`] returned under (`[cmd.profile]`), if any. Only
+    /// for [`Runner::Native`].
+    fn profiler(&self) -> Option<Profiler> {
+        None
+    }
 }
 
 /// How the built program runs.
@@ -341,8 +358,14 @@ pub struct LexOnly;
 impl Frontend for LexOnly {
     type Program = ();
 
-    fn parse(&mut self, _: ModuleId, file: FileId, source: &SourceFile) -> Parsed {
-        let lexed = emela_syntax::lex(source.text());
+    fn parse(
+        &mut self,
+        _: ModuleId,
+        file: FileId,
+        source: &SourceFile,
+        features: SyntaxFeatures,
+    ) -> Parsed {
+        let lexed = emela_syntax::lex_with(source.text(), features);
         Parsed {
             imports: Vec::new(),
             diagnostics: lexed
@@ -508,7 +531,8 @@ pub fn check<F: Frontend>(
         };
         let file = analysis.sources.add(path, text);
         analysis.files.insert(module, file);
-        let parsed = frontend.parse(module, file, &analysis.sources[file]);
+        let features = analysis.modules.syntax_features(module);
+        let parsed = frontend.parse(module, file, &analysis.sources[file], features);
         file_diagnostics.insert(module, parsed.diagnostics);
         if input.single_file {
             for import in &parsed.imports {
@@ -627,6 +651,29 @@ fn build_with<F: Frontend, B: Backend<F::Program>>(
     out_dir: &Path,
     require_main: bool,
 ) -> (Analysis, Option<PathBuf>) {
+    let (mut analysis, emitted) = emit_with(fs, input, frontend, backend, out_dir, require_main);
+    let Some((_, entry)) = emitted else {
+        return (analysis, None);
+    };
+    match backend.finish(out_dir, entry) {
+        Ok(entry) => (analysis, Some(entry)),
+        Err(diagnostics) => {
+            analysis.diagnostics.extend(diagnostics);
+            (analysis, None)
+        }
+    }
+}
+
+/// [`build_with`] up to the written output, without [`Backend::finish`]. Returns the output and
+/// the path of its entry.
+pub(crate) fn emit_with<F: Frontend, B: Backend<F::Program>>(
+    fs: &dyn FileSystem,
+    input: &Input,
+    frontend: &mut F,
+    backend: &mut B,
+    out_dir: &Path,
+    require_main: bool,
+) -> (Analysis, Option<(BuildOutput, PathBuf)>) {
     let (mut analysis, program) = check(fs, input, frontend);
     if input.entry.is_none() {
         analysis.diagnostics.push(
@@ -675,17 +722,10 @@ fn build_with<F: Frontend, B: Backend<F::Program>>(
             return (analysis, None);
         }
     };
-    let entry = match write_output(out_dir, &output) {
-        Ok(entry) => entry,
+    match write_output(out_dir, &output) {
+        Ok(entry) => (analysis, Some((output, entry))),
         Err(diagnostic) => {
             analysis.diagnostics.push(diagnostic);
-            return (analysis, None);
-        }
-    };
-    match backend.finish(out_dir, entry) {
-        Ok(entry) => (analysis, Some(entry)),
-        Err(diagnostics) => {
-            analysis.diagnostics.extend(diagnostics);
             (analysis, None)
         }
     }
@@ -736,7 +776,13 @@ pub fn run<F: Frontend, B: Backend<F::Program>>(
             };
             node_command(&options.js_host, &script, &options.args)
         }),
-        Runner::Native => Ok(native_command(&entry, &options.args)),
+        Runner::Native => {
+            let command = native_command(&entry, &options.args);
+            match backend.profiler() {
+                Some(profiler) => profiler.check().map(|()| command.with_profiler(profiler)),
+                None => Ok(command),
+            }
+        }
         Runner::Wasmtime if server => wasmtime_serve_command(&entry, &options.args),
         Runner::Wasmtime => wasmtime_command(&entry, &options.args),
         Runner::BuildOnly => unreachable!("build-only backends return before generating a command"),
@@ -794,6 +840,7 @@ mod tests {
             ("UInt64", "core/uint64.emel"),
             ("Std.FileSystem", "std/file_system.emel"),
             ("Std.Dynamic.Number", "std/dynamic/number.emel"),
+            ("Rootstock.Runtime", "rootstock/runtime.emel"),
         ] {
             assert_eq!(bundled_path(module), PathBuf::from(path), "{module}");
         }

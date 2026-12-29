@@ -45,6 +45,7 @@ mod members;
 mod methods;
 mod operators;
 mod patterns;
+mod pure;
 mod refs;
 mod suspend;
 mod with;
@@ -117,6 +118,28 @@ pub(crate) struct BodyTypes {
     pub(crate) layer_members: Vec<(DefId, Vec<Option<crate::decl::layer::LayerMemberOpened>>)>,
     /// Layers → per member, the capability-set arguments passed to a nested layer.
     pub(crate) layer_cap_args: Vec<(DefId, Vec<Vec<Row>>)>,
+    pub(crate) waiting_parts: Vec<WaitingPart>,
+    pub(crate) non_suspending_bodies: Vec<NonSuspendingBody>,
+}
+
+/// An init or a release whose R is not Immediate, for [`crate::check::waiting_handlers`].
+pub(crate) struct WaitingPart {
+    pub(crate) handler: DefId,
+    /// Otherwise init.
+    pub(crate) release: bool,
+    /// Whether its body contains a call that may suspend.
+    pub(crate) waits: bool,
+    /// The `with` expressions in its body, outside anonymous functions.
+    pub(crate) withs: Vec<ExprId>,
+}
+
+/// A body that must not suspend (E4303) and whose R is not Immediate, for
+/// [`crate::check::waiting_handlers`].
+pub(crate) struct NonSuspendingBody {
+    /// The `with` expressions in it, outside anonymous functions.
+    pub(crate) withs: Vec<ExprId>,
+    /// E4303 for the body, without the call.
+    pub(crate) kind: DiagnosticKind,
 }
 
 /// A handler operation body ([`BodyInfer::infer_handler`]), used when computing E and R.
@@ -127,13 +150,8 @@ struct HandlerBody {
     body: ExprId,
     /// The E of the effect operation's declaration.
     fails: Row,
-    /// A suspend fn implementation that uses `resume` other than by calling it directly (spec
-    /// 8.7). Async is added to the dependencies.
-    resume_later: bool,
     /// Whether it implements a suspend fn. fn operation bodies cannot suspend (E4303).
     suspend: bool,
-    /// The `resume` parameter of a suspend fn implementation, for E4305.
-    resume: Option<LocalId>,
 }
 
 /// A handler's init or release body, used when computing E and R.
@@ -220,13 +238,11 @@ pub(crate) struct BodyInfer<'a> {
     pending_handlers: Vec<(DefId, RowVar, RowVar)>,
     handler_bodies: Vec<HandlerBody>,
     handler_parts: Vec<HandlerPart>,
+    waiting_parts: Vec<WaitingPart>,
+    non_suspending_bodies: Vec<NonSuspendingBody>,
     /// The handler whose init is being inferred. A handler value's constructor can only be used
     /// in its own init (E4005).
     in_init: Option<DefId>,
-    /// The value each local variable bound by `x = value` was bound to: a capability in a field
-    /// of a handler stays one through such a binding (`p = self.pool`,
-    /// [`Self::field_capability`]).
-    let_values: FxHashMap<LocalId, ExprId>,
     /// References from other definitions in the group to `pending` definitions with written type
     /// parameters. Checked against the definitions' final types once the group is inferred
     /// ([`Self::finish`]).
@@ -351,6 +367,8 @@ pub(crate) struct BodyInfer<'a> {
     /// (`Group[E, R]`), with the `with` and the index of the item. Such a set may have the
     /// capabilities of the items before it in the same `with` (`[task.group]`).
     item_set_vars: rustc_hash::FxHashMap<crate::ty::RowVar, (ExprId, u32)>,
+    /// Those of them that have the name of the effect their own item provides, reported as E4405.
+    leaked_items: rustc_hash::FxHashSet<crate::ty::RowVar>,
     /// Layers of this group → per member, the type arguments it gives a handler with type
     /// parameters.
     layer_insts: Vec<(DefId, Vec<items::ItemInst>)>,
@@ -373,16 +391,29 @@ pub(crate) struct BodyInfer<'a> {
     self_obligations: Vec<SelfObligation>,
     /// Set variables that get an `Immediate` bound when generalized.
     immediate_vars: rustc_hash::FxHashSet<RowVar>,
+    /// Effect sets required to be `Pure` (`body/pure.rs`).
+    pures: Vec<pure::PureObligation>,
+    /// Set variables that get a `Pure` bound when generalized.
+    pure_vars: rustc_hash::FxHashSet<RowVar>,
 }
 
-/// A set variable `dst` that receives the solution of `src` minus `minus` (and, when
-/// `exclude_quant` is set, without `CapId::Quant` / `CapId::Skolem`).
+/// A set variable `dst` that receives the solution of `src` minus `minus`, of the elements that
+/// `keep` keeps.
 #[derive(Clone)]
 struct RowDiff {
     dst: RowVar,
     src: RowVar,
     minus: Vec<RowElem>,
-    exclude_quant: bool,
+    keep: Keep,
+}
+
+/// The elements of a solution that a [`RowDiff`] keeps.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Keep {
+    All,
+    /// Not the quantified sets and skolems (`CapId::Quant`, `CapId::Skolem`): for the capability
+    /// sets inside the parameters of a function type in the type of a captured value.
+    NotQuantified,
 }
 
 /// The parameters and body of a function definition: a top-level fn, a trait's function or an
@@ -454,8 +485,9 @@ impl<'a> BodyInfer<'a> {
             pending_handlers: Vec::new(),
             handler_bodies: Vec::new(),
             handler_parts: Vec::new(),
+            waiting_parts: Vec::new(),
+            non_suspending_bodies: Vec::new(),
             in_init: None,
-            let_values: FxHashMap::default(),
             deferred: Vec::new(),
             instance_sets: Vec::new(),
             locals: SparseMap::new(),
@@ -504,6 +536,7 @@ impl<'a> BodyInfer<'a> {
             layer_args: Vec::new(),
             item_insts: SparseMap::new(),
             item_set_vars: Default::default(),
+            leaked_items: Default::default(),
             layer_insts: Vec::new(),
             layer_members: Vec::new(),
             layer_cap_args: Vec::new(),
@@ -513,6 +546,8 @@ impl<'a> BodyInfer<'a> {
             item_obligations: Vec::new(),
             self_obligations: Vec::new(),
             immediate_vars: Default::default(),
+            pures: Vec::new(),
+            pure_vars: Default::default(),
         }
     }
 
@@ -773,15 +808,15 @@ impl<'a> BodyInfer<'a> {
             .map(|(_, ty, params)| (ty.clone(), params.clone()))
     }
 
-    /// Whether the module of the definition being inferred sees the definitions of the
-    /// experimental feature `unsigned-int` (`[intro.experimental]`).
-    fn sees_unsigned_int(&self) -> bool {
+    /// Whether the module of the definition being inferred sees what the experimental feature
+    /// `name` provides (`[intro.experimental]`).
+    fn sees_feature(&self, name: &str) -> bool {
         match &self.module {
             DefModule::Source(module) => self
                 .program
                 .modules
                 .get(*module)
-                .is_none_or(|items| items.unsigned_int),
+                .is_none_or(|items| items.sees_feature(name)),
             _ => true,
         }
     }
@@ -794,7 +829,6 @@ impl<'a> BodyInfer<'a> {
             program: self.program,
             ty_table: self.ty_table,
             sigs: self.sigs,
-            unsigned_int: self.sees_unsigned_int(),
         };
         for site in std::mem::take(&mut self.coverage) {
             match site {
@@ -817,9 +851,28 @@ impl<'a> BodyInfer<'a> {
                         });
                     }
                     for i in result.redundant {
+                        let pat = arms[i].pat;
+                        let instead = self.program.instead_pats.get(pat).is_some();
+                        // Nothing is said of an ensure statement that is an error as a whole
+                        // (E1109, without the feature), that has no instead block (E1101), or
+                        // whose pattern has an error: whether that matches is not known.
+                        if instead
+                            && (!self.sees_feature(emela_resolve::ENSURE)
+                                || !matches!(
+                                    self.program.exprs[arms[i].body].kind,
+                                    ExprKind::Block(_)
+                                )
+                                || !shapes.fits(arms[0].pat, &ty))
+                        {
+                            continue;
+                        }
                         self.diags.push(Diagnostic {
-                            span: Some(self.program.pats[arms[i].pat].span),
-                            kind: DiagnosticKind::UnreachableArm,
+                            span: Some(self.program.pats[pat].span),
+                            kind: if instead {
+                                DiagnosticKind::UnreachableInstead
+                            } else {
+                                DiagnosticKind::UnreachableArm
+                            },
                         });
                     }
                 }
@@ -845,6 +898,7 @@ impl<'a> BodyInfer<'a> {
                             span: Some(self.program.pats[pat].span),
                             kind: DiagnosticKind::RefutableBinding {
                                 missing: witnesses(&result.missing),
+                                ensure: self.sees_feature(emela_resolve::ENSURE),
                             },
                         });
                     }
@@ -900,8 +954,8 @@ impl<'a> BodyInfer<'a> {
         self.check_leaks();
         self.check_infinite_sets();
         self.check_immediates();
+        self.check_pures();
         self.check_fn_op_bodies();
-        self.check_suspend_after_resume();
         self.check_handler_cycles();
         self.find_bound_item_redirects();
         self.check_coverage();
@@ -916,9 +970,13 @@ impl<'a> BodyInfer<'a> {
                 _ => Vec::new(),
             };
             // Top level, so no environment type variables.
-            let (scheme, rows, tys) =
-                self.ctx
-                    .generalize_bounded(&ty, params, &[], &self.immediate_vars);
+            let (scheme, rows, tys) = self.ctx.generalize_bounded(
+                &ty,
+                params,
+                &[],
+                &self.immediate_vars,
+                &self.pure_vars,
+            );
             inferred.push((def, Signature { scheme, labels }));
             generalized_rows.push((def, rows));
             generalized_tys.push((def, tys));
@@ -935,9 +993,14 @@ impl<'a> BodyInfer<'a> {
         let layer_ty_args = std::mem::take(&mut self.layer_insts)
             .into_iter()
             .map(|(layer, insts)| {
+                // The groups after this one read them, and a variable of this group means nothing
+                // there. Those left are already E4107 (`Self::check_items_determined`).
                 let args = insts
                     .iter()
-                    .map(|i| i.args.iter().map(|t| self.ctx.resolve(t)).collect())
+                    .map(|i| {
+                        let args = i.args.iter().map(|t| self.ctx.resolve(t));
+                        args.map(|t| t.vars_to_error()).collect()
+                    })
                     .collect();
                 (layer, args)
             })
@@ -964,6 +1027,7 @@ impl<'a> BodyInfer<'a> {
                                 .map(|t| t.map_args(|a| self.ctx.resolve(a)))
                                 .collect(),
                             uses: self.ctx.resolve_row(&m.uses),
+                            arg_caps: self.ctx.resolve_row(&m.arg_caps),
                             fails: self.ctx.resolve_row(&m.fails),
                         })
                     })
@@ -1044,6 +1108,8 @@ impl<'a> BodyInfer<'a> {
             layer_ty_args,
             layer_members,
             layer_cap_args,
+            waiting_parts: self.waiting_parts,
+            non_suspending_bodies: self.non_suspending_bodies,
         }
     }
 
@@ -1177,21 +1243,21 @@ impl<'a> BodyInfer<'a> {
             ExprKind::Escape { expr: inner, arms } => self.infer_escape(*inner, arms),
             // `use X` is X's capability value (spec 8.2). X is added to R when the body's R is
             // computed. A host effect and External have no operations; only the host provides
-            // them (`[effect.host]`, `[effect.external]`).
+            // them (`[effect.host]`, `[effect.external]`). An effect alias is reported where it
+            // is declared (`check/host_use.rs`).
             ExprKind::Use {
                 effect: Res::Def(effect),
                 ..
             } if program.is_provided_by_host(*effect) => {
-                self.diags.push(Diagnostic {
-                    span: Some(e.span),
-                    kind: DiagnosticKind::UseHostEffect {
-                        effect: program.defs[*effect].name.clone(),
-                        external: program.is_external_effect(*effect),
-                    },
-                });
+                if program.alias_uses.get(expr).copied().flatten().is_none() {
+                    self.diags.push(Diagnostic {
+                        span: Some(e.span),
+                        kind: DiagnosticKind::use_host_effect(program, *effect),
+                    });
+                }
                 Ty::Error
             }
-            // A built-in effect's type arguments may be omitted (`use TaskGroup`, `[task.group]`); they are
+            // A built-in effect's type arguments may be omitted (`use Tasks`, `[task.group]`); they are
             // inferred.
             ExprKind::Use {
                 effect: Res::Def(effect),
@@ -1300,9 +1366,6 @@ impl<'a> BodyInfer<'a> {
                         }
                         None => self.infer_expr(*value),
                     };
-                    if let PatKind::Bind(local) = self.program.pats[*pat].kind {
-                        self.let_values.insert(local, *value);
-                    }
                     self.bind_pat(*pat, &bound_ty);
                     self.coverage.push(CoverageSite::Binding {
                         pat: *pat,
@@ -1973,6 +2036,9 @@ struct ImmediateObligation {
     span: Span,
     /// The referenced definition (`RowElem::Bound` in `row` refers to its type parameters).
     owner: Option<DefId>,
+    /// Whether the reference is in the init of the handler `owner`, where `RowElem::Bound` in
+    /// `row` refers to the sets of init's parameters.
+    in_init: bool,
     source: crate::diagnostic::ImmediateSource,
     /// For a callback of an external function: whether its parameter is `@borrowed`, so that
     /// capabilities may be in its R (`[ext.boundary]`).
@@ -1980,6 +2046,8 @@ struct ImmediateObligation {
     /// For a callback of an external function: the External of the module that declares it,
     /// which may be in its R (`[effect.external]`).
     allowed_external: Option<DefId>,
+    /// For a callback of a pure fn, which must also be Pure (`body/pure.rs`).
+    pure: bool,
 }
 
 /// A type that must satisfy a trait: the instantiation of a constrained type parameter at a

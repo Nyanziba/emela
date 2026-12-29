@@ -49,7 +49,7 @@ pub enum Builtin {
     /// `String.ascii_upper` (private): `to_ascii_uppercase` without the wrapper. Only ASCII a to
     /// z become A to Z.
     StringAsciiUpper,
-    /// `String.show_nested` (`@internal`): the Show of a value inside another value (spec 10.6),
+    /// `Rootstock.Repr.show_nested`: the Show of a value inside another value (spec 10.6),
     /// for the Show impls in core. Monomorphization replaces it with [`Builtin::ShowString`] for a
     /// String and with a call of `Show.show` for any other type, so backends never see it.
     ShowNested,
@@ -187,7 +187,7 @@ pub enum Builtin {
     BytesConcat,
     /// `Bytes.encode_utf8`: the UTF-8 bytes of the string.
     BytesEncodeUtf8,
-    /// The private `decode_valid_utf8`: the string of bytes that `decode_utf8` has already
+    /// `Rootstock.Repr.decode_valid_utf8`: the string of bytes that `decode_utf8` has already
     /// checked to be valid UTF-8. Backends need not check again.
     BytesDecodeValidUtf8,
 
@@ -197,6 +197,9 @@ pub enum Builtin {
     /// `Array.from_list(xs)`: the elements in the order of `xs`.
     ArrayFromList,
     ArrayToList,
+    /// `Array.fill(value, count)` (private): `Array.repeat` without the wrapper. Empty if `count`
+    /// is not positive.
+    ArrayFill,
     ArraySize,
     /// `Array.get(a, index)`. `None` if out of range or negative.
     ArrayGet,
@@ -223,7 +226,7 @@ pub enum Builtin {
     Inspect,
 
     // Internal builtins used only by lowering. Not in `ALL`, so sources cannot call them.
-    /// Makes a cell holding one value (the state of `State.run`, spec 8.8).
+    /// Makes a cell holding one value (the state of a State, `[effect.state]`).
     CellNew,
     CellGet,
     /// Replaces the cell's contents. The value is `()`.
@@ -247,6 +250,11 @@ pub enum Builtin {
     /// `match Array.get(a, index) { … }` makes (`opt::fusion::option`); the caller has checked that
     /// `index` is in range. A reference result is owned once more.
     ArrayLoadUnchecked,
+    /// `$Array.store_unchecked(a, index, value)`: `a` with the element at `index` replaced, written
+    /// into `a` itself. Only the low IR makes it (`emela_lir::opt::array_loops`), for elements that
+    /// are numbers, where it has proved that `index` is in range and that nothing else holds `a`.
+    /// It consumes `a` and returns the same array, so it neither copies nor raises a defect.
+    ArrayStoreUnchecked,
     /// `$Array.map_range(lo, hi, f)`: the array of `f(i)` for each `i` in `lo..hi`, in ascending
     /// order. What the Core IR pass that fuses
     /// `Array.from_list(List.map(List.range(lo, hi), f))` makes (`opt::fusion::list`); it builds neither
@@ -255,15 +263,11 @@ pub enum Builtin {
     /// its type, so it stops the call at the first one, and the array is released with the
     /// elements already written. The type arguments are the element type and the type of `f`.
     ArrayMapRange,
-}
-
-/// `@intrinsic` declarations (module name, function name) that lowering maps as runtime handlers.
-/// They are not in the builtin table: `State.run` calls its body and extends the evidence table,
-/// so it is not a single function's implementation.
-pub const RUNTIME_HANDLERS: &[(&str, &str)] = &[("Std.State", "run")];
-
-pub fn is_runtime_handler(module: &str, name: &str) -> bool {
-    RUNTIME_HANDLERS.contains(&(module, name))
+    /// `Bytes.get_or(b, index, d)`: the byte at `index`, or `d`. What the Core IR passes that fuse
+    /// `Option.or` and a `match` on `Bytes.get(b, index)` make (`opt::fusion::option`). Every
+    /// argument is evaluated once, in `b`, `index`, `d` order, and `d` is evaluated even when
+    /// `index` is in range.
+    BytesGetOr,
 }
 
 /// A simple representation of builtin types, converted to the type checker's `Ty` by `Sig::to_ty`.
@@ -332,8 +336,8 @@ pub struct BuiltinInfo {
     pub ty_params: u32,
     pub params: &'static [Sig],
     pub ret: Sig,
-    /// The Prelude only holds pure functions (spec 15.1), so every row is `true` today. `dbg`
-    /// writes to stderr but counts as pure as a debugging exception.
+    /// The Prelude only holds pure functions (spec 15.1), so every row but `dbg`, which
+    /// writes to stderr and has Io in R (`[effect.host-access]`), is `true`.
     pub pure: bool,
 }
 
@@ -493,6 +497,7 @@ impl Builtin {
         Builtin::BytesDecodeValidUtf8,
         Builtin::ArrayFromList,
         Builtin::ArrayToList,
+        Builtin::ArrayFill,
         Builtin::ArraySize,
         Builtin::ArrayGet,
         Builtin::ArraySet,
@@ -525,7 +530,7 @@ impl Builtin {
             Builtin::StringAsciiUpper => info(S, "ascii_upper", &[String], String),
             Builtin::ShowNested => BuiltinInfo {
                 ty_params: 1,
-                ..info(S, "show_nested", &[Param(0)], String)
+                ..info(Some("Rootstock.Repr"), "show_nested", &[Param(0)], String)
             },
             Builtin::IntToString => info(I, "to_string", &[Int], String),
             Builtin::IntParse => info(I, "parse_or_none", &[String], Option(&Int)),
@@ -613,9 +618,18 @@ impl Builtin {
             Builtin::BytesSlice => info(B, "slice", &[Bytes, Int, Int], Bytes),
             Builtin::BytesConcat => info(B, "concat", &[List(&Bytes)], Bytes),
             Builtin::BytesEncodeUtf8 => info(B, "encode_utf8", &[String], Bytes),
-            Builtin::BytesDecodeValidUtf8 => info(B, "decode_valid_utf8", &[Bytes], String),
+            Builtin::BytesDecodeValidUtf8 => BuiltinInfo {
+                ty_params: 1,
+                ..info(
+                    Some("Rootstock.Repr"),
+                    "decode_valid_utf8",
+                    &[Param(0)],
+                    String,
+                )
+            },
             Builtin::ArrayFromList => array("from_list", &[List(&Param(0))], ARR),
             Builtin::ArrayToList => array("to_list", &[ARR], List(&Param(0))),
+            Builtin::ArrayFill => array("fill", &[Param(0), Int], ARR),
             Builtin::ArraySize => array("size", &[ARR], Int),
             Builtin::ArrayGet => array("get", &[ARR, Int], Option(&Param(0))),
             Builtin::ArraySet => array("set", &[ARR, Int, Param(0)], ARR),
@@ -624,6 +638,7 @@ impl Builtin {
             Builtin::Panic => info(None, "panic", &[String], Never),
             Builtin::Todo => info(None, "todo", &[], Never),
             Builtin::Dbg => BuiltinInfo {
+                pure: false,
                 ty_params: 1,
                 ..info(None, "dbg", &[Param(0)], Param(0))
             },
@@ -665,6 +680,15 @@ impl Builtin {
                 ty_params: 1,
                 ..info(Some("$Array"), "load_unchecked", &[ARR, Int], Param(0))
             },
+            Builtin::ArrayStoreUnchecked => BuiltinInfo {
+                ty_params: 1,
+                ..info(
+                    Some("$Array"),
+                    "store_unchecked",
+                    &[ARR, Int, Param(0)],
+                    ARR,
+                )
+            },
             // The type arguments are the element type `A` and the type of `f`: `Sig` cannot write a
             // function parameter, so it is a type parameter of this row.
             Builtin::ArrayMapRange => BuiltinInfo {
@@ -676,6 +700,7 @@ impl Builtin {
                     Array(&Param(0)),
                 )
             },
+            Builtin::BytesGetOr => info(Some("$Bytes"), "get_or", &[Bytes, Int, Int], Int),
         }
     }
 

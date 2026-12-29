@@ -322,7 +322,10 @@ fn function_facts(
     let mut facts: FxHashMap<StmtId, StatementFacts> = FxHashMap::default();
     states.insert(start, entry);
     let mut work = std::collections::VecDeque::from([start]);
-    let bound = (f.vars.len() + 1) * (f.stmts.len() + 1) * 3 + 1;
+    // A point is visited again only after its state changed. Under `join` the fact of a variable
+    // changes at most twice (known, then absent, then not unique). The points are counted in the
+    // graph: a `Switch` has a terminator per arm, so there may be many more points than statements.
+    let bound = cfg.succ.len() * (2 * f.vars.len() + 1) + 1;
     let mut steps = 0;
     while let Some(node) = work.pop_front() {
         steps += 1;
@@ -408,8 +411,7 @@ fn transfer(
         } => {
             apply_uses(m, f, borrows, value, &mut state);
 
-            // A `Make` that reuses the block of an old variable consumes it (C4/PR-042): the old
-            // variable owns no reference after it, whatever the analysis proved before.
+            // A constructor that writes into a cell consumes the variable of the cell.
             if let Some(&old) = f.reuse.get(&sid)
                 && counted(f, old)
             {

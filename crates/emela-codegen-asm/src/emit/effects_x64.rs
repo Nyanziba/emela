@@ -81,27 +81,11 @@ impl<'a> M7Asm<'a> for X86Emitter<'a> {
             H::Raise => self.raise_helper,
             H::DefectTake => self.defect_take_helper,
             H::DefectResume => self.defect_resume_helper,
-            H::Retire => self.retire_helper,
             H::ShowError => self.show_error_helper,
             H::EvNew => self.ev_new_helper,
             H::EvLookup => self.ev_lookup_helper,
             H::FramePush => self.frame_push_helper,
-            H::Yield => self.suspend_on_helper,
-            H::WaitLink => self.wait_link_helper,
-            H::WaitUnlink => self.wait_unlink_helper,
-            H::QueuePush => self.queue_push_helper,
-            H::QueuePop => self.queue_pop_helper,
-            H::ResumeNew => self.resume_new_helper,
-            H::ResumeEntry => self.resume_entry_helper,
-            H::Pass => self.pass_helper,
-            H::Cont => self.cont_helper,
-            H::Settled => self.settled_helper,
-            H::RunFails => self.run_fails_helper,
-            H::PerformEnd => self.perform_end_helper,
-            H::SyncLeave => self.sync_leave_helper,
-            H::Step => self.step_helper,
             H::Run => self.run_helper,
-            H::RootFinish => self.root_finish_helper,
         }
     }
     fn fn_label(&self, id: FnId) -> Label {
@@ -241,27 +225,6 @@ impl<'a> M7Asm<'a> for X86Emitter<'a> {
         self.buf.cmp_rr(x(r), Reg::R11);
         self.buf.jcc(Cond::B, l);
     }
-    fn set_bit(&mut self, base: R, off: i32, bit: u32) {
-        self.imm_r11(1 << bit);
-        self.buf.mov_rm_disp32(Reg::Rax, x(base), off);
-        self.buf.or_rr(true, Reg::Rax, Reg::R11);
-        self.buf.mov_mr_disp32(x(base), off, Reg::Rax);
-    }
-    fn clr_bit(&mut self, base: R, off: i32, bit: u32) {
-        self.imm_r11(!(1 << bit));
-        self.buf.mov_rm_disp32(Reg::Rax, x(base), off);
-        self.buf.and_rr(true, Reg::Rax, Reg::R11);
-        self.buf.mov_mr_disp32(x(base), off, Reg::Rax);
-    }
-    fn br_bit(&mut self, base: R, off: i32, bit: u32, set: bool, l: Label) {
-        self.buf.mov_rm_disp32(Reg::R11, x(base), off);
-        if bit > 0 {
-            self.buf.shr_imm(true, Reg::R11, bit as u8);
-        }
-        self.buf.and_r_imm8(true, Reg::R11, 1);
-        self.buf.test_rr(true, Reg::R11, Reg::R11);
-        self.buf.jcc(if set { Cond::Ne } else { Cond::E }, l);
-    }
     fn enter(&mut self, n: usize) {
         self.buf.push(Reg::Rbp);
         self.buf.mov_rr(Reg::Rbp, Reg::Rsp);
@@ -319,11 +282,6 @@ impl<'a> M7Asm<'a> for X86Emitter<'a> {
         self.emit_const_cleanup();
         self.emit_leak_check_and_exit(x(R::S0));
     }
-    fn bump(&mut self, off: i32, delta: i32) {
-        self.buf.mov_rm_disp32(Reg::R11, Reg::R15, off);
-        self.buf.lea_rm_disp32(Reg::R11, Reg::R11, delta);
-        self.buf.mov_mr_disp32(Reg::R15, off, Reg::R11);
-    }
 
     fn fn_id(&self, ctx: &FnCtx) -> FnId {
         ctx.fn_id
@@ -336,9 +294,6 @@ impl<'a> M7Asm<'a> for X86Emitter<'a> {
     }
     fn has_edges(&self, ctx: &FnCtx) -> bool {
         ctx.has_control_edges
-    }
-    fn rs_slot(&self, ctx: &FnCtx) -> i32 {
-        ctx.temp_rs_slot.expect("a suspending call has a slot")
     }
     fn resume_slots(&self, ctx: &FnCtx) -> (i32, i32) {
         ctx.resume_fr_slot
@@ -368,10 +323,6 @@ impl<'a> M7Asm<'a> for X86Emitter<'a> {
     }
     fn ld_arg_sp(&mut self, i: usize, off: i32) {
         self.buf.mov_rm_disp32(Reg::from_arg_idx(i), Reg::Rsp, off);
-    }
-    fn ld_arg_slot(&mut self, i: usize, slot: i32) {
-        self.buf
-            .mov_rm_disp32(Reg::from_arg_idx(i), Reg::Rbp, -slot);
     }
     fn sp_sub(&mut self, bytes: u32) {
         self.buf.sub_rsp_imm32(bytes);
@@ -508,13 +459,13 @@ impl X86Emitter<'_> {
     /// Emits the M7 `RuntimeOp`s.
     pub(super) fn emit_m7_runtime_op(
         &mut self,
-        _f: &Function,
+        f: &Function,
         ctx: &mut FnCtx,
         dst: Option<VarId>,
         op: RuntimeOp,
         args: &[Operand],
     ) {
-        runtime_op(self, ctx, dst, op, args);
+        runtime_op(self, f, ctx, dst, op, args);
     }
 
     /// Emits `Term::Fail` and `Term::Unwind`: both return a dummy value with the outcome in its

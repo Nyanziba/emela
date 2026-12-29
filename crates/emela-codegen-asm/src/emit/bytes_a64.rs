@@ -1,4 +1,4 @@
-//! AArch64 Std.Bytes and mutable cells. All builtin arguments are borrowed.
+//! AArch64 Std.Bytes and mutable cells. Cells take ownership of stored values.
 
 use emela_core::Builtin;
 use emela_lir::{Function, Operand, Repr, VarId};
@@ -53,6 +53,18 @@ impl AArch64Emitter<'_> {
             self.buf.bl(self.bytes_from_list_helper);
         } else if op == Builtin::BytesToList {
             self.buf.bl(self.bytes_to_list_helper);
+        } else if op == Builtin::BytesGetOr {
+            let done = self.buf.new_label();
+            self.load_operand(ctx, &args[1], 1);
+            self.load_operand(ctx, &args[2], 2);
+            self.buf.sxtw(1, 1);
+            self.buf.ldr_uoff64(9, 0, 0);
+            self.buf.cmp_reg(true, 1, 9);
+            self.buf.b_cond(Cond::Cs, done);
+            self.buf.add_imm64(0, 0, 8);
+            self.buf.ldrb_reg(2, 0, 1);
+            self.buf.bind(done);
+            self.buf.mov_reg(0, 2);
         } else if op == Builtin::BytesGet {
             self.load_operand(ctx, &args[1], 1);
             self.buf.bl(self.bytes_get_helper);
@@ -80,8 +92,7 @@ impl AArch64Emitter<'_> {
             self.load_operand(ctx, &args[0], 0);
             self.load_operand(ctx, val, 1);
             if operand_repr(f, val) == Repr::Ref {
-                // Retain before replacing: the new and old values may alias.
-                self.emit_inline_dup(1);
+                // CellSet consumes the new reference, including self-assignment.
                 self.buf.ldr_uoff64(2, 0, 0);
                 self.buf.str_uoff64(1, 0, 0);
                 self.emit_inline_drop(2);
@@ -100,9 +111,6 @@ impl AArch64Emitter<'_> {
             self.buf.bl(self.alloc_rc_helper);
             if let Some(val) = args.first() {
                 self.load_operand(ctx, val, 1);
-                if is_ref {
-                    self.emit_inline_dup(1);
-                }
                 self.buf.str_uoff64(1, 0, 0);
             } else {
                 self.buf.str_uoff64(31, 0, 0);

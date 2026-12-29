@@ -48,7 +48,10 @@ impl DynBuilder {
     }
 
     fn import(&mut self, dylib_idx: usize, sym: &str) -> Label {
-        let flat: usize = self.dylib_syms[..dylib_idx].iter().map(Vec::len).sum();
+        let mut flat = 0usize;
+        for syms in self.dylib_syms.iter().take(dylib_idx) {
+            flat += syms.len();
+        }
         if let Some(pos) = self.dylib_syms[dylib_idx].iter().position(|s| s == sym) {
             return self.stub_labels[flat + pos];
         }

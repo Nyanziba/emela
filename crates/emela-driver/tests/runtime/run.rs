@@ -1,4 +1,4 @@
-//! Plugs hand-written JS in place of the output stage and runs node through the `emela run`
+//! Plugs hand-written JS in place of the output stage and runs the JS host through the `emela run`
 //! path.
 
 use std::path::{Path, PathBuf};
@@ -8,9 +8,10 @@ use emela_core::{BinOp, Builtin, Expr, FnId, OpTy, TypeId};
 use emela_driver::{
     Analysis, Backend, BuildOutput, Checked, CoreJs, DEFECT_EXIT_CODE, Diagnostic, FileId,
     Frontend, Input, LexOnly, Lower, MemoryFiles, Output, OutputFile, Parsed, RunOptions,
-    RunOutput, SourceFile, build, run,
+    RunOutput, SourceFile, build, js_host_program, run,
 };
 use emela_resolve::ModuleId;
+use emela_syntax::SyntaxFeatures;
 
 mod effects;
 mod stdlib;
@@ -58,7 +59,7 @@ fn run_js(
     js: &str,
     args: &[&str],
 ) -> (Analysis, Option<RunOutput>) {
-    run_with(name, sources, js, args, PathBuf::from("node"))
+    run_with(name, sources, js, args, js_host_program())
 }
 
 fn run_with(
@@ -215,7 +216,7 @@ struct HandBuiltIr(emela_core::Module);
 impl Frontend for HandBuiltIr {
     type Program = emela_core::Module;
 
-    fn parse(&mut self, _: ModuleId, _: FileId, _: &SourceFile) -> Parsed {
+    fn parse(&mut self, _: ModuleId, _: FileId, _: &SourceFile, _: SyntaxFeatures) -> Parsed {
         Parsed::default()
     }
 
@@ -262,7 +263,7 @@ fn run_ir(name: &str, module: emela_core::Module) -> RunOutput {
     let input = Input::resolve(&fs, Path::new("app")).unwrap();
     let options = RunOptions {
         out_dir: out_dir(name),
-        js_host: emela_driver::js_host_program(),
+        js_host: js_host_program(),
         args: Vec::new(),
         output: Output::Capture,
     };
@@ -389,10 +390,10 @@ fn run_source(name: &str, main: &str) -> RunOutput {
 }
 
 fn run_source_with(name: &str, main: &str, frontend: &mut Lower) -> RunOutput {
-    run_source_in(name, main, frontend, PathBuf::from("node"))
+    run_source_in(name, main, frontend, js_host_program())
 }
 
-/// Like `run_source_with`, with a given node executable.
+/// Like `run_source_with`, with a given JS host.
 fn run_source_in(name: &str, main: &str, frontend: &mut Lower, js_host: PathBuf) -> RunOutput {
     let sources = [("app/Pome.toml", ""), ("app/src/main.emel", main)];
     let fs = MemoryFiles::new(sources.iter().copied());
@@ -614,6 +615,121 @@ console.log(p instanceof Promise, await p);
 await m.late_boom(0).catch((e) => console.log(e.name, e.message));
 "#;
     std::fs::write(dir.join("harness.mjs"), harness).unwrap();
+    let out = std::process::Command::new(js_host_program())
+        .arg("harness.mjs")
+        .current_dir(&dir)
+        .output()
+        .expect("cannot start the JS host");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        (text(&out.stdout), text(&out.stderr)),
+        (
+            "5 9 21 add,run\nhello, ann!\nundefined undefined undefined\n\
+             Defect division by zero\ntrue 10\nDefect division by zero\n",
+            ""
+        )
+    );
+}
+
+/// `dbg` of a value of the runtime shows nothing of what it is made of.
+#[test]
+fn dbg_hides_the_values_of_the_runtime() {
+    let main = r#"import Std.Queue.{Queue}
+import Std.Semaphore.{Semaphore}
+import Std.Task.{Tasks}
+
+fn main() {
+  with tasks = Tasks(), queue = Queue[Int](1), permits = Semaphore(1) {
+    task = tasks.start(|| 1)
+    dbg(task)
+    dbg(Some([task]))
+    dbg(queue)
+    dbg(permits)
+    ()
+  }
+}
+"#;
+    let output = run_source("dbg-runtime-values", main);
+    assert_eq!(
+        (output.code, text(&output.stderr)),
+        (0, "undefined\nSome([])\n<queue>\n<semaphore>\n")
+    );
+}
+
+/// Every call of an exported fn is a launch with a state of its own: the tasks, the waits and the
+/// exhaustion of one call do not touch another that is waiting for the host.
+#[test]
+fn js_exports_run_side_by_side() {
+    let main = r##"import Std.Exit.{Exit, Failure, Success}
+import Std.Cause
+import Std.Queue.{Queue}
+import Std.Task.{Tasks}
+
+@external(js, "console.log")
+pure fn print(s: String) -> ()
+
+@external(js, "globalThis.answer")
+suspend fn answer(name: String) -> Int
+
+effect Host {
+  suspend fn ask(name: String) -> Int
+}
+
+handler JsHost: Host {
+  fn ask(name) { answer(name) }
+}
+
+@export(js, "twice")
+fn twice(name: String) -> Int {
+  with JsHost, tasks = Tasks() {
+    answered = tasks.start(|| {
+      n = (use Host).ask(name)
+      print("#{name} answered")
+      n
+    })
+    answered.join() * 2
+  }
+}
+
+@export(js, "stuck")
+fn stuck(name: String) -> String {
+  with queue = Queue[Int](1) {
+    Exit.attempt(|| {
+      with inner = Queue[Int](1) { inner.take() escape { _ -> 0 } }
+    }) match {
+      Success(_) -> "took"
+      Failure(c) -> {
+        queue.try_offer(1) escape { _ -> False }
+        "#{name}: #{Cause.to_string(c)}"
+      }
+    }
+  }
+}
+
+fn main() { () }
+"##;
+    let sources = [("app/Pome.toml", ""), ("app/src/main.emel", main)];
+    let fs = MemoryFiles::new(sources.iter().copied());
+    let input = Input::resolve(&fs, Path::new("app")).unwrap();
+    let dir = out_dir("js-exports-side-by-side");
+    let (analysis, entry) = build(&fs, &input, &mut Lower::default(), &mut CoreJs, &dir);
+    assert!(entry.is_some(), "{:?}", analysis.diagnostics);
+    // `stuck` is exhausted while `a` and `b` wait for the host, which answers `b` and `d` before `a`.
+    let harness = r#"import * as m from "./main.mjs";
+const answers = {};
+globalThis.answer = (name) => new Promise((resolve) => { answers[name] = resolve; });
+const a = m.twice("a");
+const b = m.twice("b");
+console.log(await m.stuck("c"));
+answers.b(5);
+console.log(await b);
+const d = m.twice("d");
+answers.d(5);
+console.log(await d);
+answers.a(40);
+console.log(await a);
+"#;
+    std::fs::write(dir.join("harness.mjs"), harness).unwrap();
     let out = std::process::Command::new("node")
         .arg("harness.mjs")
         .current_dir(&dir)
@@ -623,8 +739,7 @@ await m.late_boom(0).catch((e) => console.log(e.name, e.message));
     assert_eq!(
         (text(&out.stdout), text(&out.stderr)),
         (
-            "5 9 21 add,run\nhello, ann!\nundefined undefined undefined\n\
-             Defect division by zero\ntrue 10\nDefect division by zero\n",
+            "c: defect: deadlock\nnote: the body waits in `take` of `inner`\nb answered\n10\nd answered\n10\na answered\n80\n",
             ""
         )
     );
@@ -639,23 +754,23 @@ fn js_bytes_cross_as_uint8_array() {
     let main = r##"import Std.Bytes.{Bytes}
 
 @external(js, "globalThis.hostBytes")
-fn host_bytes() -> Bytes uses {}
+pure fn host_bytes() -> Bytes
 
 @external(js, "globalThis.laterBytes")
 suspend fn later_bytes() -> Bytes
 
 @external(js, "globalThis.mutate")
-fn mutate() -> () uses {}
+pure fn mutate() -> ()
 
 @external(js, "globalThis.apply")
-fn apply(f: fn(Bytes) -> Int) -> Int uses {}
+pure fn apply(f: fn(Bytes) -> Int) -> Int
 
 effect Source {
   suspend fn next() -> Bytes
 }
 
 handler HostSource: Source {
-  suspend fn next(resume) { resume(later_bytes()) }
+  fn next() { later_bytes() }
 }
 
 @export(js, "size")
@@ -729,11 +844,11 @@ globalThis.laterBytes = async () => 7;
 await m.later().catch((e) => console.log(e.name, e.message));
 "#;
     std::fs::write(dir.join("harness.mjs"), harness).unwrap();
-    let out = std::process::Command::new("node")
+    let out = std::process::Command::new(js_host_program())
         .arg("harness.mjs")
         .current_dir(&dir)
         .output()
-        .expect("cannot start node");
+        .expect("cannot start the JS host");
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(
         (text(&out.stdout), text(&out.stderr)),
@@ -762,19 +877,19 @@ fn js_unsigned_values_are_checked_from_the_host() {
     let main = r##"import Std.Array.{Array}
 
 @external(js, "globalThis.hostByte")
-fn host_byte() -> UInt8 uses {}
+pure fn host_byte() -> UInt8
 
 @external(js, "globalThis.hostLevels")
-fn host_levels() -> Array[UInt8] uses {}
+pure fn host_levels() -> Array[UInt8]
 
 @external(js, "globalThis.hostWord")
-fn host_word() -> UInt uses {}
+pure fn host_word() -> UInt
 
 @external(js, "globalThis.hostLong")
-fn host_long() -> UInt64 uses {}
+pure fn host_long() -> UInt64
 
 @external(js, "globalThis.apply")
-fn apply(f: fn(UInt) -> UInt) -> UInt uses {}
+pure fn apply(f: fn(UInt) -> UInt) -> UInt
 
 @export(js, "byte")
 fn byte() -> UInt8 { host_byte() }
@@ -798,10 +913,7 @@ fn main() {
   ()
 }
 "##;
-    let sources = [
-        ("app/Pome.toml", "[experimental]\nunsigned-int = true\n"),
-        ("app/src/main.emel", main),
-    ];
+    let sources = [("app/Pome.toml", ""), ("app/src/main.emel", main)];
     let fs = MemoryFiles::new(sources.iter().copied());
     let input = Input::resolve(&fs, Path::new("app")).unwrap();
     let dir = out_dir("js-unsigned");
@@ -852,11 +964,11 @@ globalThis.hostLevels = () => [0, 256];
 show(() => m.levels());
 "#;
     std::fs::write(dir.join("harness.mjs"), harness).unwrap();
-    let out = std::process::Command::new("node")
+    let out = std::process::Command::new(js_host_program())
         .arg("harness.mjs")
         .current_dir(&dir)
         .output()
-        .expect("cannot start node");
+        .expect("cannot start the JS host");
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(
         (text(&out.stdout), text(&out.stderr)),
@@ -909,35 +1021,35 @@ fn js_arrays_cross_as_js_arrays() {
 import Std.Bytes.{Bytes}
 
 @external(js, "globalThis.hostRows")
-fn host_rows() -> Array[String] uses {}
+pure fn host_rows() -> Array[String]
 
 @external(js, "globalThis.hostGrid")
-fn host_grid() -> Array[Array[Int]] uses {}
+pure fn host_grid() -> Array[Array[Int]]
 
 @external(js, "globalThis.hostChunks")
-fn host_chunks() -> Array[Bytes] uses {}
+pure fn host_chunks() -> Array[Bytes]
 
 @external(js, "globalThis.hostUnits")
-fn host_units() -> Array[()] uses {}
+pure fn host_units() -> Array[()]
 
 @external(js, "globalThis.laterRows")
 suspend fn later_rows() -> Array[String]
 
 @external(js, "globalThis.mutate")
-fn mutate() -> () uses {}
+pure fn mutate() -> ()
 
 @external(js, "globalThis.sum")
-fn sum(xs: Array[Int]) -> Int uses {}
+pure fn sum(xs: Array[Int]) -> Int
 
 @external(js, "globalThis.apply")
-fn apply(f: fn(Array[Int]) -> Int) -> Int uses {}
+pure fn apply(f: fn(Array[Int]) -> Int) -> Int
 
 effect Source {
   suspend fn next() -> Array[String]
 }
 
 handler HostSource: Source {
-  suspend fn next(resume) { resume(later_rows()) }
+  fn next() { later_rows() }
 }
 
 @export(js, "size")
@@ -1040,11 +1152,11 @@ globalThis.laterRows = async () => "later";
 await m.later().catch((e) => console.log(e.name, e.message));
 "#;
     std::fs::write(dir.join("harness.mjs"), harness).unwrap();
-    let out = std::process::Command::new("node")
+    let out = std::process::Command::new(js_host_program())
         .arg("harness.mjs")
         .current_dir(&dir)
         .output()
-        .expect("cannot start node");
+        .expect("cannot start the JS host");
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(
         (text(&out.stdout), text(&out.stderr)),

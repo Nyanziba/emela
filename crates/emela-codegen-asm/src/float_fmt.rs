@@ -687,6 +687,7 @@ mod tests {
 
         let mut num_core = emela_core::Module::default();
         num_core.functions.alloc(emela_core::Function {
+            origin: None,
             name: "main".to_owned(),
             exported: true,
             host_exports: Vec::new(),
@@ -705,6 +706,7 @@ mod tests {
         let mut fts_core = emela_core::Module::default();
         let x_param = fts_core.local("x", emela_core::TypeId::FLOAT);
         let fmt_id = fts_core.functions.alloc(emela_core::Function {
+            origin: None,
             name: "fmt_f".to_owned(),
             exported: false,
             host_exports: Vec::new(),
@@ -725,6 +727,7 @@ mod tests {
         });
         let ignored = fts_core.local("_", emela_core::TypeId::STRING);
         fts_core.functions.alloc(emela_core::Function {
+            origin: None,
             name: "main".to_owned(),
             exported: true,
             host_exports: Vec::new(),

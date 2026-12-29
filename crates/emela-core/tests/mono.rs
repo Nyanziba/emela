@@ -184,7 +184,8 @@ fn main() {
 }
 
 /// A generic function with State[S] in its R: the evidence table key `State[$modify.0]` becomes
-/// the caller's `State[Int]` and `State[String]`, and State.run's handler is built per state type.
+/// the caller's `State[Int]` and `State[String]`, and `State.run`, a function written with the handler State, is copied per
+/// state type.
 #[test]
 fn state_run_and_effects_with_type_arguments() {
     let m = mono(&lower_files(&[(
@@ -217,7 +218,14 @@ fn main() {
     )]));
     insta::assert_snapshot!(parts(
         &m,
-        &["fn main(", "fn modify[", "fn twice[", "fn both(", "effect "]
+        &[
+            "fn main(",
+            "fn modify[",
+            "fn twice[",
+            "fn both(",
+            "fn Std.State.run[",
+            "effect "
+        ]
     ));
 }
 
@@ -289,6 +297,62 @@ fn main() {
     );
 }
 
+/// A capability type with a type parameter in a field (`[effect.use]`) becomes a type parameter of
+/// the enum, so the output has only concrete effect instances, whether or not the handler or type
+/// is used. Monomorphizing the output again changes nothing, also for an effect instance and a type
+/// that mention each other.
+#[test]
+fn capability_fields_of_generic_types() {
+    let declarations = "\
+effect Cell[T] {
+  fn get() -> T
+}
+
+handler Seven: Cell[Int] {
+  fn get() { 7 }
+}
+
+handler Forward[T](inner: use Cell[T]): Cell[T] {
+  init(inner: use Cell[T]) { Self(inner:) }
+
+  fn get() { self.inner.get() }
+}
+
+type Outer[T](held: List[Held[(T, T)]])
+
+type Held[T](cell: use Cell[T], next: Option[Held[T]])
+
+enum Node[T] {
+  Leaf(T)
+  Inner(use Cell[Node[T]])
+}
+";
+    let effects = |body: &str| {
+        let src = format!("{declarations}\nfn main() {{\n{body}}}\n");
+        let m = mono(&lower_files(&[("main.emel", &src)]));
+        assert_eq!(dump(&mono(&m)), dump(&m));
+        let mut args: Vec<String> = m
+            .effects
+            .iter()
+            .filter(|(_, e)| e.name.contains("Cell["))
+            .map(|(_, e)| e.name.clone())
+            .collect();
+        args.sort_unstable();
+        args
+    };
+    assert_eq!(effects("  _ = dbg(1)\n"), Vec::<String>::new());
+    assert_eq!(
+        effects("  with c = Seven {\n    with f = Forward(inner: c) { _ = dbg(f.get()) }\n  }\n"),
+        ["Cell[Int]"]
+    );
+    assert_eq!(
+        effects(
+            "  n = Leaf(1)\n  n match {\n    Leaf(x) -> { _ = dbg(x) }\n    Inner(_) -> ()\n  }\n"
+        ),
+        ["Cell[Node[Int]]"]
+    );
+}
+
 /// An exported fn with a type parameter that its boundary types do not use is instantiated at
 /// `Any` under its own name.
 #[test]
@@ -349,7 +413,7 @@ effect Clock {
 }
 
 handler InstantClock: Clock {
-  suspend fn sleep(ms, resume) { resume(ms) }
+  fn sleep(ms) { ms }
 }
 
 fn naps(xs: List[Int]) -> List[Int] uses { Clock } {
@@ -366,23 +430,23 @@ fn main() {
     insta::assert_snapshot!(parts(&m, &["fn main(", "fn naps(", "fn List.map"]));
 }
 
-/// Tasks: TaskGroup's generic operation keeps its own type parameter, and start and attempt get
+/// Tasks: Tasks's generic operation keeps its own type parameter, and start and attempt get
 /// concrete types.
 #[test]
 fn tasks() {
     let m = mono(&lower_files(&[(
         "main.emel",
         "\
-import Std.Task.{Task}
+import Std.Task.{Task, Tasks}
 import Std.Exit.{Exit}
-import Std.Deferred.{Deferred}
+import Std.Queue.{Queue}
 
 fn main() -> Int uses { Async } {
-  with d = Deferred {
-    with s = Task.Group {
+  with d = Queue(capacity: 1) {
+    with s = Tasks() {
       a = s.start(|| [1])
       b = s.start(|| 2)
-      d.complete(\"x\")
+      d.try_offer(\"x\")
       e = Exit.attempt(|| 3)
       List.length(a.join()) + b.join()
     }
@@ -434,9 +498,9 @@ fn generic_roots_are_instantiated() {
     let m = try_lower_off(
         &[(
             "main.emel",
-            "import Std.Task.{Task}\n\
+            "import Std.Task.{Task, Tasks}\n\
              fn child_defect() {\n\
-               with tasks = Task.Group {\n\
+               with tasks = Tasks() {\n\
                  h = tasks.start(|| panic(\"child\"))\n\
                  h.join()\n\
                }\n\

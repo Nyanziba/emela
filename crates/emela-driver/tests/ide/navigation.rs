@@ -386,8 +386,8 @@ fn init_parameters_are_completed_in_init() {
     assert!(in_op.iter().any(|l| l == "key"), "{in_op:?}");
 }
 
-/// `[lsp.completion]`: `@intrinsic` and `@internal` are offered only in the bundled core
-/// sources, where they can be written (E2201, E2206).
+/// `[lsp.completion]`: `@intrinsic` is offered only in the bundled core sources, where it can be
+/// written (E2201).
 #[test]
 fn core_only_attributes_are_completed_in_core() {
     let text = "@\nfn main() {}\n";
@@ -425,9 +425,10 @@ fn core_only_attributes_are_completed_in_core() {
         })
         .expect("a core source with @intrinsic");
     let core = labels(core, offset);
-    for name in ["external", "intrinsic", "internal"] {
+    for name in ["external", "intrinsic"] {
         assert!(core.iter().any(|l| l == name), "{name}: {core:?}");
     }
+    assert!(!core.iter().any(|l| l == "internal"), "{core:?}");
 }
 
 /// `[fn.local]`: hover shows a local fn's type and doc comment, document symbols list it under
@@ -530,4 +531,62 @@ fn loop_exprs_in_ide_queries() {
     let in_body = labels("n == 0");
     assert!(in_body.iter().any(|l| l == "go"), "{in_body:?}");
     assert!(in_body.iter().any(|l| l == "n"), "{in_body:?}");
+}
+
+/// An ensure statement (Experimental `ensure`, `[fn.ensure]`): hover shows the types of the names of
+/// its pattern and highlights find their uses. Completion offers them in the guard and in the
+/// rest, up to the end of the block, and not in the value nor in the instead block; it offers
+/// `ensure` and `instead` only where they are reserved words (`[kw.reserved]`), and a name is
+/// renamed to one of them only where they are not.
+#[test]
+fn ensure_in_ide_queries() {
+    let enabled = "[experimental]\nensure = true\n";
+    let text = "fn main() -> Int {\n  o = Some(1)\n  ensure Some(got) = { o } where got > 0 instead { 7 }\n  # Here.\n  got + 1\n\n}\n";
+    let main = "/app/src/main.emel";
+    let (analysis, program) = checked(&[("/app/Pome.toml", enabled), (main, text)]);
+    let file = analysis.sources.file_id(Path::new(main)).unwrap();
+    let shown = Typecheck::hover(&program, &analysis, file, at(text, "got)"))
+        .unwrap()
+        .contents;
+    assert!(shown.contains("got: Int"), "{shown}");
+    let ranges = Typecheck::document_highlights(&program, &analysis, file, at(text, "got > 0"));
+    let starts: Vec<TextSize> = ranges.iter().map(|r| r.start()).collect();
+    assert_eq!(
+        starts,
+        [at(text, "got)"), at(text, "got > 0"), at(text, "got + 1")]
+    );
+
+    let offers = |needle: &str, name: &str| {
+        Typecheck::complete(&program, &analysis, file, at(text, needle))
+            .iter()
+            .any(|c| c.label == name)
+    };
+    for needle in ["o } where", "7 }"] {
+        assert!(!offers(needle, "got"), "{needle}");
+        assert!(offers(needle, "o"), "{needle}");
+    }
+    for needle in ["got > 0", "got + 1", "\n}"] {
+        assert!(offers(needle, "got"), "{needle}");
+    }
+    assert!(offers("got + 1", "ensure") && offers("got + 1", "instead"));
+
+    // Before the rest is written (E1116), the names are offered where it will be.
+    let without_rest =
+        "fn main() -> Int {\n  o = Some(1)\n  ensure Some(got) = o instead { 7 }\n  \n}\n";
+    let (analysis, program) = checked(&[("/app/Pome.toml", enabled), (main, without_rest)]);
+    let file = analysis.sources.file_id(Path::new(main)).unwrap();
+    let items = Typecheck::complete(&program, &analysis, file, at(without_rest, "\n}"));
+    assert!(items.iter().any(|c| c.label == "got"), "{items:?}");
+
+    // Without the feature they are names.
+    let names = "fn main() -> Int {\n  o = 1\n  o + 1\n}\n";
+    for (manifest, reserved) in [("", false), (enabled, true)] {
+        let (analysis, program) = checked(&[("/app/Pome.toml", manifest), (main, names)]);
+        let file = analysis.sources.file_id(Path::new(main)).unwrap();
+        let o = at(names, "o + 1");
+        let items = Typecheck::complete(&program, &analysis, file, o);
+        assert_eq!(items.iter().any(|c| c.label == "instead"), reserved);
+        let renamed = Typecheck::rename(&program, &analysis, file, o, "instead");
+        assert_eq!(renamed.is_err(), reserved, "{renamed:?}");
+    }
 }

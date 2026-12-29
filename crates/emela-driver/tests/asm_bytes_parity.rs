@@ -325,6 +325,7 @@ fn cells_retain_reads_and_replace_contents() {
             code: output.status.code().expect("program exited normally"),
             stdout: output.stdout,
             stderr: output.stderr,
+            profile: None,
         }
     });
 }

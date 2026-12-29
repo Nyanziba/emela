@@ -134,6 +134,7 @@ fn compiles_core_ir_module_to_all_four_platforms() {
     // Build a minimal Core IR module (`main` returning unit) and emit executables for all 4 platforms.
     let mut core = emela_core::Module::default();
     let main_fn = emela_core::Function {
+        origin: None,
         name: "main".to_owned(),
         exported: true,
         host_exports: Vec::new(),
@@ -398,6 +399,7 @@ fn emitted_macho_splits_pure_instructions_and_verifies_sha256_signature_and_no_x
 
     let mut core = emela_core::Module::default();
     core.functions.alloc(emela_core::Function {
+        origin: None,
         name: "main".to_owned(),
         exported: true,
         host_exports: Vec::new(),
@@ -431,6 +433,7 @@ fn string_length_macho_verifies_no_x18_signature_and_disasm() {
     let mut core = emela_core::Module::default();
     let s_param = core.local("s", emela_core::TypeId::STRING);
     let helper_id = core.functions.alloc(emela_core::Function {
+        origin: None,
         name: "str_len".to_owned(),
         exported: false,
         host_exports: Vec::new(),
@@ -451,6 +454,7 @@ fn string_length_macho_verifies_no_x18_signature_and_disasm() {
     });
     let ignored = core.local("_", emela_core::TypeId::INT);
     core.functions.alloc(emela_core::Function {
+        origin: None,
         name: "main".to_owned(),
         exported: true,
         host_exports: Vec::new(),
@@ -638,6 +642,7 @@ fn string_m3_m4_macho_verifies_no_x18_signature_and_disasm() {
     );
 
     let helper_id = core.functions.alloc(Function {
+        origin: None,
         name: "exercise_str".to_owned(),
         exported: false,
         host_exports: Vec::new(),
@@ -654,6 +659,7 @@ fn string_m3_m4_macho_verifies_no_x18_signature_and_disasm() {
     });
     let ign = core.local("_", TypeId::UNIT);
     core.functions.alloc(Function {
+        origin: None,
         name: "main".to_owned(),
         exported: true,
         host_exports: Vec::new(),
@@ -702,6 +708,7 @@ fn emitted_pe32_iat_calls_all_resolve_to_valid_kernel32_slots() {
 
     let mut core = emela_core::Module::default();
     core.functions.alloc(emela_core::Function {
+        origin: None,
         name: "main".to_owned(),
         exported: true,
         host_exports: Vec::new(),

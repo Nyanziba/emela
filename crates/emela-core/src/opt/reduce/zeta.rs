@@ -39,7 +39,7 @@
 //!        lambda, operator, string literal, …) is not copied; an unused binding whose value is
 //!        not trivial (a division or remainder that may raise a defect, `fail`, `assert`, a call
 //!        that may have an effect or fail, …) stays. A variable whose top-level type is
-//!        `Handler`, `Evidence`, `Cell`, `FiberScope` or `Any` is not copied, because copying it
+//!        `Handler`, `Evidence`, `Cell` or `Any` is not copied, because copying it
 //!        would move its last drop and so when its finalizer runs; that site is counted in
 //!        `RuleStats::deopt`. A variable bound outside the `let`'s lambda is not copied either,
 //!        because its reads would become reads of a free variable; that site is counted in
@@ -96,7 +96,7 @@
 //! only when `Rules::zeta` is set; A10/PR-019 turns it on in `Rules::default`. R1 adds the
 //! capture-scoped precondition of "Captures and closures"; it refuses copies only.
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::ir::{Expr, Lit, Local, Module, Pat, Type, TypeId};
 use crate::opt::{RuleStats, each_body};
@@ -306,13 +306,121 @@ fn is_refused_copy(m: &Module, value: &Expr, owners: &Owners, depth: u32) -> boo
 /// not move.
 ///
 /// `Handler` owns the handler value, `Evidence` the table it points at, `Cell` its contents,
-/// `FiberScope` the scope it opens, and `Any` is not tracked by a type at all. Dropping one of
+/// `Any` is not tracked by a type at all. Dropping one of
 /// them runs that finalizer, so the last drop of such a value is a point the pass keeps where it
 /// is (plan §3.1). The check reads the top-level type only; an aggregate's elements are not
 /// inspected (see the module docs).
 pub(in crate::opt) fn has_finalizer(m: &Module, ty: TypeId) -> bool {
     matches!(
         m.ty(ty),
-        Type::Handler(_) | Type::Evidence | Type::Cell(_) | Type::FiberScope | Type::Any
+        Type::Handler(_) | Type::Evidence | Type::Cell(_) | Type::Any
     )
+}
+
+/// Whether a value of `ty` may hold something whose release a program can observe: a handler, an
+/// evidence table, a cell, a fiber scope, a value of the host, or a value whose type does not say
+/// what it holds (`Any`, a type parameter of the function, and a function, which may have captured
+/// one of these).
+///
+/// [`has_finalizer`] looks at the type itself only. A pass that takes values apart, or moves the
+/// end of their scope, asks about the fields and elements too.
+pub(in crate::opt) fn may_hold_finalizer(m: &Module, ty: TypeId) -> bool {
+    // Whether the type is written in the definition of an enum, where a type parameter stands for
+    // an argument that is looked at where the enum is applied.
+    let mut open = vec![(ty, false)];
+    let mut seen = FxHashSet::default();
+    while let Some((ty, in_def)) = open.pop() {
+        if !seen.insert((ty, in_def)) {
+            continue;
+        }
+        match m.ty(ty) {
+            Type::Int
+            | Type::Int64
+            | Type::UInt8
+            | Type::UInt
+            | Type::UInt64
+            | Type::Float
+            | Type::Bool
+            | Type::String
+            | Type::Bytes
+            | Type::Unit
+            | Type::Never
+            | Type::Set(_) => {}
+            Type::Param(_) if in_def => {}
+            Type::Array(element) | Type::List(element) => open.push((*element, in_def)),
+            Type::Tuple(elements) => open.extend(elements.iter().map(|&ty| (ty, in_def))),
+            Type::Enum(id, args) => {
+                let def = &m.enums[*id];
+                if def.external {
+                    return true;
+                }
+                open.extend(args.iter().map(|&ty| (ty, in_def)));
+                let fields = def.variants.iter().flat_map(|variant| &variant.tys);
+                open.extend(fields.map(|&ty| (ty, true)));
+            }
+            Type::Param(_)
+            | Type::Fn(_)
+            | Type::Handler(_)
+            | Type::Evidence
+            | Type::Cell(_)
+            | Type::Any => return true,
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::may_hold_finalizer;
+    use crate::ir::{EnumDef, Module, Type, TypeId, VariantDef};
+
+    /// `enum Name[P0, …] { A(fields…), B }`.
+    fn enum_(m: &mut Module, name: &str, params: usize, fields: Vec<TypeId>) -> crate::ir::EnumId {
+        m.add_enum(EnumDef {
+            name: name.to_owned(),
+            params,
+            variants: vec![VariantDef::positional("A", fields), VariantDef::unit("B")],
+            error: false,
+            external: false,
+        })
+    }
+
+    #[test]
+    fn a_finalizer_is_looked_for_in_fields_elements_and_arguments() {
+        let mut m = Module::new();
+        let param = m.intern(Type::Param(0));
+        let cell = m.intern(Type::Cell(TypeId::INT));
+        let option = enum_(&mut m, "Option", 1, vec![param]);
+        let holder = enum_(&mut m, "Holder", 0, vec![cell]);
+        let holder = m.enum_type(holder, vec![]);
+
+        let plain = m.enum_type(option, vec![TypeId::STRING]);
+        let plain = m.list(plain);
+        let plain = m.tuple(vec![plain, TypeId::INT]);
+        assert!(!may_hold_finalizer(&m, plain));
+
+        // The parameter of the enum is its argument, and the parameter of the function is unknown.
+        let of_cell = m.enum_type(option, vec![cell]);
+        let of_param = m.enum_type(option, vec![param]);
+        let held = m.intern(Type::Array(holder));
+        for ty in [of_cell, of_param, held, param] {
+            assert!(may_hold_finalizer(&m, ty), "{:?}", m.ty(ty));
+        }
+    }
+
+    /// `enum Rose[A] { A(A, List[Rose[(A, A)]]), B }`: the type it holds is larger at every step.
+    #[test]
+    fn a_recursive_type_ends_the_search() {
+        let mut m = Module::new();
+        let param = m.intern(Type::Param(0));
+        let rose = enum_(&mut m, "Rose", 1, vec![param]);
+        let pair = m.tuple(vec![param, param]);
+        let next = m.enum_type(rose, vec![pair]);
+        let next = m.list(next);
+        m.enums[rose].variants[0] = VariantDef::positional("A", vec![param, next]);
+        let of_int = m.enum_type(rose, vec![TypeId::INT]);
+        assert!(!may_hold_finalizer(&m, of_int));
+        let of_param = m.enum_type(rose, vec![param]);
+        assert!(may_hold_finalizer(&m, of_param));
+    }
 }

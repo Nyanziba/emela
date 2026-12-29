@@ -1,4 +1,4 @@
-//! x86_64 Std.Bytes and mutable cells. All builtin arguments are borrowed.
+//! x86_64 Std.Bytes and mutable cells. Cells take ownership of stored values.
 
 use emela_core::Builtin;
 use emela_lir::{Function, Operand, Repr, VarId};
@@ -48,6 +48,17 @@ impl X86Emitter<'_> {
                 self.buf.call(self.bytes_from_list_helper);
             } else if op == Builtin::BytesToList {
                 self.buf.call(self.bytes_to_list_helper);
+            } else if op == Builtin::BytesGetOr {
+                let done = self.buf.new_label();
+                self.load_operand(ctx, &args[1], Rsi);
+                self.load_operand(ctx, &args[2], Rax);
+                self.buf.movsxd(Rsi, Rsi);
+                self.buf.mov_rm_disp32(Rcx, Rdi, 0);
+                self.buf.cmp_rr(Rsi, Rcx);
+                self.buf.jcc(Cond::Ae, done);
+                self.buf.add_r_imm32_sized(true, Rdi, 8);
+                self.buf.movzx_rm8_indexed(Rax, Rdi, Rsi);
+                self.buf.bind(done);
             } else if op == Builtin::BytesGet {
                 self.load_operand(ctx, &args[1], Rsi);
                 self.buf.call(self.bytes_get_helper);
@@ -76,8 +87,7 @@ impl X86Emitter<'_> {
             self.load_operand(ctx, &args[0], Rax);
             self.load_operand(ctx, val, Rsi);
             if operand_repr(f, val) == Repr::Ref {
-                // Retain before replacing: the new and old values may alias.
-                self.emit_inline_dup(Rsi);
+                // CellSet consumes the new reference, including self-assignment.
                 self.buf.mov_rm_disp32(Rdi, Rax, 0);
                 self.buf.mov_mr_disp32(Rax, 0, Rsi);
                 self.emit_inline_drop(Rdi);
@@ -96,9 +106,6 @@ impl X86Emitter<'_> {
             self.buf.call(self.alloc_rc_helper);
             if let Some(val) = args.first() {
                 self.load_operand(ctx, val, Rsi);
-                if is_ref {
-                    self.emit_inline_dup(Rsi);
-                }
             } else {
                 self.buf.mov_imm32(Rsi, 0);
             }

@@ -284,7 +284,7 @@ fn builtin_names_are_unique_and_found_by_lookup() {
     for &op in Builtin::ALL {
         let i = op.info();
         assert_eq!(Builtin::lookup(i.module, i.name), Some(op), "{}", i.path());
-        assert!(i.pure, "{} is not pure", i.path());
+        assert_eq!(i.pure, op != Builtin::Dbg, "{}", i.path());
     }
     assert_eq!(
         Builtin::lookup(Some("String"), "length"),
@@ -320,6 +320,7 @@ fn builtin_schemes() {
     assert_eq!(Builtin::Int64FromInt.info().path(), "Int64.from_int");
     assert_eq!(show(Builtin::BytesSize), "fn(Bytes) -> Int");
     assert_eq!(show(Builtin::ArrayFromList), "∀ A. fn(List[A]) -> Array[A]");
+    assert_eq!(show(Builtin::ArrayFill), "∀ A. fn(A, Int) -> Array[A]");
     assert_eq!(
         show(Builtin::ArraySet),
         "∀ A. fn(Array[A], Int, A) -> Array[A]"
@@ -368,7 +369,7 @@ fn types_are_interned() {
     let mut m = Module::new();
     assert_eq!(m.intern(Type::Int), TypeId::INT);
     assert_eq!(m.intern(Type::Any), TypeId::ANY);
-    assert_eq!(m.ty(TypeId::FIBER_SCOPE), &Type::FiberScope);
+    assert_eq!(m.ty(TypeId::EVIDENCE), &Type::Evidence);
     let f = FnType {
         params: vec![TypeId::INT],
         ret: TypeId::BOOL,
@@ -575,7 +576,7 @@ fn verify_checks_operations() {
     };
     let body = let_(
         hv,
-        // `get` takes an Int, and `wait`'s implementation lacks resume.
+        // `get` takes an Int, and `wait` returns one.
         handler(
             e,
             vec![
@@ -605,7 +606,7 @@ fn verify_checks_operations() {
         errors,
         [
             "main: let h%1 > op 0: parameter: expected String, found Int",
-            "main: let h%1 > op 1: operation wait with 1 parameters implemented with 0",
+            "main: let h%1 > op 1: result: expected Int, found ()",
             "main: let r%2 > arg 0: value: expected Int, found String",
             "main: let r%2: value: expected Int, found String",
             "main: binding 1: expected handler G[Int], found handler H",

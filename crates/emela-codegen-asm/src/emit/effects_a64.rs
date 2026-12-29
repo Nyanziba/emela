@@ -9,28 +9,12 @@
 //!
 //! - [`R::A0`] is [`R::Ret`] on AArch64, so a result is moved out of `Ret` before `A0` is loaded.
 //! - Every call (`call`, `call_closure`, `drop`, `alloc`) keeps only `S0..=S2` and the locals.
-//! - `dup` clobbers `A2` and `A3`; `set_bit` and `clr_bit` clobber `Ret`.
+//! - `dup` clobbers `A2` and `A3`.
 //!
 //! # Runtime objects (16-byte RC header, layouts in words)
 //!
 //! - frame: `[resume_fn, state | ret_is_ref << 32, next, saved...]`; `next` is owned.
-//! - perform (one call of a `suspend fn` operation): `[run_id, flags, now_scalar_or_mode, now_ref,
-//!   handler_name, op_name, caller_wait, impl_wait, prev_impl]`. `prev_impl` is not counted: the
-//!   strand that performs the operation owns it for the whole call.
-//! - resume closure: `[resume_entry, perform]`.
-//! - wait (a suspended continuation): `[flags, chain, impl_perform, on_drop_perform, prev, next]`.
-//!   The run's list of waits owns one reference; `prev` and `next` are not counted.
-//! - job: `[kind, next, wait]`.
-//!
-//! An input or outcome is a pair `(mode, value)`; the value is a counted reference unless the mode
-//! is [`M_VAL`].
-//!
-//! # Reference cycles
-//!
-//! A waiting caller and its operation call refer to each other (`on_drop` and `caller_wait`), and
-//! so do a waiting implementation and its operation call (`impl_perform` and `impl_wait`). Taking a
-//! wait off the list ([`H::WaitUnlink`]) breaks the second; continuing, unwinding or discarding it
-//! breaks the first. No object has a finalizer.
+//! - code: `[run, chain]`. The scheduler owns the code object across stops.
 
 use emela_core::{Builtin, CtorRef, EffectId, EnumId, Type};
 use emela_lir::{
@@ -41,13 +25,10 @@ use emela_lir::{
 use super::fiber;
 use super::{
     AArch64Emitter, AUX_INTERRUPTED, AUX_SELF_REFERENCE, DESC_BIN_SHIFT, DESC_EXT,
-    EffectRuntimeNeeds, FnCtx, RT_STATE_BUDGET_OFF, RT_STATE_CUR_IMPL_OFF, RT_STATE_CUR_MAIN_OFF,
-    RT_STATE_DEFECT_OFF, RT_STATE_EXIT_CODE_OFF, RT_STATE_FAILURE_OFF, RT_STATE_HOLDS_OFF,
-    RT_STATE_INIT_SKIP, RT_STATE_LAST_RETIRED_OFF, RT_STATE_QUEUE_HEAD_OFF, RT_STATE_ROOT_MODE_OFF,
-    RT_STATE_ROOT_OVER_OFF, RT_STATE_ROOT_VAL_OFF, RT_STATE_RUN_ID_OFF, RT_STATE_STDOUT_CLOSED_OFF,
-    RT_STATE_SUSP_HEAD_OFF, RT_STATE_SUSP_TAIL_OFF, RT_STATE_SUSP_WAIT_OFF,
-    RT_STATE_SUSPENDING_OFF, RT_STATE_SYNC_DEFECT_OFF, RT_STATE_SYNC_DEPTH_OFF,
-    RT_STATE_WAIT_HEAD_OFF, RT_STATE_WAIT_TAIL_OFF, Run, array_elem_is_ref, compute_ref_mask_bits,
+    EffectRuntimeNeeds, FnCtx, RT_STATE_DEFECT_OFF, RT_STATE_EXIT_CODE_OFF, RT_STATE_FAILURE_OFF,
+    RT_STATE_INIT_SKIP, RT_STATE_ROOT_MODE_OFF, RT_STATE_ROOT_OVER_OFF, RT_STATE_ROOT_VAL_OFF,
+    RT_STATE_STDOUT_CLOSED_OFF, RT_STATE_SUSP_HEAD_OFF, RT_STATE_SUSP_TAIL_OFF,
+    RT_STATE_SUSPENDING_OFF, Run, array_elem_is_ref, compute_ref_mask_bits,
 };
 use crate::isa::aarch64::{Cond, Label};
 use crate::{AsmError, AsmErrorKind};
@@ -92,29 +73,11 @@ pub(super) enum H {
     Raise,
     DefectTake,
     DefectResume,
-    Retire,
     ShowError,
     EvNew,
     EvLookup,
     FramePush,
-    /// The fairness and interruption point of `RuntimeOp::{Yield, YieldPerform}`, bound to the
-    /// emitter's `suspend_on_helper`: starting a suspension itself is a few inline stores.
-    Yield,
-    WaitLink,
-    WaitUnlink,
-    QueuePush,
-    QueuePop,
-    ResumeNew,
-    ResumeEntry,
-    Pass,
-    Cont,
-    Settled,
-    RunFails,
-    PerformEnd,
-    SyncLeave,
-    Step,
     Run,
-    RootFinish,
 }
 
 /// A resume point `(state, saved variables, destination, label)` of a state machine.
@@ -170,10 +133,6 @@ pub(super) trait M7Asm<'a> {
     fn br_eq_imm(&mut self, r: R, v: u64, l: Self::L);
     fn br_ne_imm(&mut self, r: R, v: u64, l: Self::L);
     fn br_ltu_imm(&mut self, r: R, v: u64, l: Self::L);
-    fn set_bit(&mut self, base: R, off: i32, bit: u32);
-    fn clr_bit(&mut self, base: R, off: i32, bit: u32);
-    /// Branches if the bit of the word is `set`.
-    fn br_bit(&mut self, base: R, off: i32, bit: u32, set: bool, l: Self::L);
     /// Enters a runtime helper with `n` local words at `[Sp + 8 * i]`, saving `S0..=S2`.
     fn enter(&mut self, n: usize);
     /// Undoes [`Self::enter`] and returns, keeping `Ret`.
@@ -191,14 +150,10 @@ pub(super) trait M7Asm<'a> {
     /// Checks for leaks (if enabled) and exits with the status in `S0`.
     fn finish_process(&mut self);
 
-    /// Adds `delta` to a word of `rt_state`, keeping every register of the shared code.
-    fn bump(&mut self, off: i32, delta: i32);
-
     fn fn_id(&self, ctx: &Self::Ctx) -> FnId;
     fn epilogue(&self, ctx: &Self::Ctx) -> Self::L;
     fn prologue(&mut self, ctx: &Self::Ctx);
     fn has_edges(&self, ctx: &Self::Ctx) -> bool;
-    fn rs_slot(&self, ctx: &Self::Ctx) -> i32;
     fn resume_slots(&self, ctx: &Self::Ctx) -> (i32, i32);
     fn resumes<'c>(&self, ctx: &'c mut Self::Ctx) -> &'c mut Vec<Resume<Self::L>>;
     fn ld_slot(&mut self, d: R, slot: i32);
@@ -209,7 +164,6 @@ pub(super) trait M7Asm<'a> {
     /// Loads the argument register `i` (`0..=7`) of the calling convention.
     fn ld_arg(&mut self, ctx: &Self::Ctx, i: usize, op: &Operand);
     fn ld_arg_sp(&mut self, i: usize, off: i32);
-    fn ld_arg_slot(&mut self, i: usize, slot: i32);
     fn sp_sub(&mut self, bytes: u32);
     fn sp_add(&mut self, bytes: u32);
     fn plain_value(
@@ -227,90 +181,18 @@ pub(super) trait M7Asm<'a> {
 
 pub(super) const DEFECT: i32 = RT_STATE_DEFECT_OFF as i32;
 pub(super) const FAILURE: i32 = RT_STATE_FAILURE_OFF as i32;
-const LAST_RETIRED: i32 = RT_STATE_LAST_RETIRED_OFF as i32;
 pub(super) const SUSPENDING: i32 = RT_STATE_SUSPENDING_OFF as i32;
-const SUSP_HEAD: i32 = RT_STATE_SUSP_HEAD_OFF as i32;
-const SUSP_TAIL: i32 = RT_STATE_SUSP_TAIL_OFF as i32;
-const SUSP_WAIT: i32 = RT_STATE_SUSP_WAIT_OFF as i32;
-pub(super) const SYNC_DEPTH: i32 = RT_STATE_SYNC_DEPTH_OFF as i32;
-const SYNC_DEFECT: i32 = RT_STATE_SYNC_DEFECT_OFF as i32;
-pub(super) const HOLDS: i32 = RT_STATE_HOLDS_OFF as i32;
-pub(super) const BUDGET: i32 = RT_STATE_BUDGET_OFF as i32;
-pub(super) const WAIT_HEAD: i32 = RT_STATE_WAIT_HEAD_OFF as i32;
-const WAIT_TAIL: i32 = RT_STATE_WAIT_TAIL_OFF as i32;
-/// A queue is two words: its head and its tail.
-pub(super) const QUEUE: i32 = RT_STATE_QUEUE_HEAD_OFF as i32;
+pub(super) const SUSP_HEAD: i32 = RT_STATE_SUSP_HEAD_OFF as i32;
+pub(super) const SUSP_TAIL: i32 = RT_STATE_SUSP_TAIL_OFF as i32;
 pub(super) const ROOT_OVER: i32 = RT_STATE_ROOT_OVER_OFF as i32;
-const ROOT_MODE: i32 = RT_STATE_ROOT_MODE_OFF as i32;
-const ROOT_VAL: i32 = RT_STATE_ROOT_VAL_OFF as i32;
-const RUN_ID: i32 = RT_STATE_RUN_ID_OFF as i32;
-const CUR_MAIN: i32 = RT_STATE_CUR_MAIN_OFF as i32;
-const CUR_IMPL: i32 = RT_STATE_CUR_IMPL_OFF as i32;
+pub(super) const ROOT_MODE: i32 = RT_STATE_ROOT_MODE_OFF as i32;
+pub(super) const ROOT_VAL: i32 = RT_STATE_ROOT_VAL_OFF as i32;
 const EXIT_CODE: i32 = RT_STATE_EXIT_CODE_OFF as i32;
-// Words of the zeroed `rt_state` header that only this file uses.
-/// Whether the run is being unwound as interrupted (it stalled).
-const INTERRUPTING: i32 = 432;
-/// The queue of jobs that run when the first queue is empty.
-const LATER: i32 = 440;
-/// The number of fairness pauses of the run.
-const PAUSES: i32 = 456;
-
-/// The number of yields between two fairness pauses.
-pub(super) const BUDGET_FULL: u64 = 1000;
-
 pub(super) const M_VAL: u64 = 0;
 pub(super) const M_FAIL: u64 = 1;
 pub(super) const M_THROW: u64 = 2;
 /// A value that is a counted reference.
 pub(super) const M_REF: u64 = 3;
-
-// perform
-const P_RUN: i32 = 0;
-const P_FLAGS: i32 = 8;
-const P_NOW: i32 = 16;
-const P_NOW_REF: i32 = 24;
-const P_HANDLER: i32 = 32;
-const P_OP: i32 = 40;
-const P_CALLER: i32 = 48;
-const P_IMPL_WAIT: i32 = 56;
-const P_PREV_IMPL: i32 = 64;
-const PERFORM_BYTES: usize = 72;
-const PERFORM_MASK: u64 = 0b1111_1000;
-const PF_SYNC: u32 = 0;
-/// The implementation is still being called.
-const PF_CALLING: u32 = 1;
-const PF_USED: u32 = 2;
-/// `resume` was called before the implementation returned; the input is in the `NOW` words.
-const PF_HAS_NOW: u32 = 3;
-const PF_NOW_REF: u32 = 4;
-/// The implementation suspended and has not ended.
-const PF_IMPL_OPEN: u32 = 5;
-/// The caller was dropped while the implementation was open.
-const PF_ORPHANED: u32 = 6;
-const PF_PREV_MAIN: u32 = 7;
-const PF_RET_REF: u32 = 8;
-
-// wait
-pub(super) const W_FLAGS: i32 = 0;
-pub(super) const W_CHAIN: i32 = 8;
-const W_IMPL: i32 = 16;
-const W_ON_DROP: i32 = 24;
-const W_PREV: i32 = 32;
-pub(super) const W_NEXT: i32 = 40;
-pub(super) const WAIT_BYTES: usize = 48;
-pub(super) const WAIT_MASK: u64 = 0b1110;
-const WF_PERFORM: u32 = 0;
-const WF_LIVE: u32 = 4;
-pub(super) const WF_IMPL: u32 = 5;
-
-// job
-const J_KIND: i32 = 0;
-const J_NEXT: i32 = 8;
-const J_WAIT: i32 = 16;
-/// Continues a wait after a fairness pause.
-const JOB_GO: u64 = 0;
-/// Unwinds a wait, already taken off the list, as interrupted.
-const JOB_THROW: u64 = 1;
 
 pub(super) const FR_STATE: i32 = 8;
 pub(super) const FR_NEXT: i32 = 16;
@@ -318,71 +200,23 @@ pub(super) const FR_SAVED: i32 = 24;
 
 pub(super) const AUX: i32 = -12;
 
-/// The runtime's helpers that no emitter field names.
-#[derive(Clone, Copy)]
-struct Private<L> {
-    strand_end: L,
-    suspended: L,
-    discard_wait: L,
-    drop_wait: L,
-    resume_wait: L,
-    drain: L,
-    root_interrupt: L,
-    interrupt_here: L,
-    entry_thunk: L,
-}
-
 fn fn_ret_is_ref(m: &Module, f: &Function) -> bool {
     emela_lir::repr_of(&m.core, f.ret) == Repr::Ref
 }
 
 // ---- Shared snippets ----
 
-/// Drops the value of an input whose mode is in `mode`.
-fn drop_input<'a, E: M7Asm<'a>>(e: &mut E, mode: R, val: R) {
-    let skip = e.label();
-    e.brz(mode, skip);
-    e.drop(val);
-    e.bind(skip);
-}
-
-/// Starts a suspension at the wait in `w` (owned; 0 if the run is over).
-pub(super) fn suspend_on<'a, E: M7Asm<'a>>(e: &mut E, w: R) {
-    e.st(St, SUSP_WAIT, w);
-    e.sti(St, SUSPENDING, 1);
-    e.sti(St, SUSP_HEAD, 0);
-    e.sti(St, SUSP_TAIL, 0);
-}
-
-/// Takes the bubbled suspension: links the captured frames before the chain in `S0`, and gives the
-/// wait in `T0`.
-fn take_suspension<'a, E: M7Asm<'a>>(e: &mut E) {
+/// Splices the newly suspended frames before the rest of a resumed chain in S0.
+pub(super) fn take_suspension<'a, E: M7Asm<'a>>(e: &mut E) {
     let empty = e.label();
     e.ld(T0, St, SUSP_TAIL);
     e.brz(T0, empty);
     e.st(T0, FR_NEXT, S0);
     e.ld(S0, St, SUSP_HEAD);
     e.bind(empty);
-    e.ld(T0, St, SUSP_WAIT);
     e.sti(St, SUSPENDING, 0);
-    e.sti(St, SUSP_WAIT, 0);
     e.sti(St, SUSP_HEAD, 0);
     e.sti(St, SUSP_TAIL, 0);
-}
-
-/// Pops the innermost frame of the chain in `S0` and resumes it with the input `(S1, S2)`. The
-/// result is in `S2`; the local `ref_slot` tells whether it is a reference.
-fn invoke_frame<'a, E: M7Asm<'a>>(e: &mut E, ref_slot: i32) {
-    e.mov(A0, S0);
-    e.ld(S0, A0, FR_NEXT);
-    e.sti(A0, FR_NEXT, 0);
-    e.ld(T0, A0, FR_STATE);
-    e.shri(T0, T0, 32);
-    e.st(Sp, ref_slot, T0);
-    input_put(e, S1, S2);
-    e.mov(A1, S2);
-    e.call_closure();
-    e.mov(S2, Ret);
 }
 
 /// Makes the input the result of the current call: the value stays in `val`, a failure or defect
@@ -481,28 +315,9 @@ pub(super) fn runtime_helpers<'a, E: M7Asm<'a>>(e: &mut E) {
         evidence_helpers(e);
     }
     if needs.needs_effects_runtime {
-        let p = Private {
-            strand_end: e.label(),
-            suspended: e.label(),
-            discard_wait: e.label(),
-            drop_wait: e.label(),
-            resume_wait: e.label(),
-            drain: e.label(),
-            root_interrupt: e.label(),
-            interrupt_here: e.label(),
-            entry_thunk: e.label(),
-        };
         frame_helpers(e);
-        wait_helpers(e, &p);
-        queue_helpers(e);
-        perform_helpers(e, &p);
-        settle_helpers(e);
-        sync_helpers(e);
-        step_helpers(e, &p);
-        root_helpers(e, &p);
-        yield_helpers(e, &p);
         if needs.needs_fiber_runtime {
-            fiber::helpers(e, p.drop_wait, p.interrupt_here);
+            fiber::helpers(e);
         }
     }
 }
@@ -524,15 +339,27 @@ fn defect_helpers<'a, E: M7Asm<'a>>(e: &mut E, needs_resume: bool) {
     // takes the pending defect before it runs, so one that is still pending is unwinding.
     bind_h(e, H::Raise);
     let keep = e.label();
-    e.enter(0);
+    let with_notes = e.needs().needs_fiber_runtime;
+    let locals = usize::from(with_notes);
+    e.enter(locals);
     e.mov(S0, A0);
     call_h(e, H::EnsureState);
     e.ld(T0, St, DEFECT);
     e.brnz(T0, keep);
-    e.dup(S0);
-    e.st(St, DEFECT, S0);
+    if with_notes {
+        // The scheduler identifies defects by address. Two raises of the
+        // same message must not share notes, marks or a source location.
+        e.st(Sp, 0, S0);
+        concat_parts(e, 1);
+        e.ld32(T0, S0, AUX);
+        e.st32(Ret, AUX, T0);
+        e.st(St, DEFECT, Ret);
+    } else {
+        e.dup(S0);
+        e.st(St, DEFECT, S0);
+    }
     e.bind(keep);
-    e.leave(0);
+    e.leave(locals);
 
     // _em_defect_take() -> owned defect, an empty String if none is pending
     bind_h(e, H::DefectTake);
@@ -546,26 +373,15 @@ fn defect_helpers<'a, E: M7Asm<'a>>(e: &mut E, needs_resume: bool) {
     e.mov(Ret, T0);
     e.ret();
 
-    // _em_retire(handler, name: borrowed)
-    bind_h(e, H::Retire);
-    e.enter(0);
-    e.mov(S0, A1);
-    e.dup(S0);
-    e.ld(S1, St, LAST_RETIRED);
-    e.st(St, LAST_RETIRED, S0);
-    e.drop(S1);
-    e.leave(0);
-
     if !needs_resume {
         return;
     }
-    // _em_defect_resume(d: owned): the defect `d` unwinds on after a cleanup. A defect of the
-    // cleanup replaces an interruption; an interruption of the cleanup is ignored; otherwise the
-    // defect of the cleanup becomes a note of `d`.
+    // ReleaseFailed without a scheduler. The first defect keeps its location.
     bind_h(e, H::DefectResume);
-    let (done, not_int, both, have_name) = (e.label(), e.label(), e.label(), e.label());
+    let (done, not_int, both) = (e.label(), e.label(), e.label());
     e.enter(5);
     e.mov(S0, A0);
+    e.st(Sp, 16, A1);
     e.ld(S1, St, DEFECT);
     e.st(St, DEFECT, S0);
     e.brz(S1, done);
@@ -580,11 +396,6 @@ fn defect_helpers<'a, E: M7Asm<'a>>(e: &mut E, needs_resume: bool) {
     e.bind(both);
     e.st(Sp, 0, S0);
     part(e, 8, "\nnote: the release of handler ");
-    e.ld(T0, St, LAST_RETIRED);
-    e.brnz(T0, have_name);
-    e.lea(T0, empty);
-    e.bind(have_name);
-    e.st(Sp, 16, T0);
     part(e, 24, " also failed: ");
     e.st(Sp, 32, S1);
     concat_parts(e, 5);
@@ -710,1089 +521,6 @@ fn frame_helpers<'a, E: M7Asm<'a>>(e: &mut E) {
     e.jmp(free);
 }
 
-fn wait_helpers<'a, E: M7Asm<'a>>(e: &mut E, p: &Private<E::L>) {
-    // _em_wait_link(w: owned): appends the wait to the run's list, which owns it from here
-    bind_h(e, H::WaitLink);
-    let (first, set_tail) = (e.label(), e.label());
-    if e.needs().needs_fiber_runtime {
-        fiber::link(e);
-    }
-    e.set_bit(A0, W_FLAGS, WF_LIVE);
-    e.ld(T0, St, WAIT_TAIL);
-    e.st(A0, W_PREV, T0);
-    e.sti(A0, W_NEXT, 0);
-    e.brz(T0, first);
-    e.st(T0, W_NEXT, A0);
-    e.jmp(set_tail);
-    e.bind(first);
-    e.st(St, WAIT_HEAD, A0);
-    e.bind(set_tail);
-    e.st(St, WAIT_TAIL, A0);
-    e.ret();
-
-    // _em_wait_unlink(w): takes a live wait off the list; the list's reference passes to the
-    // caller. The operation call an implementation belongs to forgets the wait.
-    bind_h(e, H::WaitUnlink);
-    let (no_prev, prev_done, no_next, next_done, done) =
-        (e.label(), e.label(), e.label(), e.label(), e.label());
-    e.enter(0);
-    e.mov(S0, A0);
-    e.clr_bit(S0, W_FLAGS, WF_LIVE);
-    e.ld(T0, S0, W_PREV);
-    e.ld(T1, S0, W_NEXT);
-    e.brz(T0, no_prev);
-    e.st(T0, W_NEXT, T1);
-    e.jmp(prev_done);
-    e.bind(no_prev);
-    e.st(St, WAIT_HEAD, T1);
-    e.bind(prev_done);
-    e.brz(T1, no_next);
-    e.st(T1, W_PREV, T0);
-    e.jmp(next_done);
-    e.bind(no_next);
-    e.st(St, WAIT_TAIL, T0);
-    e.bind(next_done);
-    if e.needs().needs_fiber_runtime {
-        fiber::unlink(e);
-    }
-    e.br_bit(S0, W_FLAGS, WF_IMPL, false, done);
-    e.ld(T0, S0, W_IMPL);
-    e.brz(T0, done);
-    e.ld(T1, T0, P_IMPL_WAIT);
-    e.br_ne(T1, S0, done);
-    e.sti(T0, P_IMPL_WAIT, 0);
-    e.drop(S0);
-    e.bind(done);
-    e.leave(0);
-
-    // _em_discard_wait(w: owned): drops a continuation that will never run
-    e.bind(p.discard_wait);
-    e.enter(0);
-    e.mov(S0, A0);
-    for off in [W_ON_DROP, W_IMPL, W_CHAIN] {
-        e.ld(S1, S0, off);
-        e.sti(S0, off, 0);
-        e.drop(S1);
-    }
-    e.drop(S0);
-    e.leave(0);
-
-    // _em_drop_wait(w): unwinds a live wait as interrupted. The job that does so is queued, or,
-    // while the implementation it waits for is open, left to the end of that implementation: the
-    // releases of the implementation are inside those of the caller, so they end first.
-    e.bind(p.drop_wait);
-    let (queue, no_perform, end) = (e.label(), e.label(), e.label());
-    e.enter(0);
-    e.mov(S0, A0);
-    call_h(e, H::WaitUnlink);
-    e.ld(S1, S0, W_ON_DROP);
-    e.sti(S0, W_ON_DROP, 0);
-    e.brz(S1, queue);
-    e.br_bit(S1, P_FLAGS, PF_IMPL_OPEN, false, no_perform);
-    // `caller_wait` is this wait: it keeps it for `_em_strand_end`.
-    e.set_bit(S1, P_FLAGS, PF_ORPHANED);
-    e.drop(S0);
-    e.ld(A0, S1, P_IMPL_WAIT);
-    let woken = e.label();
-    // Without a wait, the implementation has been woken and is queued: it is interrupted when it
-    // runs.
-    e.brz(A0, woken);
-    e.call(p.drop_wait);
-    e.bind(woken);
-    e.drop(S1);
-    e.jmp(end);
-    e.bind(no_perform);
-    e.drop(S1);
-    e.bind(queue);
-    e.imm(A0, JOB_THROW);
-    e.mov(A1, S0);
-    e.addi(A2, St, QUEUE);
-    call_h(e, H::QueuePush);
-    e.bind(end);
-    e.leave(0);
-
-    // _em_suspended(w: owned, chain: owned, end, impl: owned or 0): attaches the captured
-    // continuation to the request it suspended at
-    e.bind(p.suspended);
-    let (main, pause_later, push, done) = (e.label(), e.label(), e.label(), e.label());
-    e.enter(0);
-    e.mov(S0, A0);
-    e.mov(S1, A3);
-    e.st(S0, W_CHAIN, A1);
-    e.st(S0, W_IMPL, S1);
-    e.brz(A2, main);
-    e.set_bit(S0, W_FLAGS, WF_IMPL);
-    e.dup(S0);
-    e.ld(S2, S1, P_IMPL_WAIT);
-    e.st(S1, P_IMPL_WAIT, S0);
-    e.drop(S2);
-    e.bind(main);
-    e.mov(A0, S0);
-    call_h(e, H::WaitLink);
-    e.br_bit(S0, W_FLAGS, WF_PERFORM, true, done);
-    if e.needs().needs_fiber_runtime {
-        e.br_bit(S0, W_FLAGS, fiber::WF_BLOCKED, true, done);
-    }
-    e.dup(S0);
-    e.ld(T0, St, PAUSES);
-    e.addi(T0, T0, 1);
-    e.st(St, PAUSES, T0);
-    // Every 16th pause goes behind everything else that is ready.
-    e.shli(T0, T0, 60);
-    e.imm(A0, JOB_GO);
-    e.mov(A1, S0);
-    e.brz(T0, pause_later);
-    e.addi(A2, St, QUEUE);
-    e.jmp(push);
-    e.bind(pause_later);
-    e.addi(A2, St, LATER);
-    e.bind(push);
-    call_h(e, H::QueuePush);
-    e.bind(done);
-    e.leave(0);
-}
-
-fn queue_helpers<'a, E: M7Asm<'a>>(e: &mut E) {
-    // _em_queue_push(kind, w: owned, queue)
-    bind_h(e, H::QueuePush);
-    let (first, set_tail) = (e.label(), e.label());
-    e.enter(0);
-    e.mov(S0, A0);
-    e.mov(S1, A1);
-    e.mov(S2, A2);
-    e.alloc(24, 0b100);
-    e.mov(T0, Ret);
-    e.st(T0, J_KIND, S0);
-    e.sti(T0, J_NEXT, 0);
-    e.st(T0, J_WAIT, S1);
-    e.ld(T1, S2, 8);
-    e.brz(T1, first);
-    e.st(T1, J_NEXT, T0);
-    e.jmp(set_tail);
-    e.bind(first);
-    e.st(S2, 0, T0);
-    e.bind(set_tail);
-    e.st(S2, 8, T0);
-    e.leave(0);
-
-    // _em_queue_pop(queue) -> owned job or 0
-    bind_h(e, H::QueuePop);
-    let done = e.label();
-    e.ld(T0, A0, 0);
-    e.brz(T0, done);
-    e.ld(T1, T0, J_NEXT);
-    e.st(A0, 0, T1);
-    e.brnz(T1, done);
-    e.sti(A0, 8, 0);
-    e.bind(done);
-    e.mov(Ret, T0);
-    e.ret();
-}
-
-fn perform_helpers<'a, E: M7Asm<'a>>(e: &mut E, p: &Private<E::L>) {
-    // _em_resume_new(handler: borrowed, op_name, ret_is_ref) -> resume closure with two references:
-    // the implementation's argument and the one `_em_perform_end` takes
-    bind_h(e, H::ResumeNew);
-    let (not_sync, not_main, not_ref) = (e.label(), e.label(), e.label());
-    e.enter(0);
-    e.ld(S0, A0, 0);
-    e.mov(S1, A1);
-    e.mov(S2, A2);
-    e.alloc(PERFORM_BYTES, PERFORM_MASK);
-    e.mov(T0, Ret);
-    e.ld(T1, St, RUN_ID);
-    e.st(T0, P_RUN, T1);
-    e.imm(T1, 1 << PF_CALLING);
-    e.ld(A4, St, SYNC_DEPTH);
-    e.brz(A4, not_sync);
-    e.addi(T1, T1, 1 << PF_SYNC);
-    e.bind(not_sync);
-    e.ld(A4, St, CUR_MAIN);
-    e.brz(A4, not_main);
-    e.addi(T1, T1, 1 << PF_PREV_MAIN);
-    e.bind(not_main);
-    e.brz(S2, not_ref);
-    e.addi(T1, T1, 1 << PF_RET_REF);
-    e.bind(not_ref);
-    e.st(T0, P_FLAGS, T1);
-    e.sti(T0, P_NOW, 0);
-    e.sti(T0, P_NOW_REF, 0);
-    // Both names are static.
-    e.st(T0, P_HANDLER, S0);
-    e.st(T0, P_OP, S1);
-    e.sti(T0, P_CALLER, 0);
-    e.sti(T0, P_IMPL_WAIT, 0);
-    e.ld(T1, St, CUR_IMPL);
-    e.st(T0, P_PREV_IMPL, T1);
-    e.sti(St, CUR_MAIN, 0);
-    e.sti(St, CUR_IMPL, 0);
-    e.mov(S0, T0);
-    e.alloc(16, 0b10);
-    e.mov(T0, Ret);
-    let entry = e.helper(H::ResumeEntry);
-    e.lea(T1, entry);
-    e.st(T0, 0, T1);
-    e.st(T0, 8, S0);
-    e.imm(T1, 2);
-    e.st32(T0, -16, T1);
-    e.mov(Ret, T0);
-    e.leave(0);
-
-    // _em_resume_entry(env: borrowed resume closure, val: owned)
-    bind_h(e, H::ResumeEntry);
-    let (scalar, over, twice, out) = (e.label(), e.label(), e.label(), e.label());
-    e.enter(5);
-    e.ld(S0, A0, 8);
-    e.mov(S1, A1);
-    e.imm(S2, M_VAL);
-    e.br_bit(S0, P_FLAGS, PF_RET_REF, false, scalar);
-    e.imm(S2, M_REF);
-    e.bind(scalar);
-    e.ld(T0, S0, P_RUN);
-    e.ld(T1, St, RUN_ID);
-    e.br_ne(T0, T1, over);
-    e.ld(T0, St, ROOT_OVER);
-    e.brnz(T0, over);
-    e.br_bit(S0, P_FLAGS, PF_USED, true, twice);
-    e.mov(A0, S0);
-    e.mov(A1, S2);
-    e.mov(A2, S1);
-    call_h(e, H::Pass);
-    e.jmp(out);
-    e.bind(twice);
-    drop_input(e, S2, S1);
-    part(e, 0, "resume called twice in operation `");
-    e.ld(T0, S0, P_OP);
-    e.st(Sp, 8, T0);
-    part(e, 16, "` of handler `");
-    e.ld(T0, S0, P_HANDLER);
-    e.st(Sp, 24, T0);
-    part(e, 32, "`");
-    concat_parts(e, 5);
-    e.mov(S1, Ret);
-    e.mov(A0, S1);
-    call_h(e, H::Raise);
-    e.drop(S1);
-    e.jmp(out);
-    e.bind(over);
-    drop_input(e, S2, S1);
-    e.bind(out);
-    e.imm(Ret, 0);
-    e.leave(5);
-
-    // _em_pass(p: borrowed, mode, val: owned): passes the input to the caller of the operation, at
-    // once if the implementation is still being called
-    bind_h(e, H::Pass);
-    let (later, scalar, dropped, out) = (e.label(), e.label(), e.label(), e.label());
-    e.enter(0);
-    e.mov(S0, A0);
-    e.mov(S1, A1);
-    e.mov(S2, A2);
-    e.set_bit(S0, P_FLAGS, PF_USED);
-    e.br_bit(S0, P_FLAGS, PF_CALLING, false, later);
-    e.set_bit(S0, P_FLAGS, PF_HAS_NOW);
-    e.brz(S1, scalar);
-    e.set_bit(S0, P_FLAGS, PF_NOW_REF);
-    e.st(S0, P_NOW, S1);
-    e.st(S0, P_NOW_REF, S2);
-    e.jmp(out);
-    e.bind(scalar);
-    e.st(S0, P_NOW, S2);
-    e.jmp(out);
-    e.bind(later);
-    // The wait of a dropped caller stays, to be unwound when the implementation ends.
-    e.br_bit(S0, P_FLAGS, PF_ORPHANED, true, dropped);
-    e.ld(T0, S0, P_CALLER);
-    e.brz(T0, dropped);
-    e.sti(S0, P_CALLER, 0);
-    e.mov(S0, T0);
-    e.mov(A0, S0);
-    e.mov(A1, S1);
-    e.mov(A2, S2);
-    call_h(e, H::Cont);
-    e.drop(S0);
-    e.jmp(out);
-    e.bind(dropped);
-    drop_input(e, S1, S2);
-    e.bind(out);
-    e.leave(0);
-
-    // _em_perform_end(rs: owned) -> the value to continue the caller with, or a suspension
-    bind_h(e, H::PerformEnd);
-    let (settled, not_susp, no_wait, no_defect) = (e.label(), e.label(), e.label(), e.label());
-    e.enter(2);
-    e.st(Sp, 0, A0);
-    e.ld(S2, A0, 8);
-    e.dup(S2);
-    e.imm(T0, 0);
-    let was_impl = e.label();
-    e.br_bit(S2, P_FLAGS, PF_PREV_MAIN, false, was_impl);
-    e.imm(T0, 1);
-    e.bind(was_impl);
-    e.st(St, CUR_MAIN, T0);
-    e.ld(T0, S2, P_PREV_IMPL);
-    e.st(St, CUR_IMPL, T0);
-    e.ld(T0, St, SUSPENDING);
-    e.brz(T0, not_susp);
-    // The implementation suspended before it resumed: it goes on as a continuation of its own.
-    e.imm(S0, 0);
-    take_suspension(e);
-    e.brz(T0, no_wait);
-    e.st(Sp, 8, T0);
-    e.dup(S2);
-    e.set_bit(S2, P_FLAGS, PF_IMPL_OPEN);
-    e.ld(A0, Sp, 8);
-    e.mov(A1, S0);
-    e.imm(A2, 1);
-    e.mov(A3, S2);
-    e.call(p.suspended);
-    e.jmp(settled);
-    e.bind(no_wait);
-    e.drop(S0);
-    e.jmp(settled);
-    e.bind(not_susp);
-    let settle = e.label();
-    e.ld(T0, St, DEFECT);
-    e.brz(T0, no_defect);
-    e.sti(St, DEFECT, 0);
-    e.imm(A1, M_THROW);
-    e.jmp(settle);
-    e.bind(no_defect);
-    e.ld(T0, St, FAILURE);
-    e.brz(T0, settled);
-    e.sti(St, FAILURE, 0);
-    e.imm(A1, M_FAIL);
-    e.bind(settle);
-    e.mov(A0, S2);
-    e.mov(A2, T0);
-    call_h(e, H::Settled);
-    e.bind(settled);
-    e.clr_bit(S2, P_FLAGS, PF_CALLING);
-    e.ld(T0, Sp, 0);
-    e.drop(T0);
-    // S0 is the value from here on.
-    e.imm(S0, 0);
-    let (in_run, dead, alive, now_scalar, now_done, wait, out) = (
-        e.label(),
-        e.label(),
-        e.label(),
-        e.label(),
-        e.label(),
-        e.label(),
-        e.label(),
-    );
-    e.br_bit(S2, P_FLAGS, PF_SYNC, false, in_run);
-    e.ld(T0, St, SYNC_DEFECT);
-    e.brnz(T0, dead);
-    e.jmp(alive);
-    e.bind(in_run);
-    e.ld(T0, St, ROOT_OVER);
-    e.brz(T0, alive);
-    // The run is over: what bubbles up from here is dropped. An input kept in the operation call is
-    // dropped with it.
-    e.bind(dead);
-    e.imm(T0, 0);
-    suspend_on(e, T0);
-    e.jmp(out);
-    e.bind(alive);
-    e.br_bit(S2, P_FLAGS, PF_HAS_NOW, false, wait);
-    e.ld(S1, S2, P_NOW);
-    e.br_bit(S2, P_FLAGS, PF_NOW_REF, false, now_scalar);
-    e.ld(S0, S2, P_NOW_REF);
-    e.sti(S2, P_NOW_REF, 0);
-    input_put(e, S1, S0);
-    e.jmp(now_done);
-    e.bind(now_scalar);
-    e.mov(S0, S1);
-    e.bind(now_done);
-    e.jmp(out);
-    e.bind(wait);
-    fiber::alloc_wait(e);
-    e.mov(S1, Ret);
-    e.sti(S1, W_FLAGS, 1 << WF_PERFORM);
-    e.sti(S1, W_CHAIN, 0);
-    e.sti(S1, W_IMPL, 0);
-    e.st(S1, W_ON_DROP, S2);
-    e.sti(S1, W_PREV, 0);
-    e.sti(S1, W_NEXT, 0);
-    e.dup(S2);
-    e.st(S2, P_CALLER, S1);
-    e.dup(S1);
-    suspend_on(e, S1);
-    e.bind(out);
-    e.drop(S2);
-    e.mov(Ret, S0);
-    e.leave(2);
-}
-
-fn settle_helpers<'a, E: M7Asm<'a>>(e: &mut E) {
-    // _em_settled(p: borrowed, mode, val: owned): how the implementation ended. A defect or failure
-    // before it resumed goes to the caller; after it resumed, it ends the run.
-    bind_h(e, H::Settled);
-    let (used, failed, no_defect, out) = (e.label(), e.label(), e.label(), e.label());
-    let ended = e.label();
-    e.enter(6);
-    e.mov(S0, A0);
-    e.mov(S1, A1);
-    e.mov(S2, A2);
-    e.br_eq_imm(S1, M_VAL, out);
-    e.br_eq_imm(S1, M_REF, ended);
-    e.br_bit(S0, P_FLAGS, PF_USED, true, used);
-    call_pass(e);
-    e.jmp(out);
-    e.bind(ended);
-    e.drop(S2);
-    e.jmp(out);
-    e.bind(used);
-    let run_fails = e.label();
-    e.br_eq_imm(S1, M_FAIL, failed);
-    e.bind(run_fails);
-    e.mov(A0, S0);
-    e.mov(A1, S2);
-    call_h(e, H::RunFails);
-    e.jmp(out);
-    e.bind(failed);
-    e.mov(A0, S2);
-    call_h(e, H::ShowError);
-    e.mov(S2, Ret);
-    // A defect of the `show` ends the run in place of the message it was to be in.
-    e.ld(S1, St, DEFECT);
-    e.brz(S1, no_defect);
-    e.sti(St, DEFECT, 0);
-    e.drop(S2);
-    e.mov(S2, S1);
-    e.jmp(run_fails);
-    e.bind(no_defect);
-    part(e, 0, "operation `");
-    e.ld(T0, S0, P_OP);
-    e.st(Sp, 8, T0);
-    part(e, 16, "` of handler `");
-    e.ld(T0, S0, P_HANDLER);
-    e.st(Sp, 24, T0);
-    part(e, 32, "` failed after resume: ");
-    e.st(Sp, 40, S2);
-    concat_parts(e, 6);
-    e.mov(S1, Ret);
-    e.drop(S2);
-    e.mov(S2, S1);
-    e.jmp(run_fails);
-    e.bind(out);
-    e.leave(6);
-
-    // _em_run_fails(p: borrowed, d: owned): the run of the operation call ends with the defect
-    bind_h(e, H::RunFails);
-    let (in_run, dropped, out) = (e.label(), e.label(), e.label());
-    e.enter(0);
-    e.mov(S0, A1);
-    e.br_bit(A0, P_FLAGS, PF_SYNC, false, in_run);
-    e.ld(T0, St, SYNC_DEFECT);
-    e.brnz(T0, dropped);
-    e.st(St, SYNC_DEFECT, S0);
-    e.jmp(out);
-    e.bind(in_run);
-    e.ld(T0, A0, P_RUN);
-    e.ld(T1, St, RUN_ID);
-    e.br_ne(T0, T1, dropped);
-    e.imm(A0, M_THROW);
-    e.mov(A1, S0);
-    call_h(e, H::RootFinish);
-    e.jmp(out);
-    e.bind(dropped);
-    e.drop(S0);
-    e.bind(out);
-    e.leave(0);
-}
-
-/// Calls `_em_pass(S0, S1, S2)`.
-fn call_pass<'a, E: M7Asm<'a>>(e: &mut E) {
-    e.mov(A0, S0);
-    e.mov(A1, S1);
-    e.mov(A2, S2);
-    call_h(e, H::Pass);
-}
-
-fn sync_helpers<'a, E: M7Asm<'a>>(e: &mut E) {
-    // _em_sync_leave(): ends a call of suspending code from a function that does not suspend. What
-    // did not resume in place never does: it is unwound as interrupted at once.
-    bind_h(e, H::SyncLeave);
-    let (suspended, lp, cut, chain_done, store) =
-        (e.label(), e.label(), e.label(), e.label(), e.label());
-    e.bump(SYNC_DEPTH, -1);
-    e.ld(T0, St, SUSPENDING);
-    e.brnz(T0, suspended);
-    e.ret();
-    e.bind(suspended);
-    e.enter(1);
-    e.bump(SYNC_DEPTH, 1);
-    e.imm(S0, 0);
-    // The suspension that has bubbled up here, with the rest of the chain in S0.
-    e.bind(cut);
-    take_suspension(e);
-    let forget = e.label();
-    e.brnz(T0, forget);
-    // The operation call ended with a defect after it resumed: nothing continues.
-    e.drop(S0);
-    e.imm(S0, 0);
-    e.ld(S2, St, SYNC_DEFECT);
-    e.sti(St, SYNC_DEFECT, 0);
-    e.imm(S1, M_THROW);
-    e.brnz(S2, chain_done);
-    let interrupted = e.interrupted();
-    e.lea(S2, interrupted);
-    e.jmp(chain_done);
-    e.bind(forget);
-    // The request is dropped: the wait (S1) and its operation call (S2) forget each other.
-    let (no_perform, other) = (e.label(), e.label());
-    e.mov(S1, T0);
-    e.ld(S2, S1, W_ON_DROP);
-    e.brz(S2, no_perform);
-    e.sti(S1, W_ON_DROP, 0);
-    e.ld(T0, S2, P_CALLER);
-    e.br_ne(T0, S1, other);
-    e.sti(S2, P_CALLER, 0);
-    e.drop(S1);
-    e.bind(other);
-    e.drop(S2);
-    e.bind(no_perform);
-    e.drop(S1);
-    e.imm(S1, M_THROW);
-    e.lea(S2, interrupted);
-    e.bind(lp);
-    e.brz(S0, chain_done);
-    invoke_frame(e, 0);
-    e.ld(T0, St, SUSPENDING);
-    e.brnz(T0, cut);
-    input_taken(e, 0);
-    e.jmp(lp);
-    e.bind(chain_done);
-    e.bump(SYNC_DEPTH, -1);
-    e.br_eq_imm(S1, M_THROW, store);
-    drop_input(e, S1, S2);
-    e.lea(S2, interrupted);
-    e.bind(store);
-    e.st(St, DEFECT, S2);
-    e.leave(1);
-}
-
-fn step_helpers<'a, E: M7Asm<'a>>(e: &mut E, p: &Private<E::L>) {
-    // _em_step(chain: owned, end, impl: owned or 0, mode, val: owned): runs the continuation with
-    // the input until it suspends again or ends
-    const END: i32 = 0;
-    const IMPL: i32 = 8;
-    const PREV_MAIN: i32 = 16;
-    const PREV_IMPL: i32 = 24;
-    const IS_REF: i32 = 32;
-    bind_h(e, H::Step);
-    let (advance, over, ended, suspended, no_wait, out) = (
-        e.label(),
-        e.label(),
-        e.label(),
-        e.label(),
-        e.label(),
-        e.label(),
-    );
-    e.enter(5);
-    e.mov(S0, A0);
-    e.mov(S1, A3);
-    e.mov(S2, A4);
-    e.st(Sp, END, A1);
-    e.st(Sp, IMPL, A2);
-    e.ld(T0, St, CUR_MAIN);
-    e.st(Sp, PREV_MAIN, T0);
-    e.ld(T0, St, CUR_IMPL);
-    e.st(Sp, PREV_IMPL, T0);
-    // An implementation (end 1) has an operation call; the main continuation (end 0) has none.
-    e.imm(T0, 1);
-    e.sub(T0, T0, A1);
-    e.st(St, CUR_MAIN, T0);
-    e.st(St, CUR_IMPL, A2);
-    e.bind(advance);
-    e.ld(T0, St, ROOT_OVER);
-    e.brnz(T0, over);
-    e.brz(S0, ended);
-    invoke_frame(e, IS_REF);
-    e.ld(T0, St, SUSPENDING);
-    e.brnz(T0, suspended);
-    input_taken(e, IS_REF);
-    e.jmp(advance);
-
-    e.bind(over);
-    drop_input(e, S1, S2);
-    e.bind(no_wait);
-    e.drop(S0);
-    e.ld(T0, Sp, IMPL);
-    e.drop(T0);
-    e.jmp(out);
-
-    e.bind(ended);
-    e.ld(A0, Sp, END);
-    e.ld(A1, Sp, IMPL);
-    e.mov(A2, S1);
-    e.mov(A3, S2);
-    e.call(p.strand_end);
-    e.jmp(out);
-
-    e.bind(suspended);
-    take_suspension(e);
-    e.brz(T0, no_wait);
-    e.mov(A0, T0);
-    e.mov(A1, S0);
-    e.ld(A2, Sp, END);
-    e.ld(A3, Sp, IMPL);
-    e.call(p.suspended);
-
-    e.bind(out);
-    e.ld(T0, Sp, PREV_MAIN);
-    e.st(St, CUR_MAIN, T0);
-    e.ld(T0, Sp, PREV_IMPL);
-    e.st(St, CUR_IMPL, T0);
-    e.leave(5);
-
-    // _em_strand_end(end, impl: owned or 0, mode, val: owned): a continuation ended
-    e.bind(p.strand_end);
-    let (main, no_caller, discard, out) = (e.label(), e.label(), e.label(), e.label());
-    e.enter(0);
-    e.mov(S0, A1);
-    e.mov(S1, A2);
-    e.mov(S2, A3);
-    e.brz(A0, main);
-    e.clr_bit(S0, P_FLAGS, PF_IMPL_OPEN);
-    e.mov(A0, S0);
-    e.mov(A1, S1);
-    e.mov(A2, S2);
-    call_h(e, H::Settled);
-    e.imm(S1, 0);
-    e.br_bit(S0, P_FLAGS, PF_ORPHANED, false, no_caller);
-    // The caller was dropped while the implementation was open: its turn to unwind.
-    e.ld(S1, S0, P_CALLER);
-    e.sti(S0, P_CALLER, 0);
-    e.bind(no_caller);
-    e.drop(S0);
-    e.brz(S1, out);
-    e.ld(T0, St, ROOT_OVER);
-    e.brnz(T0, discard);
-    e.mov(A0, S1);
-    e.imm(A1, JOB_THROW);
-    e.call(p.resume_wait);
-    e.jmp(out);
-    e.bind(discard);
-    e.mov(A0, S1);
-    e.call(p.discard_wait);
-    e.jmp(out);
-    e.bind(main);
-    e.mov(A0, S1);
-    e.mov(A1, S2);
-    if e.needs().needs_fiber_runtime {
-        fiber::strand_end(e, out);
-    } else {
-        call_h(e, H::RootFinish);
-    }
-    e.bind(out);
-    e.leave(0);
-
-    // _em_cont(w: borrowed, mode, val: owned): wakes the wait with the input, unless it was unwound
-    // meanwhile
-    bind_h(e, H::Cont);
-    let (live, no_perform) = (e.label(), e.label());
-    e.enter(1);
-    e.mov(S0, A0);
-    e.mov(S1, A1);
-    e.mov(S2, A2);
-    e.br_bit(S0, W_FLAGS, WF_LIVE, true, live);
-    drop_input(e, S1, S2);
-    e.leave(1);
-    e.bind(live);
-    call_unlink(e, no_perform);
-    if e.needs().needs_fiber_runtime {
-        let queued = e.label();
-        fiber::queue_other(e, queued);
-        step_wait(e);
-        e.bind(queued);
-    } else {
-        step_wait(e);
-    }
-    e.leave(1);
-
-    // _em_resume_wait(w: owned, kind): runs a job. The wait of a `JOB_GO` is still on the list
-    // unless it was unwound meanwhile.
-    e.bind(p.resume_wait);
-    let (taken, gone, no_perform, go, throw, implementation, ready) = (
-        e.label(),
-        e.label(),
-        e.label(),
-        e.label(),
-        e.label(),
-        e.label(),
-        e.label(),
-    );
-    e.enter(1);
-    e.mov(S0, A0);
-    e.mov(S1, A1);
-    if e.needs().needs_fiber_runtime {
-        e.br_ne_imm(S1, JOB_GO, taken);
-    } else {
-        e.br_eq_imm(S1, JOB_THROW, taken);
-    }
-    e.br_bit(S0, W_FLAGS, WF_LIVE, false, gone);
-    call_unlink(e, no_perform);
-    // The job's reference; the list's is the one `step_wait` drops.
-    e.drop(S0);
-    e.bind(taken);
-    if e.needs().needs_fiber_runtime {
-        fiber::resume(e, ready);
-    }
-    e.br_eq_imm(S1, JOB_THROW, throw);
-    // An interruption that arrived meanwhile is delivered instead, except during a release.
-    e.ld(T0, St, HOLDS);
-    e.brnz(T0, go);
-    e.br_bit(S0, W_FLAGS, WF_IMPL, true, implementation);
-    if e.needs().needs_fiber_runtime {
-        fiber::pending(e, throw);
-    } else {
-        e.ld(T0, St, INTERRUPTING);
-        e.brnz(T0, throw);
-    }
-    e.jmp(go);
-    e.bind(implementation);
-    e.ld(T0, S0, W_IMPL);
-    e.br_bit(T0, P_FLAGS, PF_ORPHANED, true, throw);
-    e.bind(go);
-    if e.needs().needs_fiber_runtime {
-        fiber::take_input(e, ready);
-    }
-    e.imm(S1, M_VAL);
-    e.imm(S2, 0);
-    e.jmp(ready);
-    e.bind(throw);
-    if e.needs().needs_fiber_runtime {
-        let implementation = e.label();
-        e.br_bit(S0, W_FLAGS, WF_IMPL, true, implementation);
-        fiber::delivered(e);
-        e.bind(implementation);
-    }
-    let interrupted = e.interrupted();
-    e.imm(S1, M_THROW);
-    e.lea(S2, interrupted);
-    e.bind(ready);
-    step_wait(e);
-    e.leave(1);
-    e.bind(gone);
-    e.drop(S0);
-    e.leave(1);
-}
-
-/// Takes the live wait in `S0` off the list and drops the operation call it waits for.
-fn call_unlink<'a, E: M7Asm<'a>>(e: &mut E, no_perform: E::L) {
-    e.mov(A0, S0);
-    call_h(e, H::WaitUnlink);
-    e.ld(T0, S0, W_ON_DROP);
-    e.brz(T0, no_perform);
-    e.sti(S0, W_ON_DROP, 0);
-    e.drop(T0);
-    e.bind(no_perform);
-}
-
-/// Steps the continuation of the taken wait in `S0` (owned) with the input `(S1, S2)`. Uses the
-/// first local.
-fn step_wait<'a, E: M7Asm<'a>>(e: &mut E) {
-    let (main, have_end) = (e.label(), e.label());
-    // The chain and the implementation's operation call move out of the wait. The wait may be
-    // referenced by an operation call still, so it is not necessarily freed here.
-    e.ld(T0, S0, W_CHAIN);
-    e.st(Sp, 0, T0);
-    e.sti(S0, W_CHAIN, 0);
-    e.br_bit(S0, W_FLAGS, WF_IMPL, false, main);
-    e.ld(T0, S0, W_IMPL);
-    e.sti(S0, W_IMPL, 0);
-    e.mov(T1, S0);
-    e.mov(S0, T0);
-    e.drop(T1);
-    e.imm(A1, 1);
-    e.jmp(have_end);
-    e.bind(main);
-    e.drop(S0);
-    e.imm(S0, 0);
-    e.imm(A1, 0);
-    e.bind(have_end);
-    e.ld(A0, Sp, 0);
-    e.mov(A2, S0);
-    e.mov(A3, S1);
-    e.mov(A4, S2);
-    call_h(e, H::Step);
-}
-
-fn root_helpers<'a, E: M7Asm<'a>>(e: &mut E, p: &Private<E::L>) {
-    // _em_root_finish(mode, val: owned): the run ends with the outcome. The jobs and continuations
-    // left are dropped without running.
-    bind_h(e, H::RootFinish);
-    let (first, normal, waits, done) = (e.label(), e.label(), e.label(), e.label());
-    e.enter(0);
-    e.mov(S0, A0);
-    e.mov(S1, A1);
-    e.ld(T0, St, ROOT_OVER);
-    e.brz(T0, first);
-    drop_input(e, S0, S1);
-    e.leave(0);
-    e.bind(first);
-    e.sti(St, ROOT_OVER, 1);
-    e.br_ne_imm(S0, M_REF, normal);
-    e.imm(S0, M_VAL);
-    e.bind(normal);
-    e.st(St, ROOT_MODE, S0);
-    e.st(St, ROOT_VAL, S1);
-    for queue in [QUEUE, LATER] {
-        let (pop, empty, live) = (e.label(), e.label(), e.label());
-        e.bind(pop);
-        e.addi(A0, St, queue);
-        call_h(e, H::QueuePop);
-        e.mov(S0, Ret);
-        e.brz(S0, empty);
-        e.ld(S1, S0, J_WAIT);
-        e.sti(S0, J_WAIT, 0);
-        e.drop(S0);
-        // A wait on the list is discarded below; the job of one off the list is its last owner.
-        e.br_bit(S1, W_FLAGS, WF_LIVE, true, live);
-        e.mov(A0, S1);
-        e.call(p.discard_wait);
-        e.jmp(pop);
-        e.bind(live);
-        e.drop(S1);
-        e.jmp(pop);
-        e.bind(empty);
-    }
-    e.bind(waits);
-    e.ld(S0, St, WAIT_HEAD);
-    e.brz(S0, done);
-    e.mov(A0, S0);
-    call_h(e, H::WaitUnlink);
-    e.mov(A0, S0);
-    e.call(p.discard_wait);
-    e.jmp(waits);
-    e.bind(done);
-    e.leave(0);
-
-    // _em_drain(): runs the queued jobs
-    e.bind(p.drain);
-    let (lp, out) = (e.label(), e.label());
-    e.enter(0);
-    e.bind(lp);
-    e.ld(T0, St, ROOT_OVER);
-    e.brnz(T0, out);
-    e.addi(A0, St, QUEUE);
-    call_h(e, H::QueuePop);
-    e.mov(S0, Ret);
-    e.brz(S0, out);
-    run_job(e, p);
-    e.jmp(lp);
-    e.bind(out);
-    e.leave(0);
-
-    // _em_root_interrupt(): the run stalled. Every waiting continuation is unwound as interrupted,
-    // the last one first. An implementation is unwound with its caller; one whose caller was
-    // dropped earlier is in a release, which is cut short.
-    e.bind(p.root_interrupt);
-    let (scan, next, unwind, out) = (e.label(), e.label(), e.label(), e.label());
-    e.enter(0);
-    if e.needs().needs_fiber_runtime {
-        fiber::stall(e);
-    } else {
-        e.sti(St, INTERRUPTING, 1);
-    }
-    e.bind(scan);
-    e.ld(S0, St, WAIT_TAIL);
-    let check = e.label();
-    e.bind(check);
-    e.brz(S0, out);
-    if e.needs().needs_fiber_runtime {
-        e.br_bit(S0, W_FLAGS, fiber::WF_CLOSING, true, next);
-    }
-    e.br_bit(S0, W_FLAGS, WF_IMPL, false, unwind);
-    e.ld(T0, S0, W_IMPL);
-    e.br_bit(T0, P_FLAGS, PF_ORPHANED, true, unwind);
-    e.bind(next);
-    e.ld(S0, S0, W_PREV);
-    e.jmp(check);
-    e.bind(unwind);
-    e.mov(A0, S0);
-    e.call(p.drop_wait);
-    e.jmp(scan);
-    e.bind(out);
-    e.leave(0);
-
-    // _em_run(entry, ret_is_ref) -> the entry's value; a failure or defect is left in its slot
-    bind_h(e, H::Run);
-    let (lp, over, stalled, finished, not_fail, value) = (
-        e.label(),
-        e.label(),
-        e.label(),
-        e.label(),
-        e.label(),
-        e.label(),
-    );
-    e.enter(0);
-    e.mov(S0, A0);
-    e.shli(S1, A1, 32);
-    e.ld(T0, St, RUN_ID);
-    e.addi(T0, T0, 1);
-    e.st(St, RUN_ID, T0);
-    for off in [
-        ROOT_OVER,
-        ROOT_MODE,
-        ROOT_VAL,
-        INTERRUPTING,
-        HOLDS,
-        SYNC_DEPTH,
-        SYNC_DEFECT,
-        PAUSES,
-        CUR_MAIN,
-        CUR_IMPL,
-    ] {
-        e.sti(St, off, 0);
-    }
-    e.sti(St, BUDGET, BUDGET_FULL);
-    if e.needs().needs_fiber_runtime {
-        fiber::begin_run(e);
-    }
-    // The entry starts as a frame of its own, so that it runs like any other continuation.
-    e.alloc(32, 0b100);
-    e.mov(A0, Ret);
-    e.lea(T0, p.entry_thunk);
-    e.st(A0, 0, T0);
-    e.st(A0, FR_STATE, S1);
-    e.sti(A0, FR_NEXT, 0);
-    e.st(A0, FR_SAVED, S0);
-    e.imm(A1, 0);
-    e.imm(A2, 0);
-    e.imm(A3, M_VAL);
-    e.imm(A4, 0);
-    call_h(e, H::Step);
-    e.bind(lp);
-    e.call(p.drain);
-    e.ld(T0, St, ROOT_OVER);
-    e.brnz(T0, over);
-    e.addi(A0, St, LATER);
-    call_h(e, H::QueuePop);
-    e.mov(S0, Ret);
-    e.brz(S0, stalled);
-    run_job(e, p);
-    e.jmp(lp);
-    e.bind(stalled);
-    e.call(p.root_interrupt);
-    e.call(p.drain);
-    e.ld(T0, St, LATER);
-    e.brnz(T0, lp);
-    e.bind(over);
-    e.ld(T0, St, ROOT_OVER);
-    e.brnz(T0, finished);
-    // Unwinding did not reach the end of the entry: a release waits for what never comes.
-    e.imm(A0, M_VAL);
-    e.imm(A1, 0);
-    call_h(e, H::RootFinish);
-    e.bind(finished);
-    e.ld(S1, St, ROOT_MODE);
-    e.ld(S0, St, ROOT_VAL);
-    e.sti(St, ROOT_VAL, 0);
-    e.br_eq_imm(S1, M_VAL, value);
-    e.br_ne_imm(S1, M_FAIL, not_fail);
-    e.st(St, FAILURE, S0);
-    e.imm(S0, 0);
-    e.jmp(value);
-    e.bind(not_fail);
-    e.st(St, DEFECT, S0);
-    e.imm(S0, 0);
-    e.bind(value);
-    e.mov(Ret, S0);
-    e.leave(0);
-
-    // The resume function of the entry's frame.
-    e.bind(p.entry_thunk);
-    e.enter(0);
-    e.ld(S0, A0, FR_SAVED);
-    call_h(e, H::FrameFree);
-    e.call_r(S0);
-    e.leave(0);
-}
-
-/// Runs the job in `S0` (owned). Clobbers `S1` and `S2`.
-fn run_job<'a, E: M7Asm<'a>>(e: &mut E, p: &Private<E::L>) {
-    e.ld(S1, S0, J_WAIT);
-    e.ld(S2, S0, J_KIND);
-    e.sti(S0, J_WAIT, 0);
-    e.drop(S0);
-    e.mov(A0, S1);
-    e.mov(A1, S2);
-    e.call(p.resume_wait);
-}
-
-fn yield_helpers<'a, E: M7Asm<'a>>(e: &mut E, p: &Private<E::L>) {
-    // _em_interrupt_here() -> whether an interruption was delivered (it is the pending defect) to
-    // the main continuation, or to an implementation whose caller was dropped
-    e.bind(p.interrupt_here);
-    let (no, main, deliver) = (e.label(), e.label(), e.label());
-    e.ld(T0, St, HOLDS);
-    e.brnz(T0, no);
-    e.ld(T0, St, CUR_IMPL);
-    e.brz(T0, main);
-    e.br_bit(T0, P_FLAGS, PF_ORPHANED, true, deliver);
-    e.bind(main);
-    e.ld(T0, St, CUR_MAIN);
-    e.brz(T0, no);
-    if e.needs().needs_fiber_runtime {
-        fiber::pending(e, deliver);
-    } else {
-        e.ld(T0, St, INTERRUPTING);
-        e.brnz(T0, deliver);
-    }
-    e.bind(no);
-    e.imm(Ret, 0);
-    e.ret();
-    e.bind(deliver);
-    if e.needs().needs_fiber_runtime {
-        let orphan = e.label();
-        e.ld(T0, St, CUR_MAIN);
-        e.brz(T0, orphan);
-        fiber::delivered(e);
-        e.bind(orphan);
-    }
-    let interrupted = e.interrupted();
-    e.lea(T0, interrupted);
-    e.st(St, DEFECT, T0);
-    e.imm(Ret, 1);
-    e.ret();
-
-    // _em_yield(perform): a point where the continuation may be interrupted, and where it pauses
-    // once its budget is used up
-    bind_h(e, H::Yield);
-    let (run, spent, quick) = (e.label(), e.label(), e.label());
-    e.ld(T0, St, SYNC_DEPTH);
-    e.brz(T0, run);
-    e.ret();
-    e.bind(run);
-    e.ld(T0, St, BUDGET);
-    e.addi(T0, T0, -1);
-    e.st(St, BUDGET, T0);
-    e.br_lez(T0, spent);
-    e.brz(A0, quick);
-    e.jmp(p.interrupt_here);
-    e.bind(quick);
-    e.ret();
-    e.bind(spent);
-    let out = e.label();
-    e.enter(0);
-    e.call(p.interrupt_here);
-    e.mov(T0, Ret);
-    e.brnz(T0, out);
-    e.sti(St, BUDGET, BUDGET_FULL);
-    fiber::alloc_wait(e);
-    e.mov(T0, Ret);
-    for off in [W_FLAGS, W_CHAIN, W_IMPL, W_ON_DROP, W_PREV, W_NEXT] {
-        e.sti(T0, off, 0);
-    }
-    suspend_on(e, T0);
-    e.bind(out);
-    e.leave(0);
-}
-
 // ---- The entry ----
 
 /// Emits the entry of a module that needs the M7 state: runs `main` or the tests, reports how they
@@ -1820,11 +548,12 @@ fn run_entry<'a, E: M7Asm<'a>>(e: &mut E, id: FnId) {
     let m = e.module();
     let is_ref = fn_ret_is_ref(m, &m.functions[id]);
     let l = e.fn_label(id);
-    if e.needs().needs_effects_runtime {
+    if m.functions[id].suspends && e.needs().scheduler.is_some() {
         e.lea(A0, l);
         e.imm(A1, u64::from(is_ref));
         call_h(e, H::Run);
     } else {
+        e.imm(A0, 0);
         e.call(l);
     }
     e.mov(S0, Ret);
@@ -1879,6 +608,7 @@ fn main_entry<'a, E: M7Asm<'a>>(e: &mut E, id: FnId) {
     e.imm(S1, 130);
     e.jmp(defect_done);
     e.bind(plain);
+    fiber::annotate_defect(e);
     write_err(e, "defect: ");
     e.mov(A0, S0);
     call_h(e, H::WriteErr);
@@ -1924,19 +654,15 @@ fn main_entry<'a, E: M7Asm<'a>>(e: &mut E, id: FnId) {
     e.imm(S1, 141);
 
     e.bind(finish);
-    drop_last_retired(e);
+    end_run(e);
     e.mov(S0, S1);
     e.finish_process();
 }
 
-/// Drops the name `_em_retire` keeps. Uses `S0`.
-fn drop_last_retired<'a, E: M7Asm<'a>>(e: &mut E) {
+fn end_run<'a, E: M7Asm<'a>>(e: &mut E) {
     if e.needs().needs_fiber_runtime {
         fiber::end_run(e);
     }
-    e.ld(S0, St, LAST_RETIRED);
-    e.sti(St, LAST_RETIRED, 0);
-    e.drop(S0);
 }
 
 fn tests_entry<'a, E: M7Asm<'a>>(e: &mut E, tests: &[(String, FnId)]) {
@@ -1968,6 +694,7 @@ fn tests_entry<'a, E: M7Asm<'a>>(e: &mut E, tests: &[(String, FnId)]) {
         write_out(e, &format!("{head}\"interrupted\"}}\n"));
         e.jmp(next);
         e.bind(plain);
+        fiber::annotate_defect(e);
         write_out(e, &format!("{head}\"defect\",\"message\":\""));
         e.mov(A0, S0);
         e.imm(A1, 1);
@@ -1991,7 +718,7 @@ fn tests_entry<'a, E: M7Asm<'a>>(e: &mut E, tests: &[(String, FnId)]) {
         e.imm(A1, 0);
         e.call(message);
         e.bind(next);
-        drop_last_retired(e);
+        end_run(e);
     }
     write_out(e, "\u{1e}emela-test {\"event\":\"done\"}\n");
     e.imm(S0, 0);
@@ -2143,12 +870,6 @@ pub(super) fn stmt_let<'a, E: M7Asm<'a>>(
     on_suspend: Option<&Suspend>,
     reuse: Option<VarId>,
 ) {
-    // Suspending code called where nothing may suspend runs in place.
-    let sync = !f.suspends && emela_lir::may_suspend(value);
-    if sync {
-        // Inline: the arguments of the value may be in caller-saved registers.
-        e.bump(SYNC_DEPTH, 1);
-    }
     if let (Value::Coerce(src), Some(d)) = (value, dst)
         && e.needs().needs_fiber_runtime
         && (f.vars[*src].repr == Repr::Ref) != (f.vars[d].repr == Repr::Ref)
@@ -2163,9 +884,6 @@ pub(super) fn stmt_let<'a, E: M7Asm<'a>>(
         array_map_range(e, f, ctx, dst, args);
     } else {
         e.plain_value(f, ctx, dst, value, reuse);
-    }
-    if sync {
-        call_h(e, H::SyncLeave);
     }
     if let Some(edge) = on_suspend {
         suspend_edge(e, f, ctx, dst, edge);
@@ -2326,56 +1044,36 @@ fn ld_stashed<'a, E: M7Asm<'a>>(
     }
 }
 
-/// Emits the call of an effect operation. The implementation of a `suspend fn` takes the resume
-/// closure as its last argument; the value to continue with comes from `_em_perform_end`.
+/// Handler methods are ordinary closures. A suspending method returns on the caller's fiber.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn callee_op<'a, E: M7Asm<'a>>(
     e: &mut E,
     ctx: &E::Ctx,
     dst: Option<VarId>,
     handler: VarId,
-    effect: EffectId,
+    _effect: EffectId,
     op: usize,
     args: &[Operand],
 ) {
-    let m = e.module();
-    let def = &m.core.effects[effect].ops[op];
     let mut ops = vec![Operand::Var(handler)];
     ops.extend_from_slice(args);
     let stashed = stash(e, ctx, &ops);
-    if def.suspend {
-        ld_stashed(e, ctx, A0, &ops, 0, stashed);
-        let name = e.intern(&def.name);
-        e.lea(A1, name);
-        let is_ref = emela_lir::repr_of(&m.core, def.ret) == Repr::Ref;
-        e.imm(A2, u64::from(is_ref));
-        call_h(e, H::ResumeNew);
-        let slot = e.rs_slot(ctx);
-        e.st_slot(slot, Ret);
-    }
-    // Argument 0 is the closure itself; the resume closure is the last one.
-    let total = ops.len() + usize::from(def.suspend);
+    let total = ops.len();
     let pushed = stack_bytes(total.saturating_sub(8));
     if pushed > 0 {
         e.sp_sub(pushed);
-        for i in 8..total {
-            if i == ops.len() {
-                let slot = e.rs_slot(ctx);
-                e.ld_slot(T0, slot);
-            } else if stashed == 0 {
-                e.ld_op(ctx, T0, &ops[i]);
+        for (i, arg) in ops.iter().enumerate().skip(8) {
+            if stashed == 0 {
+                e.ld_op(ctx, T0, arg);
             } else {
                 e.ld(T0, Sp, pushed as i32 + 8 * i as i32);
             }
             e.st(Sp, 8 * (i as i32 - 8), T0);
         }
     }
-    for i in 0..total.min(8) {
-        if i == ops.len() {
-            let slot = e.rs_slot(ctx);
-            e.ld_arg_slot(i, slot);
-        } else if stashed == 0 {
-            e.ld_arg(ctx, i, &ops[i]);
+    for (i, arg) in ops.iter().enumerate().take(8) {
+        if stashed == 0 {
+            e.ld_arg(ctx, i, arg);
         } else {
             e.ld_arg_sp(i, pushed as i32 + 8 * i as i32);
         }
@@ -2384,11 +1082,6 @@ pub(super) fn callee_op<'a, E: M7Asm<'a>>(
     e.call_closure();
     if pushed + stashed > 0 {
         e.sp_add(pushed + stashed);
-    }
-    if def.suspend {
-        let slot = e.rs_slot(ctx);
-        e.ld_slot(A0, slot);
-        call_h(e, H::PerformEnd);
     }
     if let Some(d) = dst {
         e.st_var(ctx, d, Ret);
@@ -2488,6 +1181,7 @@ pub(super) fn effect_value<'a, E: M7Asm<'a>>(
 
 pub(super) fn runtime_op<'a, E: M7Asm<'a>>(
     e: &mut E,
+    f: &Function,
     ctx: &E::Ctx,
     dst: Option<VarId>,
     op: RuntimeOp,
@@ -2507,19 +1201,28 @@ pub(super) fn runtime_op<'a, E: M7Asm<'a>>(
         }
         RuntimeOp::DefectResume => {
             e.ld_op(ctx, A0, &args[0]);
-            call_h(e, H::DefectResume);
+            e.st(St, DEFECT, A0);
         }
-        RuntimeOp::Retire => {
-            e.ld_op(ctx, A0, &args[0]);
-            e.ld_op(ctx, A1, &args[1]);
-            call_h(e, H::Retire);
-        }
-        RuntimeOp::Hold | RuntimeOp::Unhold => {
-            e.bump(HOLDS, if op == RuntimeOp::Hold { 1 } else { -1 });
-        }
-        RuntimeOp::Yield | RuntimeOp::YieldPerform => {
-            e.imm(A0, u64::from(op == RuntimeOp::YieldPerform));
-            call_h(e, H::Yield);
+        RuntimeOp::Release => unreachable!("release in Heap IR"),
+        RuntimeOp::ReleaseFailed
+        | RuntimeOp::ReleaseRaised
+        | RuntimeOp::Released
+        | RuntimeOp::Hold
+        | RuntimeOp::Unhold
+        | RuntimeOp::Point => fiber::runtime(e, ctx, op, args),
+        RuntimeOp::ArrayOwn | RuntimeOp::ArrayNew => {
+            array_alloc(
+                e,
+                f,
+                ctx,
+                dst,
+                args,
+                if op == RuntimeOp::ArrayOwn {
+                    ArrayInit::Copy
+                } else {
+                    ArrayInit::Uninit
+                },
+            );
         }
         RuntimeOp::ShowString | RuntimeOp::Concat | RuntimeOp::DebugPrint => {
             unreachable!("non-M7 RuntimeOp")
@@ -2621,6 +1324,125 @@ pub(super) fn outcome_term<'a, E: M7Asm<'a>>(e: &mut E, ctx: &E::Ctx, term: &Ter
     e.imm(Ret, 0);
     let epilogue = e.epilogue(ctx);
     e.jmp(epilogue);
+}
+
+pub(super) fn array_builtin<'a, E: M7Asm<'a>>(
+    e: &mut E,
+    f: &Function,
+    ctx: &E::Ctx,
+    dst: Option<VarId>,
+    op: Builtin,
+    args: &[Operand],
+) {
+    if op == Builtin::ArrayFill {
+        array_alloc(e, f, ctx, dst, args, ArrayInit::Fill);
+        return;
+    }
+    debug_assert_eq!(op, Builtin::ArrayStoreUnchecked);
+    e.ld_op(ctx, A0, &args[0]);
+    e.ld_op(ctx, A1, &args[1]);
+    e.ld_op(ctx, A2, &args[2]);
+    e.low32(A1, A1);
+    e.shli(A1, A1, 3);
+    e.add(T0, A0, A1);
+    e.st(T0, 8, A2);
+    if let Some(d) = dst {
+        e.st_var(ctx, d, A0);
+    }
+}
+
+#[derive(PartialEq)]
+enum ArrayInit {
+    Uninit,
+    Copy,
+    Fill,
+}
+
+/// S0 holds the fill value or consumed source, S1 the count and S2 the new array.
+/// Count down from the length, since slot zero holds the length itself.
+fn array_alloc<'a, E: M7Asm<'a>>(
+    e: &mut E,
+    f: &Function,
+    ctx: &E::Ctx,
+    dst: Option<VarId>,
+    args: &[Operand],
+    init: ArrayInit,
+) {
+    let refs = dst.is_some_and(|d| array_elem_is_ref(&e.module().core, f.vars[d].ty));
+    let (body, over) = (e.label(), e.label());
+    if init == ArrayInit::Fill && args.len() == 1 {
+        // LIR erases unit arguments. Keep a zero word for each unit element.
+        e.imm(A0, 0);
+        e.ld_op(ctx, A1, &args[0]);
+    } else {
+        e.ld_op(ctx, A0, &args[0]);
+        if init != ArrayInit::Copy {
+            e.ld_op(ctx, A1, &args[1]);
+        }
+    }
+    e.call(body);
+    e.jmp(over);
+    e.bind(body);
+    if init == ArrayInit::Copy {
+        let shared = e.label();
+        e.ld32(T0, A0, -16);
+        e.br_ne_imm(T0, 1, shared);
+        e.mov(Ret, A0);
+        e.ret();
+        e.bind(shared);
+    }
+    e.enter(0);
+    e.mov(S0, A0);
+    if init == ArrayInit::Copy {
+        e.ld(S1, S0, 0);
+    } else {
+        e.sext32(S1, A1);
+        if init == ArrayInit::Uninit {
+            e.sext32(S0, S0);
+            e.sub(S1, S1, S0);
+        }
+        let (empty, ready) = (e.label(), e.label());
+        e.br_lez(S1, empty);
+        e.jmp(ready);
+        e.bind(empty);
+        e.imm(S1, 0);
+        e.bind(ready);
+    }
+    e.shli(A0, S1, 3);
+    e.addi(A0, A0, 8);
+    e.imm(A1, if refs { super::DESC_REF_ARRAY } else { 0 });
+    call_h(e, H::AllocRc);
+    e.mov(S2, Ret);
+    e.st(S2, 0, S1);
+    if init != ArrayInit::Uninit {
+        let (lp, done) = (e.label(), e.label());
+        e.bind(lp);
+        e.brz(S1, done);
+        e.shli(T0, S1, 3);
+        if init == ArrayInit::Copy {
+            e.add(T1, S0, T0);
+            e.ld(A0, T1, 0);
+        } else {
+            e.mov(A0, S0);
+        }
+        e.add(T1, S2, T0);
+        e.st(T1, 0, A0);
+        if refs {
+            e.dup(A0);
+        }
+        e.addi(S1, S1, -1);
+        e.jmp(lp);
+        e.bind(done);
+        if init == ArrayInit::Copy {
+            e.drop(S0);
+        }
+    }
+    e.mov(Ret, S2);
+    e.leave(0);
+    e.bind(over);
+    if let Some(d) = dst {
+        e.st_var(ctx, d, Ret);
+    }
 }
 
 /// `Array.map_range` that stops at the first element whose function raises a defect. The loop is a
@@ -2772,27 +1594,11 @@ impl<'a> M7Asm<'a> for AArch64Emitter<'a> {
             H::Raise => self.raise_helper,
             H::DefectTake => self.defect_take_helper,
             H::DefectResume => self.defect_resume_helper,
-            H::Retire => self.retire_helper,
             H::ShowError => self.show_error_helper,
             H::EvNew => self.ev_new_helper,
             H::EvLookup => self.ev_lookup_helper,
             H::FramePush => self.frame_push_helper,
-            H::Yield => self.suspend_on_helper,
-            H::WaitLink => self.wait_link_helper,
-            H::WaitUnlink => self.wait_unlink_helper,
-            H::QueuePush => self.queue_push_helper,
-            H::QueuePop => self.queue_pop_helper,
-            H::ResumeNew => self.resume_new_helper,
-            H::ResumeEntry => self.resume_entry_helper,
-            H::Pass => self.pass_helper,
-            H::Cont => self.cont_helper,
-            H::Settled => self.settled_helper,
-            H::RunFails => self.run_fails_helper,
-            H::PerformEnd => self.perform_end_helper,
-            H::SyncLeave => self.sync_leave_helper,
-            H::Step => self.step_helper,
             H::Run => self.run_helper,
-            H::RootFinish => self.root_finish_helper,
         }
     }
     fn fn_label(&self, id: FnId) -> Label {
@@ -2932,30 +1738,6 @@ impl<'a> M7Asm<'a> for AArch64Emitter<'a> {
         self.buf.cmp_reg(true, x(r), X9);
         self.buf.b_cond(Cond::Cc, l);
     }
-    fn set_bit(&mut self, base: R, off: i32, bit: u32) {
-        self.ld_x(X9, base, off);
-        self.buf.load_imm64(X10, 1 << bit);
-        self.buf.orr_reg(true, X9, X9, X10);
-        self.m7_mem(true, X9, x(base), off);
-    }
-    fn clr_bit(&mut self, base: R, off: i32, bit: u32) {
-        self.ld_x(X9, base, off);
-        self.buf.load_imm64(X10, !(1 << bit));
-        self.buf.and_reg(true, X9, X9, X10);
-        self.m7_mem(true, X9, x(base), off);
-    }
-    fn br_bit(&mut self, base: R, off: i32, bit: u32, set: bool, l: Label) {
-        self.ld_x(X9, base, off);
-        if bit > 0 {
-            self.buf.lsr_imm64(X9, X9, bit);
-        }
-        self.buf.and_low_bits_mask(true, X9, X9, 1);
-        if set {
-            self.buf.cbnz(true, X9, l);
-        } else {
-            self.buf.cbz(true, X9, l);
-        }
-    }
     fn enter(&mut self, n: usize) {
         self.buf.stp_pre(29, 30, 31, -16);
         self.buf.mov_sp_to_reg(29);
@@ -3016,15 +1798,6 @@ impl<'a> M7Asm<'a> for AArch64Emitter<'a> {
         self.emit_const_cleanup();
         self.emit_leak_check_and_exit(x(S0));
     }
-    fn bump(&mut self, off: i32, delta: i32) {
-        self.ld_x(X9, St, off);
-        if delta < 0 {
-            self.buf.sub_imm64(X9, X9, delta.unsigned_abs());
-        } else {
-            self.buf.add_imm64(X9, X9, delta as u32);
-        }
-        self.m7_mem(true, X9, x(St), off);
-    }
 
     fn fn_id(&self, ctx: &FnCtx) -> FnId {
         ctx.fn_id
@@ -3037,9 +1810,6 @@ impl<'a> M7Asm<'a> for AArch64Emitter<'a> {
     }
     fn has_edges(&self, ctx: &FnCtx) -> bool {
         ctx.has_control_edges
-    }
-    fn rs_slot(&self, ctx: &FnCtx) -> i32 {
-        ctx.temp_rs_slot.expect("a suspending call has a slot")
     }
     fn resume_slots(&self, ctx: &FnCtx) -> (i32, i32) {
         ctx.resume_fr_slot
@@ -3070,9 +1840,6 @@ impl<'a> M7Asm<'a> for AArch64Emitter<'a> {
     fn ld_arg_sp(&mut self, i: usize, off: i32) {
         self.m7_mem(false, i as u32, 31, off);
     }
-    fn ld_arg_slot(&mut self, i: usize, slot: i32) {
-        self.m7_mem(false, i as u32, 29, -slot);
-    }
     fn sp_sub(&mut self, bytes: u32) {
         self.sub_sp(bytes);
     }
@@ -3099,10 +1866,6 @@ impl<'a> M7Asm<'a> for AArch64Emitter<'a> {
 }
 
 impl AArch64Emitter<'_> {
-    fn ld_x(&mut self, d: u32, base: R, off: i32) {
-        self.m7_mem(false, d, x(base), off);
-    }
-
     /// Emits the M7 runtime helpers the module needs (`self.effect_needs`).
     pub(super) fn emit_m7_runtime_helpers(&mut self) {
         runtime_helpers(self);
@@ -3206,13 +1969,13 @@ impl AArch64Emitter<'_> {
     /// Emits the M7 `RuntimeOp`s.
     pub(super) fn emit_m7_runtime_op(
         &mut self,
-        _f: &Function,
+        f: &Function,
         ctx: &mut FnCtx,
         dst: Option<VarId>,
         op: RuntimeOp,
         args: &[Operand],
     ) {
-        runtime_op(self, ctx, dst, op, args);
+        runtime_op(self, f, ctx, dst, op, args);
     }
 
     /// Emits `Term::Fail` and `Term::Unwind`: both return a dummy value with the outcome in its

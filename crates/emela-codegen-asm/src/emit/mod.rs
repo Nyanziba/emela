@@ -148,27 +148,11 @@ pub(super) struct AArch64Emitter<'a> {
     pub(super) raise_helper: Label,
     pub(super) defect_take_helper: Label,
     pub(super) defect_resume_helper: Label,
-    pub(super) retire_helper: Label,
     pub(super) show_error_helper: Label,
     pub(super) ev_new_helper: Label,
     pub(super) ev_lookup_helper: Label,
     pub(super) frame_push_helper: Label,
-    pub(super) suspend_on_helper: Label,
-    pub(super) wait_link_helper: Label,
-    pub(super) wait_unlink_helper: Label,
-    pub(super) queue_push_helper: Label,
-    pub(super) queue_pop_helper: Label,
-    pub(super) resume_new_helper: Label,
-    pub(super) resume_entry_helper: Label,
-    pub(super) pass_helper: Label,
-    pub(super) cont_helper: Label,
-    pub(super) settled_helper: Label,
-    pub(super) run_fails_helper: Label,
-    pub(super) perform_end_helper: Label,
-    pub(super) sync_leave_helper: Label,
-    pub(super) step_helper: Label,
     pub(super) run_helper: Label,
-    pub(super) root_finish_helper: Label,
     #[allow(dead_code)]
     pub(super) fiber_labels: [Label; 32],
     array_from_list_helper: Label,
@@ -223,8 +207,6 @@ pub(super) struct FnCtx {
     pub(super) has_control_edges: bool,
     /// Recorded resume points `(state, saved_vars, dst, resume_label)` for state-machine functions.
     pub(super) resumes: Vec<(u32, Vec<VarId>, Option<VarId>, Label)>,
-    /// Dedicated stack slot holding `rs` across a suspending `Callee::Op` call.
-    pub(super) temp_rs_slot: Option<i32>,
     /// Dedicated stack slots holding incoming `(fr, in_val)` at resume entry.
     pub(super) resume_fr_slot: Option<i32>,
     pub(super) resume_in_slot: Option<i32>,
@@ -267,24 +249,12 @@ pub(super) const AUX_SELF_REFERENCE: u32 = 0x8000_0004;
 // M7 runtime state offsets inside the zeroed 4 KiB `rt_state` header (`+256..+504`).
 pub(super) const RT_STATE_DEFECT_OFF: u32 = 256;
 pub(super) const RT_STATE_FAILURE_OFF: u32 = 264;
-pub(super) const RT_STATE_LAST_RETIRED_OFF: u32 = 272;
 pub(super) const RT_STATE_SUSPENDING_OFF: u32 = 280;
 pub(super) const RT_STATE_SUSP_HEAD_OFF: u32 = 288;
 pub(super) const RT_STATE_SUSP_TAIL_OFF: u32 = 296;
-pub(super) const RT_STATE_SUSP_WAIT_OFF: u32 = 304;
-pub(super) const RT_STATE_SYNC_DEPTH_OFF: u32 = 312;
-pub(super) const RT_STATE_SYNC_DEFECT_OFF: u32 = 320;
-pub(super) const RT_STATE_HOLDS_OFF: u32 = 328;
-pub(super) const RT_STATE_BUDGET_OFF: u32 = 336;
-pub(super) const RT_STATE_WAIT_HEAD_OFF: u32 = 344;
-pub(super) const RT_STATE_WAIT_TAIL_OFF: u32 = 352;
-pub(super) const RT_STATE_QUEUE_HEAD_OFF: u32 = 360;
 pub(super) const RT_STATE_ROOT_OVER_OFF: u32 = 376;
 pub(super) const RT_STATE_ROOT_MODE_OFF: u32 = 384;
 pub(super) const RT_STATE_ROOT_VAL_OFF: u32 = 392;
-pub(super) const RT_STATE_RUN_ID_OFF: u32 = 408;
-pub(super) const RT_STATE_CUR_MAIN_OFF: u32 = 416;
-pub(super) const RT_STATE_CUR_IMPL_OFF: u32 = 424;
 pub(super) const RT_STATE_ARGC_OFF: u32 = 464;
 pub(super) const RT_STATE_ARGV_OFF: u32 = 472;
 pub(super) const RT_STATE_STDOUT_CLOSED_OFF: u32 = 480;
@@ -531,8 +501,10 @@ fn extract_pure_param_expr(
             op: PrimOp::Sub,
             ty,
             args,
-        } if matches!(ty, PrimTy::I32 | PrimTy::I64 | PrimTy::U32 | PrimTy::U64)
-            && args[0] == Operand::Var(param) =>
+        } if matches!(
+            ty,
+            PrimTy::I32 | PrimTy::Pos | PrimTy::I64 | PrimTy::U32 | PrimTy::U64
+        ) && args[0] == Operand::Var(param) =>
         {
             let k = match &args[1] {
                 Operand::Const(Const::Int(i)) if (0..4096).contains(i) => *i,
@@ -548,7 +520,11 @@ fn extract_pure_param_expr(
             op: PrimOp::Add,
             ty,
             args,
-        } if matches!(ty, PrimTy::I32 | PrimTy::I64 | PrimTy::U32 | PrimTy::U64) => {
+        } if matches!(
+            ty,
+            PrimTy::I32 | PrimTy::Pos | PrimTy::I64 | PrimTy::U32 | PrimTy::U64
+        ) =>
+        {
             let other = if args[0] == Operand::Var(param) {
                 &args[1]
             } else if args[1] == Operand::Var(param) {
@@ -882,6 +858,8 @@ pub(super) fn collect_string_runtime_needs(m: &Module) -> StringRuntimeNeeds {
                             | Builtin::UInt64ShiftRight
                             | Builtin::FloatFromInt
                             | Builtin::FloatParse
+                            | Builtin::ArrayFill
+                            | Builtin::ArrayStoreUnchecked
                             | Builtin::ArrayFromList
                             | Builtin::ArrayToList
                             | Builtin::ArraySize
@@ -895,6 +873,7 @@ pub(super) fn collect_string_runtime_needs(m: &Module) -> StringRuntimeNeeds {
                             | Builtin::BytesFromList
                             | Builtin::BytesToList
                             | Builtin::BytesSize
+                            | Builtin::BytesGetOr
                             | Builtin::BytesGet
                             | Builtin::BytesSlice
                             | Builtin::BytesConcat
@@ -1128,11 +1107,14 @@ pub(super) fn collect_numeric_runtime_needs(m: &Module) -> NumericRuntimeNeeds {
                             | Builtin::BytesFromList
                             | Builtin::BytesToList
                             | Builtin::BytesSize
+                            | Builtin::BytesGetOr
                             | Builtin::BytesGet
                             | Builtin::BytesSlice
                             | Builtin::BytesConcat
                             | Builtin::BytesEncodeUtf8
                             | Builtin::BytesDecodeValidUtf8
+                            | Builtin::ArrayFill
+                            | Builtin::ArrayStoreUnchecked
                             | Builtin::ArrayFromList
                             | Builtin::ArrayToList
                             | Builtin::ArraySize
@@ -1301,11 +1283,14 @@ pub(super) fn collect_host_runtime_needs(m: &Module) -> HostRuntimeNeeds {
                             | Builtin::BytesFromList
                             | Builtin::BytesToList
                             | Builtin::BytesSize
+                            | Builtin::BytesGetOr
                             | Builtin::BytesGet
                             | Builtin::BytesSlice
                             | Builtin::BytesConcat
                             | Builtin::BytesEncodeUtf8
                             | Builtin::BytesDecodeValidUtf8
+                            | Builtin::ArrayFill
+                            | Builtin::ArrayStoreUnchecked
                             | Builtin::ArrayFromList
                             | Builtin::ArrayToList
                             | Builtin::ArraySize
@@ -1412,6 +1397,7 @@ pub(super) struct BytesRuntimeNeeds {
 /// Demand-driven flags controlling which M7 runtime helpers are emitted.
 #[derive(Debug, Default, Clone, Copy)]
 pub(super) struct EffectRuntimeNeeds {
+    pub(super) scheduler: Option<[FnId; 10]>,
     pub(super) needs_rt_state: bool,
     pub(super) needs_effects_runtime: bool,
     pub(super) needs_fiber_runtime: bool,
@@ -1431,21 +1417,6 @@ pub(super) fn is_machine(f: &Function) -> bool {
                 }
             )
         })
-}
-
-pub(super) fn fn_has_suspending_op(m: &Module, f: &Function) -> bool {
-    f.stmts.iter().any(|(_, s)| {
-        matches!(
-            s,
-            Stmt::Let {
-                value: Value::Call {
-                    callee: Callee::Op { effect, op, .. },
-                    ..
-                },
-                ..
-            } if m.core.effects[*effect].ops[*op].suspend
-        )
-    })
 }
 
 pub(super) fn stmt_has_control_edges(stmt: &Stmt) -> bool {
@@ -1531,6 +1502,7 @@ pub(super) fn collect_bytes_runtime_needs(m: &Module) -> BytesRuntimeNeeds {
                             Builtin::BytesFromList => needs.from_list = true,
                             Builtin::BytesToList => needs.to_list = true,
                             Builtin::BytesGet => needs.get = true,
+                            Builtin::BytesGetOr => {}
                             Builtin::BytesSlice => needs.slice = true,
                             Builtin::BytesConcat => needs.concat = true,
                             Builtin::BytesSize
@@ -1550,6 +1522,8 @@ pub(super) fn collect_bytes_runtime_needs(m: &Module) -> BytesRuntimeNeeds {
                             | Builtin::StringFromCodePoint
                             | Builtin::StringAsciiLower
                             | Builtin::StringAsciiUpper
+                            | Builtin::ArrayFill
+                            | Builtin::ArrayStoreUnchecked
                             | Builtin::ArrayFromList
                             | Builtin::ArrayToList
                             | Builtin::ArraySize
@@ -1756,15 +1730,19 @@ pub(super) fn collect_effect_runtime_needs(m: &Module) -> EffectRuntimeNeeds {
                             RuntimeOp::Defect
                             | RuntimeOp::DefectAt
                             | RuntimeOp::DefectTake
-                            | RuntimeOp::Retire => needs.needs_rt_state = true,
+                            | RuntimeOp::Release => needs.needs_rt_state = true,
+                            RuntimeOp::ArrayNew | RuntimeOp::ArrayOwn => {}
+                            RuntimeOp::ReleaseRaised
+                            | RuntimeOp::ReleaseFailed
+                            | RuntimeOp::Released => {
+                                needs.needs_rt_state = true;
+                                needs.needs_defect_resume = true;
+                            }
                             RuntimeOp::DefectResume => {
                                 needs.needs_rt_state = true;
                                 needs.needs_defect_resume = true;
                             }
-                            RuntimeOp::Hold
-                            | RuntimeOp::Unhold
-                            | RuntimeOp::Yield
-                            | RuntimeOp::YieldPerform => {
+                            RuntimeOp::Hold | RuntimeOp::Unhold | RuntimeOp::Point => {
                                 needs.needs_rt_state = true;
                                 needs.needs_effects_runtime = true;
                             }
@@ -1805,6 +1783,8 @@ pub(super) fn collect_effect_runtime_needs(m: &Module) -> EffectRuntimeNeeds {
                             | Builtin::StringFromCodePoint
                             | Builtin::StringAsciiLower
                             | Builtin::StringAsciiUpper
+                            | Builtin::ArrayFill
+                            | Builtin::ArrayStoreUnchecked
                             | Builtin::ArrayFromList
                             | Builtin::ArrayToList
                             | Builtin::ArraySize
@@ -1817,6 +1797,7 @@ pub(super) fn collect_effect_runtime_needs(m: &Module) -> EffectRuntimeNeeds {
                             | Builtin::BytesFromList
                             | Builtin::BytesToList
                             | Builtin::BytesSize
+                            | Builtin::BytesGetOr
                             | Builtin::BytesGet
                             | Builtin::BytesSlice
                             | Builtin::BytesConcat
@@ -2124,6 +2105,8 @@ pub(super) fn fn_has_calls(f: &Function, seq_id: SeqId) -> bool {
                         | Builtin::UInt8ToString
                         | Builtin::UIntToString
                         | Builtin::UInt64ToString
+                        | Builtin::ArrayFill
+                        | Builtin::ArrayStoreUnchecked
                         | Builtin::ArrayFromList
                         | Builtin::ArrayToList
                         | Builtin::ArrayGet
@@ -2166,6 +2149,7 @@ pub(super) fn fn_has_calls(f: &Function, seq_id: SeqId) -> bool {
                         | Builtin::FloatParse
                         | Builtin::BytesFromList
                         | Builtin::BytesToList
+                        | Builtin::BytesGetOr
                         | Builtin::BytesGet
                         | Builtin::BytesSlice
                         | Builtin::BytesConcat
@@ -2414,7 +2398,6 @@ pub(super) fn block_rc_reuse_info(
         | emela_core::Type::Handler(_)
         | emela_core::Type::Evidence
         | emela_core::Type::Cell(_)
-        | emela_core::Type::FiberScope
         | emela_core::Type::Any
         | emela_core::Type::Param(_)
         | emela_core::Type::Set(_) => return None,
@@ -2741,7 +2724,7 @@ fn coalesce_recur_stmts(
         };
         let lv_read_after = stmts[def_idx + 1..]
             .iter()
-            .any(|&s| stmt_reads_var(&f.stmts[s], lv))
+            .any(|&s| count_stmt_var_reads_deep(f, &f.stmts[s], lv) != 0)
             || recur_args
                 .iter()
                 .enumerate()
@@ -2977,6 +2960,8 @@ fn value_is_pure_fast_step(f: &Function, dst: Option<VarId>, value: &Value) -> b
             | Builtin::UInt64CheckedSub
             | Builtin::FloatToString
             | Builtin::FloatParse
+            | Builtin::ArrayFill
+            | Builtin::ArrayStoreUnchecked
             | Builtin::ArrayFromList
             | Builtin::ArrayToList
             | Builtin::ArrayGet
@@ -2987,6 +2972,7 @@ fn value_is_pure_fast_step(f: &Function, dst: Option<VarId>, value: &Value) -> b
             | Builtin::BytesFromList
             | Builtin::BytesToList
             | Builtin::BytesSize
+            | Builtin::BytesGetOr
             | Builtin::BytesGet
             | Builtin::BytesSlice
             | Builtin::BytesConcat
@@ -3038,7 +3024,7 @@ fn match_array_bounds_guard_triple(
         value:
             Value::Prim {
                 op: ge_op,
-                ty: PrimTy::I32,
+                ty: PrimTy::I32 | PrimTy::Pos,
                 args: ge_args,
             },
         on_suspend: None,
@@ -3108,7 +3094,7 @@ fn match_array_bounds_guard_triple(
         value:
             Value::Prim {
                 op: lt_op,
-                ty: PrimTy::I32,
+                ty: PrimTy::I32 | PrimTy::Pos,
                 args: lt_args,
             },
         on_suspend: None,
@@ -3295,7 +3281,7 @@ fn match_f64_dot_loop(
                     }
                     Value::Prim {
                         op: PrimOp::Add,
-                        ty: PrimTy::I32,
+                        ty: PrimTy::I32 | PrimTy::Pos,
                         args,
                     } if iv_next.is_none()
                         && ((args[0] == Operand::Var(gl.iv)
@@ -3398,7 +3384,9 @@ pub(super) fn match_guarded_array_loop(
     else {
         return None;
     };
-    if *ty != PrimTy::I32 || use_counts.get(cond_var).copied().unwrap_or(0) != 1 {
+    if !matches!(*ty, PrimTy::I32 | PrimTy::Pos)
+        || use_counts.get(cond_var).copied().unwrap_or(0) != 1
+    {
         return None;
     }
     let Stmt::If {
@@ -3474,7 +3462,7 @@ pub(super) fn match_guarded_array_loop(
                 dst: Some(d),
                 value: Value::Prim {
                     op: PrimOp::Add,
-                    ty: PrimTy::I32,
+                    ty: PrimTy::I32 | PrimTy::Pos,
                     args: a,
                 },
                 ..
@@ -3522,7 +3510,7 @@ pub(super) fn match_unrollable_counted_loop(
     vars: &[VarId],
     cl: &CanonicalLoop,
 ) -> Option<UnrollableLoop> {
-    if cl.cmp_ty != PrimTy::I32 {
+    if !matches!(cl.cmp_ty, PrimTy::I32 | PrimTy::Pos) {
         return None;
     }
     let is_lt_continue = (cl.cmp_op == PrimOp::Lt && cl.continue_on_true)
@@ -3580,7 +3568,7 @@ pub(super) fn match_unrollable_counted_loop(
                     dst: Some(d),
                     value: Value::Prim {
                         op: PrimOp::Add,
-                        ty: PrimTy::I32,
+                        ty: PrimTy::I32 | PrimTy::Pos,
                         args,
                     },
                     ..
@@ -3613,7 +3601,7 @@ pub(super) fn match_unrollable_counted_loop(
                     dst: Some(d),
                     value: Value::Prim {
                         op: PrimOp::Sub,
-                        ty: PrimTy::I32,
+                        ty: PrimTy::I32 | PrimTy::Pos,
                         args,
                     },
                     ..
@@ -3626,7 +3614,7 @@ pub(super) fn match_unrollable_counted_loop(
                     dst: Some(d),
                     value: Value::Prim {
                         op: PrimOp::Add,
-                        ty: PrimTy::I32,
+                        ty: PrimTy::I32 | PrimTy::Pos,
                         args,
                     },
                     ..
@@ -3743,7 +3731,7 @@ fn verify_branching_array_seq(f: &Function, seq_id: SeqId, bctx: &mut BranchVeri
                     dst: Some(d),
                     value: Value::Prim {
                         op: PrimOp::Add,
-                        ty: PrimTy::I32,
+                        ty: PrimTy::I32 | PrimTy::Pos,
                         args,
                     },
                     ..
@@ -3783,7 +3771,9 @@ pub(super) fn match_branching_array_loop(
     else {
         return None;
     };
-    if *ty != PrimTy::I32 || use_counts.get(cond_var).copied().unwrap_or(0) != 1 {
+    if !matches!(*ty, PrimTy::I32 | PrimTy::Pos)
+        || use_counts.get(cond_var).copied().unwrap_or(0) != 1
+    {
         return None;
     }
     let Stmt::If {
@@ -3985,7 +3975,7 @@ fn value_is_speculatively_safe(f: &Function, value: &Value) -> bool {
             }
             match op {
                 PrimOp::Div | PrimOp::Rem => {
-                    *ty == PrimTy::I32
+                    matches!(*ty, PrimTy::I32 | PrimTy::Pos)
                         && matches!(args.get(1), Some(Operand::Const(Const::Int(d))) if *d >= 2)
                 }
                 PrimOp::Add
@@ -4095,11 +4085,14 @@ fn value_is_speculatively_safe(f: &Function, value: &Value) -> bool {
             | Builtin::BytesFromList
             | Builtin::BytesToList
             | Builtin::BytesSize
+            | Builtin::BytesGetOr
             | Builtin::BytesGet
             | Builtin::BytesSlice
             | Builtin::BytesConcat
             | Builtin::BytesEncodeUtf8
             | Builtin::BytesDecodeValidUtf8
+            | Builtin::ArrayFill
+            | Builtin::ArrayStoreUnchecked
             | Builtin::ArrayFromList
             | Builtin::ArrayToList
             | Builtin::ArraySize
@@ -4467,7 +4460,7 @@ pub(super) fn match_if_conv_recur(
                         dst: Some(d),
                         value: Value::Prim {
                             op: PrimOp::Add,
-                            ty: PrimTy::I32,
+                            ty: PrimTy::I32 | PrimTy::Pos,
                             args,
                         },
                         on_suspend: None,
@@ -4521,7 +4514,7 @@ pub(super) fn match_if_conv_recur(
                         dst: Some(d),
                         value: Value::Prim {
                             op: PrimOp::Add | PrimOp::Sub,
-                            ty: PrimTy::I32,
+                            ty: PrimTy::I32 | PrimTy::Pos,
                             args,
                         },
                         on_suspend: None,
@@ -4767,7 +4760,7 @@ pub(super) fn match_cons_list_builder(f: &Function) -> Option<ConsListBuilder> {
         return None;
     }
     let cl = match_canonical_loop(f, *loop_body, &use_counts)?;
-    if cl.cmp_ty != PrimTy::I32 {
+    if !matches!(cl.cmp_ty, PrimTy::I32 | PrimTy::Pos) {
         return None;
     }
     let is_lt_guard = (cl.cmp_op == PrimOp::Lt && cl.continue_on_true)
@@ -4845,7 +4838,7 @@ pub(super) fn match_cons_list_builder(f: &Function) -> Option<ConsListBuilder> {
                 dst: Some(d),
                 value: Value::Prim {
                     op: PrimOp::Add,
-                    ty: PrimTy::I32,
+                    ty: PrimTy::I32 | PrimTy::Pos,
                     args,
                 },
                 on_suspend: None,
@@ -5131,6 +5124,7 @@ fn stmt_is_barrier_for_caller_saved(f: &Function, stmt: &Stmt) -> bool {
                     Value::Builtin {
                         op: Builtin::BytesFromList
                             | Builtin::BytesToList
+                            | Builtin::BytesGetOr
                             | Builtin::BytesGet
                             | Builtin::BytesSlice
                             | Builtin::BytesConcat
@@ -5170,25 +5164,50 @@ fn count_seq_var_reads_deep(f: &Function, seq_id: SeqId, target: VarId) -> u32 {
     let seq = &f.seqs[seq_id];
     let mut sum = count_term_var_reads(&seq.term, target);
     for &sid in &seq.stmts {
-        sum += count_stmt_var_reads(&f.stmts[sid], target);
-        match &f.stmts[sid] {
-            Stmt::If { then, else_, .. } => {
-                sum += count_seq_var_reads_deep(f, *then, target);
-                sum += count_seq_var_reads_deep(f, *else_, target);
+        sum += count_stmt_var_reads_deep(f, &f.stmts[sid], target);
+    }
+    sum
+}
+
+// Inlined branches and blocks can still read the old induction variable
+// after a temporary has computed the next iteration's value.
+fn count_stmt_var_reads_deep(f: &Function, stmt: &Stmt, target: VarId) -> u32 {
+    let mut sum = count_stmt_var_reads(stmt, target);
+    match stmt {
+        Stmt::If { then, else_, .. } => {
+            sum += count_seq_var_reads_deep(f, *then, target);
+            sum += count_seq_var_reads_deep(f, *else_, target);
+        }
+        Stmt::Switch { cases, default, .. } => {
+            for c in cases {
+                sum += count_seq_var_reads_deep(f, c.body, target);
             }
-            Stmt::Switch { cases, default, .. } => {
-                for c in cases {
-                    sum += count_seq_var_reads_deep(f, c.body, target);
-                }
-                if let Some(d) = default {
-                    sum += count_seq_var_reads_deep(f, *d, target);
-                }
+            if let Some(d) = default {
+                sum += count_seq_var_reads_deep(f, *d, target);
             }
-            Stmt::Loop { body, .. } | Stmt::Block { body, .. } => {
+        }
+        Stmt::Loop { body, .. } | Stmt::Block { body, .. } => {
+            sum += count_seq_var_reads_deep(f, *body, target);
+        }
+        Stmt::Let {
+            on_defect, value, ..
+        } => {
+            if let Some(body) = on_defect {
                 sum += count_seq_var_reads_deep(f, *body, target);
             }
-            Stmt::Let { .. } | Stmt::Dup(_) | Stmt::Drop(_) | Stmt::Protect { .. } => {}
+            if let Value::Call {
+                on_fail: Some(emela_lir::OnFail::Handle { body, .. }),
+                ..
+            } = value
+            {
+                sum += count_seq_var_reads_deep(f, *body, target);
+            }
         }
+        Stmt::Protect { body, cleanup, .. } => {
+            sum += count_seq_var_reads_deep(f, *body, target);
+            sum += count_seq_var_reads_deep(f, *cleanup, target);
+        }
+        Stmt::Dup(_) | Stmt::Drop(_) => {}
     }
     sum
 }
@@ -5218,7 +5237,7 @@ fn is_fused_madd_mul(
     };
     if !matches!(
         mul_ty,
-        PrimTy::I32 | PrimTy::I64 | PrimTy::U32 | PrimTy::U64
+        PrimTy::I32 | PrimTy::Pos | PrimTy::I64 | PrimTy::U32 | PrimTy::U64
     ) || use_counts.get(mul_var).copied().unwrap_or(0) != 1
     {
         return false;
@@ -5636,7 +5655,7 @@ pub(super) fn collect_loop_int_consts(
                     if in_loop && !matches!(ty, PrimTy::F64 | PrimTy::String) =>
                 {
                     if matches!(op, PrimOp::Div | PrimOp::Rem)
-                        && *ty == PrimTy::I32
+                        && matches!(*ty, PrimTy::I32 | PrimTy::Pos)
                         && let Operand::Const(Const::Int(d)) = args[1]
                         && d >= 2
                     {
@@ -5884,7 +5903,7 @@ fn match_additive_rec_seq(
     if sum_v != ret_v
         || !matches!(
             acc_ty,
-            PrimTy::I32 | PrimTy::I64 | PrimTy::U32 | PrimTy::U64
+            PrimTy::I32 | PrimTy::Pos | PrimTy::I64 | PrimTy::U32 | PrimTy::U64
         )
     {
         return None;
@@ -6384,11 +6403,13 @@ pub(super) fn analyze_seq(
 pub(crate) fn emit_aarch64(
     m: &Module,
     run: &Run,
+    scheduler: Option<[FnId; 10]>,
     platform: Platform,
     leak_check: bool,
     runtime: RuntimeConfig,
 ) -> Result<AsmOutput, Vec<AsmError>> {
     let mut e = AArch64Emitter::new(m, platform, leak_check, runtime);
+    e.effect_needs.scheduler = scheduler;
     let entry_label = e.buf.new_label();
 
     // Assign a label to every function in the module. Frontend reachability (`E5001`)
@@ -6557,27 +6578,11 @@ impl<'a> AArch64Emitter<'a> {
         let raise_helper = buf.new_label();
         let defect_take_helper = buf.new_label();
         let defect_resume_helper = buf.new_label();
-        let retire_helper = buf.new_label();
         let show_error_helper = buf.new_label();
         let ev_new_helper = buf.new_label();
         let ev_lookup_helper = buf.new_label();
         let frame_push_helper = buf.new_label();
-        let suspend_on_helper = buf.new_label();
-        let wait_link_helper = buf.new_label();
-        let wait_unlink_helper = buf.new_label();
-        let queue_push_helper = buf.new_label();
-        let queue_pop_helper = buf.new_label();
-        let resume_new_helper = buf.new_label();
-        let resume_entry_helper = buf.new_label();
-        let pass_helper = buf.new_label();
-        let cont_helper = buf.new_label();
-        let settled_helper = buf.new_label();
-        let run_fails_helper = buf.new_label();
-        let perform_end_helper = buf.new_label();
-        let sync_leave_helper = buf.new_label();
-        let step_helper = buf.new_label();
         let run_helper = buf.new_label();
-        let root_finish_helper = buf.new_label();
         let fiber_labels = std::array::from_fn(|_| buf.new_label());
         let array_from_list_helper = buf.new_label();
         let array_to_list_helper = buf.new_label();
@@ -6656,27 +6661,11 @@ impl<'a> AArch64Emitter<'a> {
             raise_helper,
             defect_take_helper,
             defect_resume_helper,
-            retire_helper,
             show_error_helper,
             ev_new_helper,
             ev_lookup_helper,
             frame_push_helper,
-            suspend_on_helper,
-            wait_link_helper,
-            wait_unlink_helper,
-            queue_push_helper,
-            queue_pop_helper,
-            resume_new_helper,
-            resume_entry_helper,
-            pass_helper,
-            cont_helper,
-            settled_helper,
-            run_fails_helper,
-            perform_end_helper,
-            sync_leave_helper,
-            step_helper,
             run_helper,
-            root_finish_helper,
             fiber_labels,
             array_from_list_helper,
             array_to_list_helper,
@@ -10972,7 +10961,6 @@ impl<'a> AArch64Emitter<'a> {
             fallthrough_loop_lbl: None,
             has_control_edges: false,
             resumes: Vec::new(),
-            temp_rs_slot: None,
             resume_fr_slot: None,
             resume_in_slot: None,
         };
@@ -11063,7 +11051,6 @@ impl<'a> AArch64Emitter<'a> {
             return;
         };
         let is_mach = is_machine(f);
-        let needs_rs_slot = fn_has_suspending_op(self.m, f);
         let has_control_edges = f.suspends || f.fails || seq_has_control_edges(f, body);
 
         // Score variables by loop-weighted hotness and pin the top 8 GPRs (`x19..=x26`) and
@@ -11309,13 +11296,6 @@ impl<'a> AArch64Emitter<'a> {
                 slots.insert(tmp, off);
             }
         }
-        let temp_rs_slot = if needs_rs_slot {
-            let s = next_off;
-            next_off += 8;
-            Some(s)
-        } else {
-            None
-        };
         let (resume_fr_slot, resume_in_slot) = if is_mach {
             let fr_s = next_off;
             next_off += 8;
@@ -11350,7 +11330,6 @@ impl<'a> AArch64Emitter<'a> {
             fallthrough_loop_lbl: None,
             has_control_edges,
             resumes: Vec::new(),
-            temp_rs_slot,
             resume_fr_slot,
             resume_in_slot,
         };
@@ -11647,7 +11626,7 @@ impl<'a> AArch64Emitter<'a> {
                 } = &f.stmts[stmts[idx]]
                 && matches!(
                     mul_ty,
-                    PrimTy::I32 | PrimTy::I64 | PrimTy::U32 | PrimTy::U64
+                    PrimTy::I32 | PrimTy::Pos | PrimTy::I64 | PrimTy::U32 | PrimTy::U64
                 )
                 && ctx.use_counts.get(mul_var).copied().unwrap_or(0) == 1
                 && let Stmt::Let {
@@ -11787,7 +11766,9 @@ impl<'a> AArch64Emitter<'a> {
             if !ctx.has_control_edges
                 && let Some(val_if) = match_if_conv_value(f, stmts, idx, &ctx.use_counts)
             {
+                let saved_ft = ctx.fallthrough_loop_lbl.take();
                 self.emit_if_conv_value(f, ctx, &val_if);
+                ctx.fallthrough_loop_lbl = saved_ft;
                 idx += 2;
                 continue;
             }
@@ -11828,7 +11809,7 @@ impl<'a> AArch64Emitter<'a> {
                     ctx.fallthrough_loop_lbl = saved_ft;
                 }
                 self.emit_seq(f, ctx, *else_, *if_dst);
-                ctx.fallthrough_loop_lbl = None;
+                ctx.fallthrough_loop_lbl = if is_tail_if { None } else { saved_ft };
                 self.buf.bind(end_lbl);
                 idx += 2;
                 continue;
@@ -12472,10 +12453,13 @@ impl<'a> AArch64Emitter<'a> {
         seq_id: SeqId,
         yield_dst: Option<VarId>,
     ) {
-        let saved_ft = if matches!(
-            f.seqs[seq_id].term,
-            Term::Unreachable | Term::Unwind | Term::Yield(None)
-        ) {
+        // Only preserve `fallthrough_loop_lbl` across `emit_seq_stmts` when `emit_term` emits
+        // zero instructions; otherwise a trailing `Term::Unreachable` / `Term::Unwind` / etc.
+        // sits between `emit_seq_stmts` and the loop header, so inner `Recur` / `IfConvRecur`
+        // MUST emit an explicit branch rather than falling into the terminator.
+        let term_emits_nothing = matches!(f.seqs[seq_id].term, Term::Yield(None))
+            || (matches!(f.seqs[seq_id].term, Term::Yield(_)) && yield_dst.is_none());
+        let saved_ft = if term_emits_nothing {
             None
         } else {
             ctx.fallthrough_loop_lbl.take()
@@ -12485,6 +12469,7 @@ impl<'a> AArch64Emitter<'a> {
             ctx.fallthrough_loop_lbl = saved_ft;
         }
         self.emit_term(f, ctx, seq_id, yield_dst);
+        ctx.fallthrough_loop_lbl = None;
     }
 
     fn emit_stmt(&mut self, f: &Function, ctx: &mut FnCtx, sid: emela_lir::StmtId) {
@@ -13296,13 +13281,17 @@ impl<'a> AArch64Emitter<'a> {
                 }
                 RuntimeOp::Defect
                 | RuntimeOp::DefectAt
-                | RuntimeOp::Retire
+                | RuntimeOp::Release
+                | RuntimeOp::ReleaseFailed
+                | RuntimeOp::ReleaseRaised
+                | RuntimeOp::Released
+                | RuntimeOp::ArrayOwn
+                | RuntimeOp::ArrayNew
                 | RuntimeOp::DefectTake
                 | RuntimeOp::DefectResume
                 | RuntimeOp::Hold
                 | RuntimeOp::Unhold
-                | RuntimeOp::Yield
-                | RuntimeOp::YieldPerform => {
+                | RuntimeOp::Point => {
                     self.emit_m7_runtime_op(f, ctx, dst, *op, args);
                 }
             },
@@ -13818,7 +13807,7 @@ impl<'a> AArch64Emitter<'a> {
                 }
             }
             PrimOp::Div => {
-                if ty == PrimTy::I32
+                if matches!(ty, PrimTy::I32 | PrimTy::Pos)
                     && let Operand::Const(Const::Int(d)) = args[1]
                     && d >= 2
                 {
@@ -13852,7 +13841,7 @@ impl<'a> AArch64Emitter<'a> {
                 }
             }
             PrimOp::Rem => {
-                if ty == PrimTy::I32
+                if matches!(ty, PrimTy::I32 | PrimTy::Pos)
                     && let Operand::Const(Const::Int(d)) = args[1]
                     && d >= 2
                 {
@@ -14319,6 +14308,9 @@ impl<'a> AArch64Emitter<'a> {
                     self.store_var(ctx, d, 0);
                 }
             }
+            Builtin::ArrayFill | Builtin::ArrayStoreUnchecked => {
+                effects_a64::array_builtin(self, f, ctx, dst, op, args);
+            }
             Builtin::ArrayFromList => {
                 let is_ref = dst.is_some_and(|d| array_elem_is_ref(&self.m.core, f.vars[d].ty));
                 self.load_operand(ctx, &args[0], 0);
@@ -14397,7 +14389,11 @@ impl<'a> AArch64Emitter<'a> {
                     self.buf.ldr_d_reg_lsl3(dd, arr, 10);
                     self.buf.b(done);
                     self.buf.bind(oob);
-                    let def_d = self.f64_operand(ctx, &args[2], dd);
+                    let def_d = self.f64_operand(
+                        ctx,
+                        args.get(2).unwrap_or(&Operand::Const(Const::Unit)),
+                        dd,
+                    );
                     if def_d != dd {
                         self.buf.fmov_d(dd, def_d);
                     }
@@ -14407,7 +14403,11 @@ impl<'a> AArch64Emitter<'a> {
                     self.buf.ldr_reg_lsl3(out, arr, 10);
                     self.buf.b(done);
                     self.buf.bind(oob);
-                    self.load_operand(ctx, &args[2], out);
+                    self.load_operand(
+                        ctx,
+                        args.get(2).unwrap_or(&Operand::Const(Const::Unit)),
+                        out,
+                    );
                     self.buf.bind(done);
                     if dst.is_some_and(|d| f.vars[d].repr == Repr::Ref) {
                         self.emit_inline_dup(out);
@@ -14454,7 +14454,7 @@ impl<'a> AArch64Emitter<'a> {
             Builtin::ArraySet => {
                 self.load_operand(ctx, &args[0], 0);
                 self.load_operand(ctx, &args[1], 1);
-                self.load_operand(ctx, &args[2], 2);
+                self.load_operand(ctx, args.get(2).unwrap_or(&Operand::Const(Const::Unit)), 2);
                 self.buf.bl(self.array_set_helper);
                 if let Some(d) = dst {
                     self.store_var(ctx, d, 0);
@@ -14537,6 +14537,7 @@ impl<'a> AArch64Emitter<'a> {
             Builtin::BytesFromList
             | Builtin::BytesToList
             | Builtin::BytesSize
+            | Builtin::BytesGetOr
             | Builtin::BytesGet
             | Builtin::BytesSlice
             | Builtin::BytesConcat
@@ -14602,6 +14603,7 @@ mod demand_tests {
     fn numeric_only_module_excludes_bytes_and_m7_helpers() {
         let mut core = emela_core::Module::default();
         core.functions.alloc(emela_core::Function {
+            origin: None,
             name: "main".to_owned(),
             exported: true,
             host_exports: Vec::new(),

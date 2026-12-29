@@ -622,7 +622,8 @@ fn analyze_runtime_needs(
                             }
                         }
                         Value::Builtin { op, .. } => match op {
-                            Builtin::ArrayFromList
+                            Builtin::ArrayFill
+                            | Builtin::ArrayFromList
                             | Builtin::ArrayToList
                             | Builtin::ArraySet
                             | Builtin::ArraySlice
@@ -640,6 +641,8 @@ fn analyze_runtime_needs(
                             }
                             Builtin::ArraySize
                             | Builtin::ArrayGetOr
+                            | Builtin::ArrayStoreUnchecked
+                            | Builtin::BytesGetOr
                             | Builtin::ArrayLoadUnchecked => {
                                 p.needs_arrays = true;
                             }
@@ -808,14 +811,19 @@ fn analyze_runtime_needs(
                                     p.needs_semihosting_io = true;
                                 }
                             }
-                            RuntimeOp::Hold
-                            | RuntimeOp::Unhold
-                            | RuntimeOp::Yield
-                            | RuntimeOp::YieldPerform => {
-                                p.uses_suspension = true;
+                            RuntimeOp::Hold | RuntimeOp::Unhold | RuntimeOp::Released => {
+                                p.uses_suspension = true
                             }
-                            RuntimeOp::Retire | RuntimeOp::DefectTake | RuntimeOp::DefectResume => {
+                            RuntimeOp::ArrayNew | RuntimeOp::ArrayOwn => {
+                                p.needs_arrays = true;
+                                p.needs_heap = true;
                             }
+                            RuntimeOp::Release => unreachable!("release in Heap IR"),
+                            RuntimeOp::Point
+                            | RuntimeOp::ReleaseFailed
+                            | RuntimeOp::ReleaseRaised
+                            | RuntimeOp::DefectTake
+                            | RuntimeOp::DefectResume => {}
                         },
                         Value::Field { .. }
                         | Value::Tag(_)
@@ -883,6 +891,8 @@ enum Helper {
     IntToStr,
     UintToStr,
     Concat2,
+    ArrayOwn,
+    ArrayFill,
     ArrayFromList,
     ArrayToList,
     ArrayGet,
@@ -1218,6 +1228,8 @@ impl<'a> Thumb2Emitter<'a> {
                 Helper::IntToStr => self.emit_int_to_str_helper(true),
                 Helper::UintToStr => self.emit_int_to_str_helper(false),
                 Helper::Concat2 => self.emit_concat2_helper(),
+                Helper::ArrayOwn => self.emit_array_own_helper(),
+                Helper::ArrayFill => self.emit_array_fill_helper(),
                 Helper::ArrayFromList => self.emit_array_from_list_helper(),
                 Helper::ArrayToList => self.emit_array_to_list_helper(),
                 Helper::ArrayGet => self.emit_array_get_helper(),
@@ -1764,22 +1776,38 @@ impl<'a> Thumb2Emitter<'a> {
         self.buf.bx(Reg::Lr);
     }
 
-    /// `(array, index, value) -> array`. Consumes the array, updating it in place when it holds
-    /// the last reference; borrows the value.
-    fn emit_array_set_helper(&mut self) {
-        let defect = self.helper(Helper::Defect);
+    fn emit_array_fill_helper(&mut self) {
+        let lp = self.buf.new_label();
+        let done = self.buf.new_label();
+        self.buf.push(SAVED_R4_R7 | Reg::Lr.bit());
+        self.buf.mov_reg(Reg::R4, Reg::R0);
+        self.buf.mov_reg(Reg::R7, Reg::R2);
+        self.buf.cmp_imm8(Reg::R1, 0);
+        self.buf.it(Cond::Lt);
+        self.buf.movw(Reg::R1, 0);
+        self.buf.mov_reg(Reg::R6, Reg::R1);
+        self.buf.mov_reg(Reg::R0, Reg::R6);
+        self.buf.mov_reg(Reg::R1, Reg::R7);
+        self.call_helper(Helper::AllocArray);
+        self.buf.mov_reg(Reg::R5, Reg::R0);
+        self.buf.bind(lp);
+        self.buf.cmp_imm8(Reg::R6, 0);
+        self.buf.b_cond(Cond::Eq, done);
+        self.buf.str_reg_lsl(Reg::R4, Reg::R5, Reg::R6, 2);
+        self.buf.mov_reg(Reg::R0, Reg::R4);
+        self.emit_dup_elem(Reg::R7);
+        self.buf.subw(Reg::R6, Reg::R6, 1);
+        self.buf.b(lp);
+        self.buf.bind(done);
+        self.buf.mov_reg(Reg::R0, Reg::R5);
+        self.buf.pop(SAVED_R4_R7 | Reg::Pc.bit());
+    }
+
+    fn emit_array_own_helper(&mut self) {
         let write = self.buf.new_label();
-        let store = self.buf.new_label();
-        self.buf.ldr_imm12(Reg::R3, Reg::R0, 0);
-        self.buf.cmp_reg(Reg::R1, Reg::R3);
-        self.buf.b_cond(Cond::Cs, defect);
         self.buf.push(SAVED_R4_R8 | Reg::Lr.bit());
         self.buf.mov_reg(Reg::R4, Reg::R0);
-        self.buf.addw(Reg::R5, Reg::R1, 1); // word index of the element
-        self.buf.mov_reg(Reg::R6, Reg::R2);
         self.buf.ldr_imm8_neg(Reg::R7, Reg::R4, 4);
-        self.buf.mov_reg(Reg::R0, Reg::R6);
-        self.emit_dup_elem(Reg::R7);
         self.buf.mov_reg(Reg::R8, Reg::R4); // the array to write
         self.buf.ldr_imm8_neg(Reg::R1, Reg::R4, 8);
         self.buf.uxth(Reg::R1, Reg::R1);
@@ -1800,6 +1828,28 @@ impl<'a> Thumb2Emitter<'a> {
         self.call_helper(Helper::Drop);
 
         self.buf.bind(write);
+        self.buf.mov_reg(Reg::R0, Reg::R8);
+        self.buf.pop(SAVED_R4_R8 | Reg::Pc.bit());
+    }
+
+    /// `(array, index, value) -> array`. Consumes the array, updating it in place when it holds
+    /// the last reference; borrows the value.
+    fn emit_array_set_helper(&mut self) {
+        let defect = self.helper(Helper::Defect);
+        let store = self.buf.new_label();
+        self.buf.ldr_imm12(Reg::R3, Reg::R0, 0);
+        self.buf.cmp_reg(Reg::R1, Reg::R3);
+        self.buf.b_cond(Cond::Cs, defect);
+        self.buf.push(SAVED_R4_R8 | Reg::Lr.bit());
+        self.buf.mov_reg(Reg::R4, Reg::R0);
+        self.buf.addw(Reg::R5, Reg::R1, 1); // word index of the element
+        self.buf.mov_reg(Reg::R6, Reg::R2);
+        self.buf.ldr_imm8_neg(Reg::R7, Reg::R4, 4);
+        self.buf.mov_reg(Reg::R0, Reg::R6);
+        self.emit_dup_elem(Reg::R7);
+        self.buf.mov_reg(Reg::R0, Reg::R4);
+        self.call_helper(Helper::ArrayOwn);
+        self.buf.mov_reg(Reg::R8, Reg::R0);
         self.buf.cmp_imm8(Reg::R7, DESC_REF_ARRAY as u8);
         self.buf.b_cond(Cond::Ne, store);
         self.buf.ldr_reg_lsl(Reg::R0, Reg::R8, Reg::R5, 2);
@@ -2825,9 +2875,26 @@ impl<'a> Thumb2Emitter<'a> {
                     let def = self.helper(Helper::Defect);
                     self.buf.b(def);
                 }
-                // Only an operation dispatched through the handler value could observe the mark,
-                // and every operation of an accepted module was resolved at compile time.
-                RuntimeOp::Retire => {}
+                RuntimeOp::Release => unreachable!("release in Heap IR"),
+                // There is no scheduler. Defects terminate directly, so no cleanup
+                // ever runs with a pending defect.
+                RuntimeOp::Point | RuntimeOp::ReleaseFailed | RuntimeOp::ReleaseRaised => {}
+                RuntimeOp::ArrayOwn => {
+                    self.emit_helper_call(ctx, dst, Helper::ArrayOwn, args, None)
+                }
+                RuntimeOp::ArrayNew => {
+                    self.load_operand_word(ctx, &args[0], Reg::R0);
+                    self.load_operand_word(ctx, &args[1], Reg::R1);
+                    self.buf.cmp_reg(Reg::R1, Reg::R0);
+                    self.buf.it(Cond::Lt);
+                    self.buf.mov_reg(Reg::R1, Reg::R0);
+                    self.buf.sub_reg(Reg::R0, Reg::R1, Reg::R0);
+                    self.buf.mov_imm32(Reg::R1, 0);
+                    self.call_helper(Helper::AllocArray);
+                    if let Some(d) = dst {
+                        self.store_word(ctx, d, Reg::R0);
+                    }
+                }
                 RuntimeOp::Concat => {
                     let Some(d) = dst else {
                         return;
@@ -2852,8 +2919,7 @@ impl<'a> Thumb2Emitter<'a> {
                 | RuntimeOp::DefectResume
                 | RuntimeOp::Hold
                 | RuntimeOp::Unhold
-                | RuntimeOp::Yield
-                | RuntimeOp::YieldPerform => {
+                | RuntimeOp::Released => {
                     self.unsupported(format!(
                         "runtime op `{}` in `{}` is not supported on Thumb-2 yet",
                         op.name(),
@@ -3021,7 +3087,7 @@ impl<'a> Thumb2Emitter<'a> {
         args: &[Operand],
     ) {
         match ty {
-            PrimTy::I32 | PrimTy::U8 | PrimTy::U32 => {
+            PrimTy::I32 | PrimTy::Pos | PrimTy::U8 | PrimTy::U32 => {
                 let unsigned = ty == PrimTy::U32;
                 let mask_u8 = ty == PrimTy::U8;
                 self.load_operand_word(ctx, &args[0], Reg::R0);
@@ -3402,7 +3468,15 @@ impl<'a> Thumb2Emitter<'a> {
             Builtin::UIntToString | Builtin::UInt8ToString => {
                 self.emit_helper_call(ctx, dst, Helper::UintToStr, args, None);
             }
-            Builtin::StringByteSize => {
+            // Strings and bytes share their length-prefixed UTF-8 storage.
+            Builtin::BytesEncodeUtf8 => {
+                if let Some(d) = dst {
+                    self.load_operand_word(ctx, &args[0], Reg::R0);
+                    self.emit_dup_r0();
+                    self.store_word(ctx, d, Reg::R0);
+                }
+            }
+            Builtin::StringByteSize | Builtin::BytesSize => {
                 if let Some(d) = dst {
                     self.load_operand_word(ctx, &args[0], Reg::R0);
                     self.buf.ldr_imm12(Reg::R0, Reg::R0, 0);
@@ -3412,14 +3486,26 @@ impl<'a> Thumb2Emitter<'a> {
             Builtin::StringAppend => {
                 self.emit_helper_call(ctx, dst, Helper::Concat2, args, None);
             }
-            Builtin::ArrayFromList | Builtin::ArrayConcat | Builtin::ArrayMapRange => {
+            Builtin::ArrayFill
+            | Builtin::ArrayFromList
+            | Builtin::ArrayConcat
+            | Builtin::ArrayMapRange => {
                 let ref_elems = dst.is_some_and(|d| array_elem_is_ref(&self.m.core, f.vars[d].ty));
-                let h = if op == Builtin::ArrayFromList {
+                let h = if op == Builtin::ArrayFill {
+                    Helper::ArrayFill
+                } else if op == Builtin::ArrayFromList {
                     Helper::ArrayFromList
                 } else if op == Builtin::ArrayConcat {
                     Helper::ArrayConcat
                 } else {
                     Helper::ArrayMapRange
+                };
+                let unit_fill;
+                let args = if op == Builtin::ArrayFill && args.len() == 1 {
+                    unit_fill = [Operand::Const(Const::Unit), args[0].clone()];
+                    &unit_fill[..]
+                } else {
+                    args
                 };
                 self.emit_helper_call(ctx, dst, h, args, Some(Descriptor::Array { ref_elems }));
             }
@@ -3459,7 +3545,11 @@ impl<'a> Thumb2Emitter<'a> {
                 if let Some(d) = dst {
                     self.load_operand_word(ctx, &args[0], Reg::R0);
                     self.load_operand_word(ctx, &args[1], Reg::R1);
-                    self.load_operand_word(ctx, &args[2], Reg::R2);
+                    self.load_operand_word(
+                        ctx,
+                        args.get(2).unwrap_or(&Operand::Const(Const::Unit)),
+                        Reg::R2,
+                    );
                     self.buf.ldr_imm12(Reg::R3, Reg::R0, 0);
                     let oob = self.buf.new_label();
                     let done = self.buf.new_label();
@@ -3477,6 +3567,31 @@ impl<'a> Thumb2Emitter<'a> {
                     self.store_word(ctx, d, Reg::R0);
                 }
             }
+            Builtin::BytesGetOr => {
+                if let Some(d) = dst {
+                    self.load_operand_word(ctx, &args[0], Reg::R0);
+                    self.load_operand_word(ctx, &args[1], Reg::R1);
+                    self.load_operand_word(ctx, &args[2], Reg::R2);
+                    self.buf.ldr_imm12(Reg::R3, Reg::R0, 0);
+                    let done = self.buf.new_label();
+                    self.buf.cmp_reg(Reg::R1, Reg::R3);
+                    self.buf.b_cond(Cond::Cs, done);
+                    self.buf.add_reg(Reg::R0, Reg::R0, Reg::R1);
+                    self.buf.ldrb_imm12(Reg::R2, Reg::R0, 4);
+                    self.buf.bind(done);
+                    self.store_word(ctx, d, Reg::R2);
+                }
+            }
+            Builtin::ArrayStoreUnchecked => {
+                self.load_operand_word(ctx, &args[0], Reg::R0);
+                self.load_operand_word(ctx, &args[1], Reg::R1);
+                self.load_operand_word(ctx, &args[2], Reg::R2);
+                self.buf.addw(Reg::R1, Reg::R1, 1);
+                self.buf.str_reg_lsl(Reg::R2, Reg::R0, Reg::R1, 2);
+                if let Some(d) = dst {
+                    self.store_word(ctx, d, Reg::R0);
+                }
+            }
             Builtin::ArrayLoadUnchecked => {
                 if let Some(d) = dst {
                     self.load_operand_word(ctx, &args[0], Reg::R0);
@@ -3490,7 +3605,14 @@ impl<'a> Thumb2Emitter<'a> {
                 }
             }
             Builtin::ArraySet => {
-                self.emit_helper_call(ctx, dst, Helper::ArraySet, args, None);
+                let value = args.get(2).cloned().unwrap_or(Operand::Const(Const::Unit));
+                self.emit_helper_call(
+                    ctx,
+                    dst,
+                    Helper::ArraySet,
+                    &[args[0].clone(), args[1].clone(), value],
+                    None,
+                );
             }
             Builtin::ArraySlice => {
                 self.emit_helper_call(ctx, dst, Helper::ArraySlice, args, None);
@@ -3549,11 +3671,9 @@ impl<'a> Thumb2Emitter<'a> {
             | Builtin::FloatTruncate
             | Builtin::BytesFromList
             | Builtin::BytesToList
-            | Builtin::BytesSize
             | Builtin::BytesGet
             | Builtin::BytesSlice
             | Builtin::BytesConcat
-            | Builtin::BytesEncodeUtf8
             | Builtin::BytesDecodeValidUtf8
             | Builtin::Dbg
             | Builtin::Inspect
@@ -3663,15 +3783,6 @@ fn var_has_non_rc_use(
         }
         match stmt {
             Stmt::Dup(_) | Stmt::Drop(_) => {}
-            // Emits nothing once every operation is resolved at compile time.
-            Stmt::Let {
-                value:
-                    Value::Runtime {
-                        op: RuntimeOp::Retire,
-                        ..
-                    },
-                ..
-            } => {}
             Stmt::Let { value, .. } => {
                 let mut hit = false;
                 value.for_each_var(|v| {

@@ -137,6 +137,31 @@ macro_rules! cases {
 }
 
 cases! {
+    repeated_defect_notes: 0, "\"defect: same\"\n", r##"
+import Std.Exit.{Exit, Success, Failure}
+import Std.Cause.{Cause}
+
+effect Guard { fn ping() -> () }
+handler Bad: Guard {
+  init { Self }
+  fn ping() { () }
+  release { panic("release") }
+}
+fn boom() -> Int { panic("same") }
+fn main() {
+  first = Exit.attempt(|| with Bad() { boom() })
+  second = Exit.attempt(|| boom())
+  first match {
+    Success(_) -> panic("unexpected success")
+    Failure(c) -> { _ = dbg(Cause.to_string(c)) }
+  }
+  second match {
+    Success(_) -> panic("unexpected success")
+    Failure(c) -> { _ = dbg(Cause.to_string(c)) }
+  }
+}
+"##;
+
     // ---- Handlers of `fn` operations ----
 
     ask_const: 42, "", r##"
@@ -203,17 +228,17 @@ effect Get {
   suspend fn unit(n: Int) -> ()
 }
 handler Now: Get {
-  suspend fn int(n, resume) { resume(n + 1) }
-  suspend fn long(n, resume) { resume(n * n) }
-  suspend fn float(x, resume) { resume(x / 2.0) }
-  suspend fn text(s, resume) {
-    resume("<#{s}>")
-    _ = dbg("after resume #{s}")
+  fn int(n) { n + 1 }
+  fn long(n) { n * n }
+  fn float(x) { x / 2.0 }
+  fn text(s) {
+    _ = dbg("returning #{s}")
+    "<#{s}>"
   }
-  suspend fn option(n, resume) { if n == 0 { resume(None) } else { resume(Some("some #{n}")) } }
-  suspend fn unit(n, resume) {
+  fn option(n) { if n == 0 { None } else { Some("some #{n}") } }
+  fn unit(n) {
     _ = dbg(n)
-    resume(())
+    ()
   }
 }
 
@@ -240,7 +265,7 @@ fn main() {
 }
 "##;
 
-    suspend_values_async: 0, "\"end\"\n\"after resume dropped\"\n", r##"
+    suspend_values_async: 0, "\"end\"\n", r##"
 effect Get {
   suspend fn int(n: Int) -> Int
   suspend fn long(n: Int64) -> Int64
@@ -250,9 +275,9 @@ effect Get {
   suspend fn unit(n: Int) -> ()
 }
 effect Tick { suspend fn tick() -> () }
-handler Ticks: Tick { suspend fn tick(resume) { resume(()) } }
+handler Ticks: Tick { fn tick() { () } }
 
-# Uses up the budget, so that the implementation pauses before it resumes.
+# Exercise repeated suspension points before returning.
 fn spin(n: Int) -> () uses { Tick } {
   if n == 0 { () } else {
     (use Tick).tick()
@@ -261,31 +286,31 @@ fn spin(n: Int) -> () uses { Tick } {
 }
 
 handler Slow: Get {
-  suspend fn int(n, resume) {
+  fn int(n) {
     spin(1100)
-    resume(n + 1)
+    n + 1
   }
-  suspend fn long(n, resume) {
+  fn long(n) {
     spin(1100)
-    resume(n * n)
+    n * n
   }
-  suspend fn float(x, resume) {
+  fn float(x) {
     spin(1100)
-    resume(x / 2.0)
+    x / 2.0
   }
-  suspend fn text(s, resume) {
+  fn text(s) {
     spin(1100)
-    resume("<#{s}>")
-    _ = dbg("after resume #{s}")
+    _ = dbg("returning #{s}")
+    "<#{s}>"
   }
-  suspend fn option(n, resume) {
+  fn option(n) {
     spin(1100)
-    if n == 0 { resume(None) } else { resume(Some("some #{n}")) }
+    if n == 0 { None } else { Some("some #{n}") }
   }
-  suspend fn unit(n, resume) {
+  fn unit(n) {
     spin(1100)
     _ = dbg(n)
-    resume(())
+    ()
   }
 }
 
@@ -314,13 +339,13 @@ fn main() -> () uses { Async } {
 effect Step { suspend fn step(n: Int) -> Int }
 effect Name { fn name() -> String }
 
-handler Base: Step { suspend fn step(n, resume) { resume(n + 1) } }
-# Calls suspending code of the handler outside before it resumes, and again after.
+handler Base: Step { fn step(n) { n + 1 } }
+# Calls the outer handler from a nested operation.
 handler Twice: Step {
-  suspend fn step(n, resume) {
+  fn step(n) {
     a = helper(n)
     b = (use Step).step(a)
-    resume(b * 10)
+    b * 10
   }
 }
 handler Res(label: String): Name {
@@ -342,7 +367,7 @@ fn helper(n: Int) -> Int uses { Step } {
   List.fold(xs, m, |a, x| a + x)
 }
 
-fn work(n: Int) -> Int uses { Step } {
+fn work(n: Int) -> Int uses { Step, Io } {
   loop go(i: 0, acc: 0) {
     if i == n { acc } else {
       v = with Res(label: "r#{i}") { (use Step).step(i) + String.length((use Name).name()) }
@@ -374,16 +399,16 @@ effect Many {
   ) -> String
 }
 handler Join: Many {
-  suspend fn seven(a, b, c, d, e, f, g, resume) { resume("#{a} #{b} #{c} #{d} #{e} #{f} #{g}") }
-  suspend fn ten(a, b, c, d, e, f, g, h, i, j, resume) {
-    resume("#{a} #{b} #{c} #{d} #{e} #{f} #{g} #{h} #{i} #{j}")
+  fn seven(a, b, c, d, e, f, g) { "#{a} #{b} #{c} #{d} #{e} #{f} #{g}" }
+  fn ten(a, b, c, d, e, f, g, h, i, j) {
+    "#{a} #{b} #{c} #{d} #{e} #{f} #{g} #{h} #{i} #{j}"
   }
   fn plain(a, b, c, d, e, f, g, h, i, j) {
     "#{a} #{b} #{c} #{d} #{e} #{f} #{g} #{h} #{i} #{j}"
   }
 }
 
-fn call(n: Int, s: String) -> String uses { Many } {
+fn call(n: Int, s: String) -> String uses { Many, Io } {
   m = use Many
   first = m.seven(n, n + 1, n + 2, n + 3, n + 4, n + 5, s)
   second = m.plain(n, n + 1, n + 2, n + 3, n + 4, n + 5, n + 6, n + 7, n + 8, first)
@@ -396,19 +421,20 @@ fn main() {
 }
 "##;
 
-    // ---- A continuation that is never resumed ----
+    // ---- A queue with no producer ----
 
-    not_resumed_in_place: 130, "\"release outer\"\ninterrupted\n", r##"
+    not_resumed_in_place: 101, "\"release outer\"\ndefect: deadlock\nnote: the body waits in `take` of `q`\n", r##"
+import Std.Queue.{Queue, QueueClosed}
 effect Wait { suspend fn wait() -> Int }
 effect Name { fn name() -> String }
-handler Ignores: Wait { suspend fn wait(resume) { _ = dbg("not resuming") } }
+handler Ignores: Wait { fn wait() { with q = Queue[Int](capacity: 1) { q.take() escape { QueueClosed -> panic("closed") } } } }
 handler Res(label: String): Name {
   init(label: String) { Self(label:) }
   fn name() { self.label }
   release { _ = dbg("release #{self.label}") }
 }
 
-fn waits(xs: List[String]) -> Int uses { Wait, Name } {
+fn waits(xs: List[String]) -> Int uses { Wait, Name, Io } {
   with Res("frame") {
     n = (use Wait).wait()
     _ = dbg("after wait #{n} #{xs}")
@@ -426,17 +452,18 @@ fn main() {
 }
 "##;
 
-    not_resumed_stalls: 130, "\"release outer\"\ninterrupted\n", r##"
+    not_resumed_stalls: 101, "\"release outer\"\ndefect: deadlock\nnote: the body waits in `take` of `q`\n", r##"
+import Std.Queue.{Queue, QueueClosed}
 effect Wait { suspend fn wait() -> Int }
 effect Name { fn name() -> String }
-handler Ignores: Wait { suspend fn wait(resume) { _ = dbg("not resuming") } }
+handler Ignores: Wait { fn wait() { with q = Queue[Int](capacity: 1) { q.take() escape { QueueClosed -> panic("closed") } } } }
 handler Res(label: String): Name {
   init(label: String) { Self(label:) }
   fn name() { self.label }
   release { _ = dbg("release #{self.label}") }
 }
 
-fn waits(xs: List[String]) -> Int uses { Wait, Name } {
+fn waits(xs: List[String]) -> Int uses { Wait, Name, Io } {
   with Res("frame") {
     n = (use Wait).wait()
     _ = dbg("after wait #{n} #{xs}")
@@ -444,7 +471,7 @@ fn waits(xs: List[String]) -> Int uses { Wait, Name } {
   }
 }
 
-# With `Async`, the run stalls and is then unwound as interrupted.
+# With `Async` the host reports a stall before the deadlock unwinds.
 fn main() -> () uses { Async } {
   with Res("outer") {
     with Res("inner"), Ignores {
@@ -457,14 +484,15 @@ fn main() -> () uses { Async } {
 
     // The implementation waits too: its releases end before those of its caller, and a release
     // that suspends runs to its end.
-    not_resumed_implementation: 130,
-        "\"close impl\"\n\"closed impl\"\n\"close main\"\n\"closed main\"\ninterrupted\n", r##"
+    not_resumed_implementation: 101,
+        "\"close impl\"\n\"closed impl\"\n\"close main\"\n\"closed main\"\ndefect: deadlock\nnote: the body waits in `take` of `q`\n", r##"
+import Std.Queue.{Queue, QueueClosed}
 effect Wait { suspend fn wait() -> Int }
 effect Outer { suspend fn outer(n: Int) -> Int }
 effect Tick { suspend fn tick() -> () }
 effect Name { fn name() -> String }
-handler Ignores: Wait { suspend fn wait(resume) { () } }
-handler Ticks: Tick { suspend fn tick(resume) { resume(()) } }
+handler Ignores: Wait { fn wait() { with q = Queue[Int](capacity: 1) { q.take() escape { QueueClosed -> panic("closed") } } } }
+handler Ticks: Tick { fn tick() { () } }
 fn spin(n: Int) -> () uses { Tick } {
   if n == 0 { () } else {
     (use Tick).tick()
@@ -481,12 +509,12 @@ handler Res(label: String): Name {
   }
 }
 handler Waits: Outer {
-  suspend fn outer(n, resume) {
+  fn outer(n) {
     m = with Res("impl") {
       spin(1500)
       (use Wait).wait()
     }
-    resume(m + n)
+    m + n
   }
 }
 
@@ -500,7 +528,7 @@ fn main() -> () uses { Async } {
 
     many_pauses: 0, "\"60000\"\n", r##"
 effect Tick { suspend fn tick(n: Int) -> Int }
-handler Ticks: Tick { suspend fn tick(n, resume) { resume(n + 1) } }
+handler Ticks: Tick { fn tick(n) { n + 1 } }
 
 fn spin(n: Int, acc: Int, label: String) -> String uses { Tick } {
   if n == 0 { "#{acc}" } else { spin(n - 1, (use Tick).tick(acc), label) }
@@ -587,9 +615,9 @@ handler Loads: Load {
     if n > 1 { fail Gone(why: "plain #{n}") }
     "p#{n}"
   }
-  suspend fn load(n, resume) {
+  fn load(n) {
     if n > 1 { fail Gone(why: "gone #{n}") }
-    resume("l#{n}")
+    "l#{n}"
   }
 }
 
@@ -655,7 +683,7 @@ handler Res(label: String): Name {
   release { _ = dbg("release #{self.label}") }
 }
 
-fn work(n: Int, xs: List[String]) -> Int uses { Name } {
+fn work(n: Int, xs: List[String]) -> Int uses { Name, Io } {
   if n == 3 { panic("stopped at #{n}") }
   with Res("c#{n}") {
     m = work(n + 1, [(use Name).name(), ..xs])
@@ -698,9 +726,9 @@ handler Inner: Name {
 }
 
 fn main() {
-  with First {
-    with Outer {
-      with Inner {
+  with First() {
+    with Outer() {
+      with Inner() {
         _ = dbg((use Name).name())
         panic("work failed")
       }
@@ -709,11 +737,12 @@ fn main() {
 }
 "##;
 
-    // A defect of a release replaces the interruption it runs for.
-    release_fails_interrupted: 101, "\"release first\"\ndefect: release failed\n", r##"
+    // A release defect becomes a note on the deadlock.
+    release_fails_during_deadlock: 101, "\"release first\"\ndefect: deadlock\nnote: the body waits in `take` of `q`\nnote: the release of handler Bad also failed: release failed\n", r##"
+import Std.Queue.{Queue, QueueClosed}
 effect Wait { suspend fn wait() -> Int }
 effect Name { fn name() -> String }
-handler Ignores: Wait { suspend fn wait(resume) { () } }
+handler Ignores: Wait { fn wait() { with q = Queue[Int](capacity: 1) { q.take() escape { QueueClosed -> panic("closed") } } } }
 handler First: Name {
   init { Self }
   fn name() { "first" }
@@ -725,17 +754,18 @@ handler Bad: Name {
   release { panic("release failed") }
 }
 fn main() {
-  with First, Ignores {
-    with Bad { _ = dbg((use Wait).wait()) }
+  with First(), Ignores {
+    with Bad() { _ = dbg((use Wait).wait()) }
   }
 }
 "##;
 
-    // A cleanup of a defect whose release is interrupted keeps the defect.
-    release_interrupted: 101, "\"release first\"\ndefect: work failed\n", r##"
+    // A deadlock during cleanup becomes a note on the original defect.
+    release_deadlocks: 101, "\"release first\"\ndefect: work failed\nnote: the release of handler Waits also failed: deadlock\nnote: the body waits in `take` of `q`\n", r##"
+import Std.Queue.{Queue, QueueClosed}
 effect Wait { suspend fn wait() -> Int }
 effect Name { fn name() -> String }
-handler Ignores: Wait { suspend fn wait(resume) { () } }
+handler Ignores: Wait { fn wait() { with q = Queue[Int](capacity: 1) { q.take() escape { QueueClosed -> panic("closed") } } } }
 handler First: Name {
   init { Self }
   fn name() { "first" }
@@ -747,8 +777,8 @@ handler Waits: Name {
   release { _ = dbg((use Wait).wait()) }
 }
 fn main() {
-  with Ignores, First {
-    with Waits { panic("work failed") }
+  with Ignores, First() {
+    with Waits() { panic("work failed") }
   }
 }
 "##;
@@ -761,7 +791,7 @@ handler Res: Name {
   release { _ = dbg("release") }
 }
 fn main() {
-  with Res { _ = dbg((use Name).name())
+  with Res() { _ = dbg((use Name).name())
   todo() }
 }
 "##;
@@ -774,7 +804,7 @@ handler Res: Name {
   release { _ = dbg("release") }
 }
 fn main() {
-  with Res {
+  with Res() {
     n = String.length((use Name).name())
     assert n == 3
     assert n == 4
@@ -790,7 +820,7 @@ handler Zero(names: List[String]): Num {
   release { _ = dbg("release") }
 }
 fn main() {
-  with Zero {
+  with Zero() {
     xs = ["kept", "alive"]
     n = 10 / (use Num).num()
     _ = dbg("#{n} #{xs}")
@@ -809,7 +839,7 @@ handler Seven: Num {
   release { _ = dbg("release") }
 }
 fn main() {
-  with Seven {
+  with Seven() {
     a = Array.from_list(["a", "b"])
     b = Array.set(a, (use Num).num(), "c")
     _ = dbg("#{a} #{b}")
@@ -827,7 +857,7 @@ handler Three: Num {
   release { _ = dbg("release") }
 }
 fn main() {
-  with Three {
+  with Three() {
     n = use Num
     # The function is not called again after the defect.
     a = Array.from_list(List.map(List.range(0, 6), |i| {
@@ -840,120 +870,33 @@ fn main() {
 }
 "##;
 
-    resume_twice: 101,
-        "\"release\"\ndefect: resume called twice in operation `get` of handler `Twice`\n", r##"
+    // A defect after a nested suspension still unwinds the caller.
+    defect_after_wait: 101, "\"release\"\ndefect: late\n", r##"
+import Std.Task.{Tasks}
 effect Get { suspend fn get() -> String }
-effect Name { fn name() -> String }
-handler Twice: Get {
-  suspend fn get(resume) {
-    resume("one")
-    resume("two")
-    _ = dbg("not reached")
-  }
-}
-handler Res: Name {
+handler Late: Get {
   init { Self }
-  fn name() { "res" }
+  fn get() {
+    with tasks = Tasks() {
+      h = tasks.start(|| "one")
+      _ = dbg(h.join())
+      _ = dbg(h.join())
+      panic("late")
+    }
+  }
   release { _ = dbg("release") }
 }
-fn main() {
-  with Res, Twice { _ = dbg("got #{(use Get).get()}") }
-}
-"##;
-
-    resume_twice_async: 101,
-        "defect: resume called twice in operation `get` of handler `Twice`\n", r##"
-effect Get { suspend fn get() -> String }
-effect Tick { suspend fn tick() -> () }
-effect Name { fn name() -> String }
-handler Ticks: Tick { suspend fn tick(resume) { resume(()) } }
-fn spin(n: Int) -> () uses { Tick } {
-  if n == 0 { () } else {
-    (use Tick).tick()
-    spin(n - 1)
-  }
-}
-handler Twice: Get {
-  suspend fn get(resume) {
-    spin(1200)
-    resume("one")
-    resume("two")
-  }
-}
-handler Res: Name {
-  init { Self }
-  fn name() { "res" }
-  release { _ = dbg("release") }
-}
-fn main() -> () uses { Async } {
-  with Ticks, Res, Twice {
-    s = (use Get).get()
-    _ = dbg("got #{s}")
-    spin(3000)
-    _ = dbg("not reached #{s}")
-  }
-}
-"##;
-
-    fails_after_resume: 101,
-        "defect: operation `late` of handler `FailsLate` failed after resume: Nope(why: \"late\")\n",
-        r##"
-error Nope(why: String) derive Show
-effect Late { suspend fn late() -> Int fails Nope }
-effect Name { fn name() -> String }
-handler FailsLate: Late {
-  suspend fn late(resume) {
-    resume(1)
-    _ = dbg("after resume")
-    fail Nope(why: "late")
-  }
-}
-handler Res: Name {
-  init { Self }
-  fn name() { "res" }
-  release { _ = dbg("release res") }
-}
-fn main() -> () uses { Async } {
-  with Res, FailsLate {
-    r = (use Late).late() escape { Nope(..) -> -1 }
-    _ = dbg("got #{r}")
-  }
-  _ = dbg("not reached")
-}
-"##;
-
-    fails_after_resume_in_place: 101,
-        "failed after resume: Nope\n", r##"
-error Nope
-effect Late { suspend fn late() -> Int fails Nope }
-effect Name { fn name() -> String }
-handler FailsLate: Late {
-  suspend fn late(resume) {
-    resume(1)
-    fail Nope
-  }
-}
-handler Res: Name {
-  init { Self }
-  fn name() { "res" }
-  release { _ = dbg("release res") }
-}
-fn main() {
-  with Res, FailsLate {
-    r = (use Late).late() escape { Nope -> -1 }
-    _ = dbg("got #{r}")
-  }
-  _ = dbg("not reached")
-}
+fn main() -> () uses { Async } { with Late() { _ = dbg((use Get).get()) } }
 "##;
 
     // Every frame of the recursion is saved, and runs again after each pause.
     deep_frames: 0, "\"release main\"\n", r##"
+import Std.Queue.{Queue, QueueClosed}
 effect Tick { suspend fn tick(n: Int) -> Int }
 effect Stop { suspend fn stop() -> Int }
 effect Name { fn name() -> String }
-handler Ticks: Tick { suspend fn tick(n, resume) { resume(n + 1) } }
-handler Ignores: Stop { suspend fn stop(resume) { () } }
+handler Ticks: Tick { fn tick(n) { n + 1 } }
+handler Ignores: Stop { fn stop() { with q = Queue[Int](capacity: 1) { q.take() escape { QueueClosed -> panic("closed") } } } }
 handler Res(label: String): Name {
   init(label: String) { Self(label:) }
   fn name() { self.label }
@@ -965,7 +908,7 @@ fn spin(n: Int) -> () uses { Tick } {
     spin(n - 1)
   }
 }
-fn down(n: Int, s: String) -> Int uses { Tick, Stop } {
+fn down(n: Int, s: String) -> Int uses { Tick, Stop, Io } {
   if n == 0 { spin(1500)
     1 } else {
     k = "#{n}"
@@ -979,18 +922,19 @@ fn main() -> () uses { Async } {
 }
 "##;
 
-    interrupted_deep: 130, "\"release r40\"\ninterrupted\n", r##"
+    interrupted_deep: 101, "\"release r40\"\ndefect: deadlock\nnote: the body waits in `take` of `q`\n", r##"
+import Std.Queue.{Queue, QueueClosed}
 effect Tick { suspend fn tick(n: Int) -> Int }
 effect Stop { suspend fn stop() -> Int }
 effect Name { fn name() -> String }
-handler Ticks: Tick { suspend fn tick(n, resume) { resume(n + 1) } }
-handler Ignores: Stop { suspend fn stop(resume) { () } }
+handler Ticks: Tick { fn tick(n) { n + 1 } }
+handler Ignores: Stop { fn stop() { with q = Queue[Int](capacity: 1) { q.take() escape { QueueClosed -> panic("closed") } } } }
 handler Res(label: String): Name {
   init(label: String) { Self(label:) }
   fn name() { self.label }
   release { _ = dbg("release #{self.label}") }
 }
-fn nest(n: Int) -> Int uses { Tick, Stop } {
+fn nest(n: Int) -> Int uses { Tick, Stop, Io } {
   if n == 0 { (use Stop).stop() } else {
     with Res("r#{n}") { nest(n - 1) + String.length((use Name).name()) }
   }
@@ -1005,13 +949,19 @@ impl Bad: Show {
 }
 effect Late { suspend fn late() -> Int fails Bad }
 handler Later: Late {
-  suspend fn late(resume) {
-    resume(1)
+  fn late() {
     fail Bad(n: 5)
   }
 }
 fn main() {
-  with Later { _ = dbg((use Late).late() escape { Bad(..) -> 0 }) }
+  with later = Later {
+    _ = later.late() escape {
+      Bad(n:) -> {
+        _ = dbg(Bad(n:))
+        0
+      }
+    }
+  }
 }
 "##;
 }
@@ -1027,7 +977,7 @@ fn many_saved_variables() -> String {
     format!(
         r##"
 effect Tick {{ suspend fn tick() -> () }}
-handler Ticks: Tick {{ suspend fn tick(resume) {{ resume(()) }} }}
+handler Ticks: Tick {{ fn tick() {{ () }} }}
 fn spin(n: Int) -> () uses {{ Tick }} {{
   if n == 0 {{ () }} else {{
     (use Tick).tick()
@@ -1061,10 +1011,11 @@ fn test_outcomes() {
         return;
     }
     let main = r##"
+import Std.Queue.{Queue, QueueClosed}
 error Bad(why: String) derive Show
 effect Name { fn name() -> String }
 effect Wait { suspend fn wait() -> Int }
-handler Ignores: Wait { suspend fn wait(resume) { () } }
+handler Ignores: Wait { fn wait() { with q = Queue[Int](capacity: 1) { q.take() escape { QueueClosed -> panic("closed") } } } }
 handler Res: Name {
   init { Self }
   fn name() { "res" }
@@ -1077,7 +1028,7 @@ fn passes() { assert 1 + 1 == 2 }
 
 @test
 fn fails_assert() {
-  with Res {
+  with Res() {
     n = String.length((use Name).name())
     assert n == 4
   }
@@ -1151,7 +1102,7 @@ fn passes_after_the_others() -> () fails Bad { () }
     let outcomes: Vec<_> = runs[0].0.iter().map(|(_, o)| o.clone()).collect();
     assert_eq!(outcomes.len(), 6);
     assert_eq!(outcomes[0], TestOutcome::Passed);
-    assert_eq!(outcomes[4], TestOutcome::Interrupted);
+    assert!(matches!(outcomes[4], TestOutcome::Defect(_)));
     assert_eq!(outcomes[5], TestOutcome::Passed);
     assert_eq!(runs[1], runs[0], "asm (optimize=true) and js differ");
     assert_eq!(runs[2], runs[0], "asm (optimize=false) and js differ");
@@ -1162,6 +1113,15 @@ fn passes_after_the_others() -> () fails Bad { () }
 /// The programs of `emela-codegen-c/tests/programs` within what target `asm` supports.
 const CORPUS: &[&str] = &[
     "array",
+    "array_captured_reads",
+    "array_compose",
+    "array_effects",
+    "array_generic_reads",
+    "array_loops_fills",
+    "array_loops_reads",
+    "array_loops_writes",
+    "array_repeat",
+    "bytes_get",
     "array_map_range",
     "array_map_range_defect",
     "array_set_defect",
@@ -1252,10 +1212,26 @@ fn corpus_program(name: &str) -> String {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../emela-codegen-c/tests/programs");
     let src = std::fs::read_to_string(dir.join(format!("{name}.emel"))).expect("read a program");
     // `asm` has no external functions: print with `dbg`.
+    // Exercise the same waits and interruptions on the scheduler's virtual clock.
+    let src = if name == "array_effects" {
+        src.replace("Clock, SystemClock", "Clock, TestClock")
+            .replace(
+                "import Std.Task",
+                "import Std.Task\nimport Std.Instant.{Instant}",
+            )
+            .replace(
+                "with SystemClock {",
+                "with State(Instant.from_unix_milliseconds(Int64.from_int(0))), TestClock {",
+            )
+    } else {
+        src
+    };
+    // The const probe must stay pure. dbg now requires Io.
+    let src = src.replace("  print(\"probe\")\n", "");
     src.replace("@external(js, \"console.log\")\n", "")
         .replace("@external(c, \"./print.c\", \"emela_test_print\")\n", "")
         .replace(
-            "fn print(s: String) -> () uses {}",
+            "pure fn print(s: String) -> ()",
             "fn print(s: String) -> () { _ = dbg(s) }",
         )
 }

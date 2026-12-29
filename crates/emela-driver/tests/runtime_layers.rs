@@ -400,7 +400,7 @@ effect Ask {
 }
 
 handler Fixed: Ask {
-  suspend fn next(resume) { resume(42) }
+  fn next() { 42 }
 }
 
 fn main() {
@@ -414,10 +414,10 @@ fn main() {
 }
 "#;
     let fiber_src = r#"
-import Std.Task.{Task}
+import Std.Task.{Tasks}
 
 fn main() -> () uses { Async } {
-  total = with s = Task.Group {
+  total = with s = Tasks() {
     a = s.start(|| 1)
     b = s.start(|| 2)
     a.join() + b.join()
@@ -492,6 +492,17 @@ fn main() {
             .unwrap_err()
             .contains("direct_suspend")
     );
+
+    let attempt = r#"
+import Std.Exit.{Exit}
+fn main() { _ = Exit.attempt(|| panic("caught")) }
+"#;
+    for err in [
+        build_and_run_asm("dir_attempt", attempt, asm_direct).unwrap_err(),
+        build_and_run_wasm("dir_attempt", attempt, wasm_direct).unwrap_err(),
+    ] {
+        assert!(err.contains("direct_suspend"), "{err}");
+    }
 
     // SchedulerPolicy::AsyncReactor accepts and runs Std.Task fibers on BOTH Asm and Wasm.
     let (afc, _, afe, _) =

@@ -105,11 +105,13 @@ pub(crate) fn runtime_name(op: Builtin) -> &'static str {
         Builtin::BytesToList => "$bytesToList",
         Builtin::BytesSize => "$bytesSize",
         Builtin::BytesGet => "$bytesGet",
+        Builtin::BytesGetOr => "$bytesGetOr",
         Builtin::BytesSlice => "$bytesSlice",
         Builtin::BytesConcat => "$bytesConcat",
         Builtin::BytesEncodeUtf8 => "$bytesEncodeUtf8",
         Builtin::BytesDecodeValidUtf8 => "$bytesDecodeValidUtf8",
         Builtin::ArrayFromList => "$arrayFromList",
+        Builtin::ArrayFill => "$arrayFill",
         Builtin::ArrayToList => "$arrayToList",
         Builtin::ArraySize => "$arraySize",
         Builtin::ArrayGet => "$arrayGet",
@@ -129,7 +131,8 @@ pub(crate) fn runtime_name(op: Builtin) -> &'static str {
         Builtin::ShowString => "$showString",
         Builtin::DebugPrint => "$debugPrint",
         Builtin::AssertFail => "$assertDefect",
-        Builtin::ShowNested => unreachable!("monomorphization replaces String.show_nested"),
+        Builtin::ShowNested => unreachable!("monomorphization replaces Rootstock.Repr.show_nested"),
+        Builtin::ArrayStoreUnchecked => unreachable!("only the low IR has an unchecked store"),
     }
 }
 
@@ -150,6 +153,7 @@ mod tests {
             Builtin::ArrayGetOr,
             Builtin::ArrayLoadUnchecked,
             Builtin::ArrayMapRange,
+            Builtin::BytesGetOr,
         ];
         let replaced = [Builtin::ShowNested];
         for &op in Builtin::ALL

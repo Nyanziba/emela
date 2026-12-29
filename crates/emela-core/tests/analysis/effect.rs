@@ -9,7 +9,8 @@ use crate::support;
 
 use emela_core::opt::analysis::effect::{self, EffectSummary};
 use emela_core::{
-    Arm, BinOp, CtorRef, EnumDef, Expr, Lit, Module, OpTy, Pat, TypeId, VariantDef, dump,
+    Arm, BinOp, CtorRef, EnumDef, Expr, FiberOp, KernelOp, Lit, Module, OpTy, Pat, TypeId,
+    VariantDef, dump,
 };
 use support::lower_files;
 
@@ -120,8 +121,7 @@ fn main() {
     assert!(effect::of_expr(&m, body).is_pure());
 }
 
-/// `dbg` writes to stderr. The builtin table calls it pure as a debugging exception; the summary
-/// treats the write as the observable effect it is.
+/// `dbg` writes to stderr, which the summary treats as the observable effect it is.
 #[test]
 fn dbg_is_an_effect_and_nothing_else() {
     let m = module(
@@ -193,7 +193,7 @@ effect Clock {
 }
 
 handler InstantClock: Clock {
-  suspend fn sleep(ms, resume) { resume(ms) }
+  fn sleep(ms) { ms }
 }
 
 fn nap() -> Int uses { Clock } {
@@ -481,7 +481,7 @@ fn an_external_call_is_conservative_but_cannot_fail() {
 fn a_lambda_allocation_is_pure_but_its_body_belongs_to_the_function() {
     let m = module(
         "\
-fn make() -> fn() -> Int fails {} uses {} {
+fn make() -> fn() -> Int fails {} uses { Io } {
   || dbg(1)
 }
 
@@ -595,7 +595,7 @@ fn a_trait_function_summary_joins_its_impls() {
     let m = module(
         "\
 trait Describe {
-  fn describe(self) -> Int {
+  fn describe(self) -> Int uses { Io } {
     0
   }
 }
@@ -716,6 +716,42 @@ fn main() {
         summary(&m, "Box2: Count.count").may_diverge,
         "the impl calls the trait function back"
     );
+}
+
+/// A kernel operation that calls a function may do what the function may do: `launch` calls its first
+/// argument, and `marks` its second, `make`. Only the scheduler has them, so they are hand-built.
+#[test]
+fn a_kernel_operation_may_do_what_the_function_it_calls_may_do() {
+    let m = module(
+        "\
+fn one() -> Int { 1 }
+fn fib(n: Int) -> Int {
+  if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
+}
+fn endless() -> Int { fib(5) }
+
+fn main() {
+  dbg(one() + endless())
+}
+",
+    );
+    let summaries = effect::of_module(&m);
+    let may_diverge = |op: KernelOp, called: &str| {
+        let called = Expr::Fn {
+            f: function(&m, called),
+            ty_args: vec![],
+        };
+        let args = match op {
+            KernelOp::Marks => vec![Expr::Lit(Lit::Unit), called],
+            _ => vec![called],
+        };
+        let op = FiberOp::Kernel(op);
+        effect::of_expr_in(&m, &Expr::Fiber { op, args }, &summaries).may_diverge
+    };
+    for op in [KernelOp::Launch, KernelOp::Marks] {
+        assert!(may_diverge(op, "endless"), "{op:?} calls `endless`");
+        assert!(!may_diverge(op, "one"), "{op:?} calls `one`");
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

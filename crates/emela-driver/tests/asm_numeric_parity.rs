@@ -99,7 +99,7 @@ fn corpus_program(name: &str) -> String {
     src.replace("@external(js, \"console.log\")\n", "")
         .replace("@external(c, \"./print.c\", \"emela_test_print\")\n", "")
         .replace(
-            "fn print(s: String) -> () uses {}",
+            "pure fn print(s: String) -> ()",
             "fn print(s: String) -> () { _ = dbg(s) }",
         )
 }

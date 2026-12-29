@@ -1,7 +1,8 @@
 //! Concurrency (spec chapter 11) through the `emela run` and `emela test` paths. Runs source
 //! through lowering, codegen-js and node, checking the behavior of the chapter 11 examples
 //! (spec 11.2, 11.3, 11.5, 11.7, 11.8). When cc starts, every program also runs on the native target
-//! (the runtime with its leak check) and must give the same result (spec chapter 16).
+//! (the runtime with its leak check), and when wasmtime starts on the WASM target, and must give the same
+//! result (spec chapter 16).
 //!
 //! Time advances with SystemClock's real timers. Wait times differ widely, and only the order of
 //! events is checked.
@@ -9,9 +10,11 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::wasm_common::have_wasmtime;
+
 use emela_driver::{
-    CoreC, CoreJs, Input, Lower, LowerTests, MemoryFiles, Output, RunOptions, RunOutput, Target,
-    TestOptions, TestOutcome, cc_command, run, test,
+    CoreC, CoreJs, CoreWasm, Input, Lower, LowerTests, MemoryFiles, Output, RunOptions, RunOutput,
+    Target, TestOptions, TestOutcome, cc_command, run, test,
 };
 
 /// A per-test output directory. Leftovers from earlier runs are removed.
@@ -35,10 +38,18 @@ fn c_backend() -> Option<CoreC> {
     }
     flags.push("-DEMELA_LEAK_CHECK".to_owned());
     let flags: Vec<&str> = flags.iter().map(String::as_str).collect();
-    Some(CoreC::with_cc(cc, &flags))
+    Some(crate::c_common::with_cached_runtime(&cc, &flags))
 }
 
-/// Runs main with `emela run` on JS, and on C when cc starts (the results must agree). Returns
+/// The program that runs the output of `target`.
+fn host_program(target: Target) -> PathBuf {
+    match target {
+        Target::Wasm => emela_driver::wasmtime_program(),
+        Target::Js | Target::Native | Target::Asm => emela_driver::js_host_program(),
+    }
+}
+
+/// Runs main with `emela run` on JS, on C when cc starts and on WASM when wasmtime starts (the results must agree). Returns
 /// (exit code, stdout, stderr).
 fn run_main(name: &str, main: &str) -> (i32, String, String) {
     let js = run_main_on(name, main, Target::Js);
@@ -50,6 +61,10 @@ fn run_main(name: &str, main: &str) -> (i32, String, String) {
         }
         assert_eq!(js, c, "JS and C differ");
     }
+    if have_wasmtime() {
+        let wasm = run_main_on(name, main, Target::Wasm);
+        assert_eq!(js, wasm, "JS and WASM differ");
+    }
     js
 }
 
@@ -59,7 +74,7 @@ fn run_main_on(name: &str, main: &str, target: Target) -> (i32, String, String) 
     let input = Input::resolve(&fs, Path::new("app")).unwrap();
     let options = RunOptions {
         out_dir: out_dir(&format!("{name}-{target}")),
-        js_host: emela_driver::js_host_program(),
+        js_host: host_program(target),
         args: Vec::new(),
         output: Output::Capture,
     };
@@ -74,7 +89,18 @@ fn run_main_on(name: &str, main: &str, target: Target) -> (i32, String, String) 
             &options,
             |_, _| {},
         ),
-        Target::Wasm | Target::Asm => unreachable!("the task tests run js and c"),
+        Target::Wasm => {
+            let mut backend = CoreWasm::default();
+            run(
+                &fs,
+                &input,
+                &mut frontend,
+                &mut backend,
+                &options,
+                |_, _| {},
+            )
+        }
+        Target::Asm => unreachable!("the task tests run js, c, and wasm"),
     };
     let _ = std::fs::remove_dir_all(&options.out_dir);
     // The programs may still write `use E` as an expression (W4401, deprecated).
@@ -90,6 +116,7 @@ fn run_main_on(name: &str, main: &str, target: Target) -> (i32, String, String) 
         code,
         stdout,
         stderr,
+        ..
     } = output.unwrap();
     (
         code,
@@ -98,8 +125,8 @@ fn run_main_on(name: &str, main: &str, target: Target) -> (i32, String, String) 
     )
 }
 
-/// Runs with `emela test` on JS, and on C when cc starts (the results must agree). Returns
-/// (name, outcome) per test.
+/// Runs with `emela test` on JS, on C when cc starts and on WASM when wasmtime starts (the results
+/// must agree). Returns (name, outcome) per test.
 fn run_tests(name: &str, main: &str) -> Vec<(String, TestOutcome)> {
     let js = run_tests_on(name, main, Target::Js);
     if c_backend().is_some() {
@@ -110,6 +137,10 @@ fn run_tests(name: &str, main: &str) -> Vec<(String, TestOutcome)> {
         }
         assert_eq!(js, c, "JS and C differ");
     }
+    if have_wasmtime() {
+        let wasm = run_tests_on(name, main, Target::Wasm);
+        assert_eq!(js, wasm, "JS and WASM differ");
+    }
     js
 }
 
@@ -119,7 +150,7 @@ fn run_tests_on(name: &str, main: &str, target: Target) -> Vec<(String, TestOutc
     let input = Input::resolve(&fs, Path::new("app")).unwrap();
     let options = TestOptions {
         out_dir: out_dir(&format!("{name}-{target}")),
-        js_host: emela_driver::js_host_program(),
+        js_host: host_program(target),
         filter: None,
         output: Output::Capture,
         reporter: emela_driver::Reporter::Plain,
@@ -146,7 +177,16 @@ fn run_tests_on(name: &str, main: &str, target: Target) -> Vec<(String, TestOutc
             |_| {},
             &mut out,
         ),
-        Target::Wasm | Target::Asm => unreachable!("the task tests run js and c"),
+        Target::Wasm => test(
+            &fs,
+            &input,
+            &mut frontend,
+            &mut CoreWasm::default(),
+            &options,
+            |_| {},
+            &mut out,
+        ),
+        Target::Asm => unreachable!("the task tests run js, c, and wasm"),
     };
     let _ = std::fs::remove_dir_all(&options.out_dir);
     // The programs still write `use E` as an expression (W4401, deprecated).
@@ -170,10 +210,10 @@ fn run_tests_on(name: &str, main: &str, target: Target) -> Vec<(String, TestOutc
 /// `n * 10`. `Res` is a handler that prints on init and release.
 const PRELUDE: &str = r##"import Std.Console.{Console, SystemConsole}
 import Std.Clock.{Clock, SystemClock}
-import Std.Task.{Task, TaskGroup}
+import Std.Task.{Task, Tasks}
 import Std.Exit.{Exit, Success, Failure}
 import Std.Cause.{Cause, CauseKind, Fail, Die}
-import Std.Deferred.{Deferred}
+import Std.Queue.{Queue, QueueClosed}
 
 error Boom
 
@@ -208,6 +248,18 @@ fn fetch(n: Int, ms: Int) -> Int uses { Clock, Console } {
   n * 10
 }
 
+## `first` ends before `last` with the same `turn`.
+fn first(turn: use Queue[()], n: Int) -> Int uses { Clock, Console } {
+  r = fetch(n, 1)
+  turn.try_offer(())
+  r
+}
+
+fn last(turn: use Queue[()], n: Int) -> Int uses { Clock, Console } {
+  turn.take() escape { QueueClosed -> () }
+  fetch(n, 1)
+}
+
 fn boom() -> Int fails Boom { fail Boom }
 
 fn kind_name(k: CauseKind) -> String {
@@ -238,9 +290,9 @@ fn children_run_concurrently_and_are_joined() {
             r##"
 fn main() {
   with SystemConsole, SystemClock {
-    total = with s = Task.Group {
-      a = s.start(|| fetch(1, 60))
-      b = s.start(|| fetch(2, 10))
+    total = with turn = Queue(capacity: 1), s = Tasks() {
+      a = s.start(|| last(turn, 1))
+      b = s.start(|| first(turn, 2))
       a.join() + b.join()
     }
     say("total #{total}")
@@ -265,16 +317,29 @@ fn combinators() {
             r##"
 fn main() {
   with SystemConsole, SystemClock {
-    xs = Task.all([|| fetch(1, 60), || fetch(2, 10)])
+    xs = with turn = Queue(capacity: 1) {
+      Task.all([|| last(turn, 1), || first(turn, 2)])
+    }
     say("all #{xs}")
-    w = Task.race([|| fetch(3, 200), || fetch(4, 10)])
+    w = Task.race([|| fetch(3, 60000), || fetch(4, 10)])
     say("race #{w}")
     (p, q) = Task.both(|| fetch(5, 10), || "x")
     say("both #{p} #{q}")
-    ys = Task.map([1, 2, 3], |i| fetch(i, 100 - i * 40))
+    # Each waits for the one after it.
+    ys = with two = Queue(capacity: 1), three = Queue(capacity: 1) {
+      Task.map([1, 2, 3], |i| i match {
+        1 -> last(two, 1)
+        2 -> {
+          r = last(three, 2)
+          two.try_offer(())
+          r
+        }
+        _ -> first(three, 3)
+      })
+    }
     say("map #{ys}")
-    t = Task.timeout(200, || fetch(6, 10))
-    u = Task.timeout(10, || fetch(7, 1000))
+    t = Task.timeout(60000, || fetch(6, 10))
+    u = Task.timeout(10, || fetch(7, 60000))
     say("timeout #{t} #{u}")
     r = Task.race([|| boom(), || fetch(8, 1000)]) escape { Boom -> -1 }
     say("race failed #{r}")
@@ -306,7 +371,7 @@ fn tasks_get_the_handlers_outside_their_group() {
             r##"
 fn main() {
   with SystemConsole, Outer {
-    with tasks = Task.Group {
+    with tasks = Tasks() {
       outside = || say((use Name).name())
       with Inner {
         a = tasks.start(outside)
@@ -331,7 +396,7 @@ fn main() {
 fn items_are_initialized_after_the_items_they_depend_on() {
     // `[effect.with]`, `[dyn.with]` (issue #1157): an item is initialized after the item of the
     // same with that meets its requirement, also when the type arguments of the provider are
-    // inferred (`Holds(v: 41)`, and `Task.Group` with the sets of its tasks, wider than what
+    // inferred (`Holds(v: 41)`, and `Tasks` with the sets of its tasks, wider than what
     // `GroupStarter` requires), and after a named item whose capability is in the
     // type arguments of `Task.Background`, so that the background tasks end before that item is
     // released.
@@ -365,7 +430,7 @@ effect Starter {
 
 handler GroupStarter: Starter {
   fn kick() {
-    tasks <- TaskGroup
+    tasks <- Tasks
     _ = tasks.start(|| say("kicked"))
     ()
   }
@@ -402,14 +467,14 @@ fn main() {
       r <- Reader
       say("read #{r.read()}")
     }
-    with GroupStarter, Task.Group {
+    with GroupStarter, Tasks() {
       s <- Starter
       s.kick()
-      tasks <- TaskGroup
+      tasks <- Tasks
       _ = tasks.start(|| (use Clock).sleep(1))
       (use Clock).sleep(10)
     }
-    with h = UsesDb, bg = Task.Background(on_failure: report), RealDb {
+    with h = UsesDb(), bg = Task.Background(on_failure: report), RealDb() {
       bg.start(|| {
         (use Clock).sleep(10)
         say("task reads #{h.get()}")
@@ -432,31 +497,32 @@ fn main() {
 }
 
 #[test]
-fn tasks_start_siblings_into_their_own_group() {
-    // `[task.group]`: a task can start siblings into its group, and the group waits for them too.
-    // With nested groups, a task of the inner group starts into the inner group, and the
-    // capability of the outer group starts into the outer group. An error from a task started by a
-    // task of the inner group reaches the inner group.
+fn tasks_open_groups_of_their_own() {
+    // `[task.group]`: a task that needs more tasks opens a group of its own, and one of an inner
+    // group starts tasks of the outer one. An error of a task reaches the group it was started in,
+    // and through the task that opened it the group around.
     let (code, out, err) = run_main(
-        "siblings",
+        "own_groups",
         &source(
             r##"
 fn main() {
   with SystemConsole, SystemClock {
-    with tasks = Task.Group {
+    with tasks = Tasks() {
       a = tasks.start(|| {
-        b = tasks.start(|| fetch(2, 10))
-        say("child")
-        b.join()
+        with own = Tasks() {
+          b = own.start(|| fetch(2, 10))
+          say("child")
+          b.join()
+        }
       })
       say("joined #{a.join()}")
     }
-    r = with outer = Task.Group {
-      late = outer.start(|| fetch(9, 50))
-      inner = with tasks = Task.Group {
+    r = with turn = Queue(capacity: 1), outer = Tasks() {
+      late = outer.start(|| last(turn, 9))
+      inner = with tasks = Tasks() {
         tasks.start(|| {
-          h = tasks.start(|| boom())
-          h.join()
+          outer.start(|| first(turn, 3))
+          with own = Tasks() { own.start(|| boom()).join() }
         })
         (use Clock).sleep(1000)
         0
@@ -474,7 +540,7 @@ fn main() {
         (code, out.as_str(), err.as_str()),
         (
             0,
-            "child\nfetched 2\njoined 20\ninner -1\nfetched 9\nouter 90\n",
+            "child\nfetched 2\njoined 20\ninner -1\nfetched 3\nfetched 9\nouter 90\n",
             ""
         )
     );
@@ -491,8 +557,8 @@ fn a_failing_task_interrupts_its_siblings() {
             r##"
 fn main() {
   with SystemConsole, SystemClock {
-    r = with tasks = Task.Group {
-      tasks.start(|| with Res { (use Clock).sleep(1000) })
+    r = with tasks = Tasks() {
+      tasks.start(|| with Res() { (use Clock).sleep(1000) })
       tasks.start(|| {
         (use Clock).sleep(10)
         boom()
@@ -502,8 +568,8 @@ fn main() {
       1
     } escape { Boom -> -1 }
     say("group #{r}")
-    v = with tasks = Task.Group {
-      tasks.start(|| with Res { (use Clock).sleep(1000) })
+    v = with tasks = Tasks() {
+      tasks.start(|| with Res() { (use Clock).sleep(1000) })
       (use Clock).sleep(10)
       2
     }
@@ -533,13 +599,13 @@ fn later_failures_are_notes() {
             r##"
 fn main() {
   with SystemConsole, SystemClock {
-    with tasks = Task.Group {
+    with tasks = Tasks() {
       tasks.start(|| {
         (use Clock).sleep(10)
         panic("first")
       })
       tasks.start(|| {
-        with Res {
+        with Res() {
           (use Clock).sleep(1000)
         }
       })
@@ -575,16 +641,16 @@ fn main() {
     say(show(Exit.attempt(|| boom())))
     say(show(Exit.attempt(|| panic("bad"))))
     say(show(Exit.attempt(|| fetch(1, 1))))
-    with tasks = Task.Group {
-      with stop = Task.Group {
-        stop.start(|| with Res { (use Clock).sleep(1000) })
+    with tasks = Tasks() {
+      with stop = Tasks() {
+        stop.start(|| with Res() { (use Clock).sleep(1000) })
         (use Clock).sleep(10)
       }
       say("stopped")
       ok = tasks.start(|| 7)
       say("join #{show(Exit.attempt(|| ok.join()))}")
     }
-    r = with tasks = Task.Group {
+    r = with tasks = Tasks() {
       Exit.attempt(|| boom()) match {
         Success(v) -> v
         Failure(c) -> Cause.raise(c)
@@ -608,26 +674,26 @@ fn main() {
 }
 
 #[test]
-fn deferred() {
-    // `[task.deferred]`: a Deferred can be completed once, resuming every waiter. poll does not
-    // wait.
+fn queue_try_take() {
+    // `[task.queue]`: `try_take` does not wait, and each value goes to one waiter, in order.
     let (code, out, err) = run_main(
-        "deferred",
+        "queue-try-take",
         &source(
             r##"
 fn main() {
   with SystemConsole, SystemClock {
-    with d = Deferred {
-      with tasks = Task.Group {
-        a = tasks.start(|| d.await() + 1)
-        b = tasks.start(|| d.await() + 2)
+    with d = Queue(capacity: 1) {
+      with tasks = Tasks() {
+        a = tasks.start(|| (d.take() escape { QueueClosed -> panic("closed") }) + 1)
+        b = tasks.start(|| (d.take() escape { QueueClosed -> panic("closed") }) + 2)
         tasks.start(|| {
           (use Clock).sleep(10)
-          d.complete(40)
+          d.try_offer(40)
+          d.try_offer(50)
         })
-        say("poll #{d.poll()}")
+        say("try_take #{d.try_take()}")
         say("joined #{a.join()} #{b.join()}")
-        say("again #{d.complete(1)} #{d.poll()}")
+        say("again #{d.try_offer(1)} #{d.try_offer(2)} #{d.try_take()}")
       }
     }
   }
@@ -637,7 +703,11 @@ fn main() {
     );
     assert_eq!(
         (code, out.as_str(), err.as_str()),
-        (0, "poll None\njoined 41 42\nagain False Some(40)\n", "")
+        (
+            0,
+            "try_take None\njoined 41 52\nagain True False Some(1)\n",
+            ""
+        )
     );
 }
 
@@ -661,13 +731,13 @@ fn joins() {
 @test
 fn races() {
   with SystemConsole, SystemClock {
-    assert Task.race([|| fetch(1, 200), || fetch(2, 10)]) == 20
+    assert Task.race([|| fetch(1, 60000), || fetch(2, 10)]) == 20
   }
 }
 
 @test
 fn child_error() {
-  with tasks = Task.Group {
+  with tasks = Tasks() {
     h = tasks.start(|| boom())
     h.join()
   }
@@ -675,7 +745,7 @@ fn child_error() {
 
 @test
 fn child_defect() {
-  with tasks = Task.Group {
+  with tasks = Tasks() {
     h = tasks.start(|| panic("child"))
     h.join()
   }
@@ -725,7 +795,7 @@ fn wakes_in_time_order() {
   ((_, lines), end) = State.run(zero(), || {
     State.run([], || {
       with TestConsole, TestClock {
-        with tasks = Task.Group {
+        with tasks = Tasks() {
           tasks.start(|| {
             (use Clock).sleep(30)
             at("a")
@@ -811,5 +881,60 @@ fn race_takes_the_earliest() {
         started.elapsed().as_secs() < 30,
         "took {:?}",
         started.elapsed()
+    );
+}
+
+#[test]
+fn exhaustion_fails_the_test() {
+    // The proposal `exhaustion`: a group whose tasks all wait for each
+    // other fails the test with a defect, and the next test still runs. Virtual time passes before
+    // the wait for a sleeper counts as an exhaustion.
+    let outcomes = run_tests(
+        "exhaustion",
+        r##"
+import Std.Clock.{Clock, TestClock}
+import Std.Instant.{Instant}
+import Std.Queue.{Queue}
+import Std.State.{State}
+import Std.Task.{Task, Tasks}
+
+@test
+fn deadlock() {
+  with a = Queue[Int](1), group = Tasks() {
+    group.start(|| a.take()).join()
+  }
+}
+
+@test
+fn sleeps() {
+  (n, _) = State.run(Instant.from_unix_milliseconds(Int64.from_int(0)), || {
+    with TestClock {
+      with a = Queue[Int](1), group = Tasks() {
+        group.start(|| {
+          clock <- Clock
+          clock.sleep(1000)
+          a.offer(1)
+        })
+        a.take()
+      }
+    }
+  })
+  assert n == 1
+}
+"##,
+    );
+    assert_eq!(
+        outcomes,
+        [
+            (
+                "deadlock".to_owned(),
+                TestOutcome::Defect(
+                    "deadlock\nnote: the body waits in `join`\n\
+                     note: a task waits in `take` of `a`"
+                        .into()
+                )
+            ),
+            ("sleeps".to_owned(), TestOutcome::Passed),
+        ]
     );
 }

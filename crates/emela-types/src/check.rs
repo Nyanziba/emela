@@ -26,10 +26,12 @@ use crate::diagnostic::EffectContext;
 mod const_cycle;
 pub(crate) mod entry_main;
 pub(crate) mod export;
+mod host_use;
 pub(crate) mod program_types;
 mod public_absence;
 mod scc;
 mod unused_type_params;
+mod waiting_handlers;
 
 /// Names the definitions whose R must be empty (`main` in spec 8.3, test functions in spec
 /// 13.3). The driver decides which is the entry's `main` and which are test functions.
@@ -89,6 +91,7 @@ pub fn check_program_with(program: &Program, options: &CheckOptions) -> ProgramT
     let mut sigs = Signatures::collect_with_builtins(program, &ty_table, &builtins, &mut diags);
     let traits = crate::decl::traits::collect(program, &ty_table, &mut sigs, &mut diags);
     crate::check::const_cycle::check(program, &mut diags);
+    host_use::check(program, &mut diags);
 
     let mut types = ProgramTypes {
         ty_table,
@@ -110,6 +113,7 @@ pub fn check_program_with(program: &Program, options: &CheckOptions) -> ProgramT
         members: ArenaMap::default(),
         methods: ArenaMap::default(),
         handler_uses: ArenaMap::default(),
+        waiting_parts: Default::default(),
         handler_fails: ArenaMap::default(),
         with_handlers: ArenaMap::default(),
         layers: ArenaMap::default(),
@@ -127,6 +131,8 @@ pub fn check_program_with(program: &Program, options: &CheckOptions) -> ProgramT
         diags,
     };
 
+    let mut waiting_parts = Vec::new();
+    let mut non_suspending_bodies = Vec::new();
     for group in groups(program, &sigs) {
         let mut infer = BodyInfer::new(
             program,
@@ -223,8 +229,18 @@ pub fn check_program_with(program: &Program, options: &CheckOptions) -> ProgramT
         types.layer_members.extend(body.layer_members);
         types.layer_cap_args.extend(body.layer_cap_args);
         types.diags.extend(body.diags);
+        waiting_parts.extend(body.waiting_parts);
+        non_suspending_bodies.extend(body.non_suspending_bodies);
     }
 
+    types.waiting_parts = waiting_handlers::check(
+        program,
+        &sigs,
+        &types.with_handlers,
+        &waiting_parts,
+        non_suspending_bodies,
+        &mut types.diags,
+    );
     crate::check::export::check(
         program,
         &types.ty_table,

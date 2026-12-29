@@ -337,6 +337,7 @@ impl<'a> Copier<'a> {
 /// A function like `f` without arenas, parameters or body.
 pub(crate) fn empty_like(f: &Function) -> Function {
     let mut out = Function::new(&f.name);
+    out.origin = f.origin.clone();
     out.exported = f.exported;
     out.borrowed = f.borrowed.clone();
     out.ret = f.ret;
@@ -349,7 +350,8 @@ pub(crate) fn empty_like(f: &Function) -> Function {
     // The drop kinds are keyed by statement IDs, so `compact` clears them (it numbers the
     // statements again); a copy that keeps the IDs keeps the classification.
     out.drop_kinds = f.drop_kinds.clone();
-    // The reuse map is keyed by statement and variable IDs too.
+    // The maps of `opt::reuse` are keyed by statement and variable IDs too.
+    out.unpacks = f.unpacks.clone();
     out.reuse = f.reuse.clone();
     // The local-base markers are keyed by variable IDs: a copy that keeps the numbering keeps
     // them, like the maps above. `compact` renumbers the variables and remaps them instead.
@@ -364,6 +366,7 @@ pub(crate) fn compact(f: &Function) -> Function {
     // The statements get new IDs, so the classification and the reuse map keyed by the old ones no
     // longer apply.
     out.drop_kinds.clear();
+    out.unpacks.clear();
     out.reuse.clear();
     let mut c = Copier::new(f);
     out.params = f.params.iter().map(|&p| c.fresh(&mut out, p)).collect();

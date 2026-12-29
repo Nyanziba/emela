@@ -62,7 +62,7 @@
 //!    [`crate::ir::TypeTable::subst`] alone. Trait calls are still dispatch entries, so a trait
 //!    function and a derived impl are rejected too.
 //! 2. **After monomorphisation**, on the module [`crate::mono`] produced
-//!    ([`crate::opt::delta_after_monomorphization`], called by lowering). Every function is
+//!    ([`crate::opt::after_monomorphization`], called by lowering). Every function is
 //!    concrete: ordinary type parameters are zero, set type parameters are empty, and dispatch
 //!    has been resolved to the impl function. The same [`is_candidate`] checks therefore accept a
 //!    small effect-polymorphic wrapper such as `fn apply(f, x) { f(x) }`, whose call is what a
@@ -129,8 +129,8 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::ir::{
-    Arm, Assert, AssertCond, Callee, Expr, FnId, Lit, Local, Module, Pat, Release, StrPart, TypeId,
-    WithBind,
+    Arm, Assert, AssertCond, Callee, Expr, FiberOp, FnId, KernelOp, Lit, Local, Module, Pat,
+    Release, StrPart, TypeId, WithBind,
 };
 use crate::opt::{CoreFns, RuleStats};
 
@@ -646,7 +646,12 @@ fn copy_expr(
             body: Box::new(copy_expr(m, body, args, map, candidates, budget)?),
         },
         Expr::Fiber { op, args: fs } => Expr::Fiber {
-            op: *op,
+            op: match *op {
+                FiberOp::Kernel(KernelOp::Recast { ty }) => FiberOp::Kernel(KernelOp::Recast {
+                    ty: copy_ty(m, ty, args),
+                }),
+                op => op,
+            },
             args: copy_exprs(m, fs, args, map, candidates, budget)?,
         },
     };

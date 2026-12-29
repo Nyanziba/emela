@@ -14,12 +14,10 @@
 //!
 //! The target supports the WASI hosts the bundled `Std` handlers use (Console, Env, Random,
 //! Clock.now and Clock.sleep), and suspending functions are compiled as state machines with heap
-//! frames (`emit::suspend`) and a FIFO continuation scheduler (`emit::runtime::fiber::sched`). A sleep
-//! starts `wasi:clocks/monotonic-clock.wait-for` as an asynchronous subtask and the scheduler waits
-//! on its waitable set only when it has no continuation left (`emit::runtime::fiber::async_bridge`);
-//! TestClock uses the same suspension without a host timer. Tasks, groups, the fiber operations
-//! and `Deferred` run on the same scheduler (`emit::runtime::fiber`), and `Exit.attempt` and
-//! `Std.Cause` run on the current fiber (`emit::runtime::fiber::attempt`). External functions outside the
+//! frames (`emit::suspend`). The scheduler is written in Emela (`Rootstock.Scheduler`); what it needs
+//! of the target is in `emit::runtime::kernel`, and the launch and the waits for the host in
+//! `emit::runtime::launch`. A sleep starts `wasi:clocks/monotonic-clock.wait-for` as an asynchronous
+//! subtask, and the launch waits on its waitable set only when no code can go on. External functions outside the
 //! bundled `Std` hosts are the unsupported part of the target (spec `[target.wasm.external]`); a
 //! stalling run is unwound as interrupted (spec 14.5). The Unicode tables for grapheme clusters
 //! (UAX #29, Unicode 17.0.0) are part of the runtime.
@@ -95,20 +93,20 @@ pub struct WasmOptions {
     /// `Any`, and an array element. A variable live across a suspension is saved as one frame slot
     /// per scalar leaf, and the restore path reads the leaves back in order.
     ///
-    /// Two results stay boxed: a suspending function's or operation's result of more than one leaf
-    /// (the runtime's resume channel carries one word), and a function value passed to a fiber
-    /// operation together with its parameters and result (the fiber thunk carries one word). The
-    /// entry thunk, exports, externals, constants and error shows keep the boxed form, so a type
-    /// used in one of those places stays boxed everywhere.
+    /// Two results stay boxed: a result of more than one leaf of a suspending function or
+    /// operation, or of a call that may suspend (the runtime's resume channel carries one word),
+    /// and a function value passed to a fiber operation together with its parameters and result
+    /// (the runtime carries one word). The entry thunk, exports, externals, constants and error
+    /// shows keep the boxed form, so a type used in one of those places stays boxed everywhere.
     pub values: bool,
     /// E2 step 2: store an array element that is an all-scalar record or tuple inline (one
     /// 8-byte slot per scalar leaf) instead of a reference to a separately allocated box.
     ///
     /// Off by default. It changes the array descriptor's element stride and the array runtime,
     /// but not the IR: an element is still represented as a reference. Construction (`from_list`,
-    /// `map_range`), `Array.set`, `slice`, `concat` and `copy` copy the element's slots and never
-    /// allocate one box per element. Elements that contain a reference are rejected (there is no
-    /// per-field drop map).
+    /// `fill`, `map_range`), `Array.set`, `slice`, `concat` and `copy` copy the element's slots and
+    /// never allocate one box per element. Elements that contain a reference are rejected (there is
+    /// no per-field drop map).
     ///
     /// With `values` also on, `ArrayGetOr` and `ArrayLoadUnchecked` whose destination is held by
     /// value read the element directly: the bounds test is the same as the boxed lowering's (none
@@ -284,6 +282,10 @@ pub fn compile_with_wasm_options(
     if let Err(errors) = emela_core::verify_monomorphic(&mono) {
         return Err(internal("monomorphisation", errors));
     }
+    let mut scheduler: Vec<emela_lir::FnId> = (mono.scheduler.iter())
+        .flat_map(emela_core::Scheduler::functions)
+        .map(|id| emela_lir::FnId::from_raw(la_arena::RawIdx::from(u32::from(id.into_raw()))))
+        .collect();
     let mut lir = emela_lir::from_core(mono).map_err(|errors| internal("from_core", errors))?;
     // Reachability is target-independent (emela-lir), computed on the Flow IR here for the
     // diagnostics: the `suspend fn` check reports a construct the target cannot emit before the
@@ -312,17 +314,20 @@ pub fn compile_with_wasm_options(
     // remove the functions no reachable code can name and replace the entry roots with their new
     // indices. The emitter walks the pruned module.
     if lir_options.rules.prune || options.runtime.demand.prune_unreachable_fns {
-        let roots = entry.roots();
+        let mut roots = entry.roots();
+        let own = roots.len();
+        roots.extend(&scheduler);
         let reach = emela_lir::analysis::reach::Reachability::walk(&lir, &roots);
         let pruned = emela_lir::analysis::reach::prune_functions(&mut lir, &roots, &reach);
-        entry.set_roots(&pruned.roots);
+        entry.set_roots(&pruned.roots[..own]);
+        scheduler = pruned.roots[own..].to_vec();
         if cfg!(debug_assertions)
             && let Err(errors) = emela_lir::verify(&lir)
         {
             return Err(internal("the Heap IR verifier", errors));
         }
     }
-    emit::emit(&lir, &entry, options)
+    emit::emit(&lir, &entry, &scheduler, options)
 }
 
 fn internal<E: std::fmt::Display>(stage: &str, errors: Vec<E>) -> Vec<WasmError> {

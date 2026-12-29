@@ -105,6 +105,7 @@ fn run_source(
             code,
             stdout,
             stderr,
+            ..
         }) if !analysis.has_errors() => Ok((
             code,
             String::from_utf8_lossy(&stdout).replace("\r\n", "\n"),
@@ -1827,7 +1828,7 @@ effect Ask {
 }
 
 handler AskConst: Ask {
-  suspend fn ask(resume) { resume(41) }
+  fn ask() { 41 }
 }
 
 fn ask_plus_one() -> Int uses { Ask } {
@@ -1871,12 +1872,12 @@ handler ScopedLog(name: String): Log {
 }
 
 handler Stepper: Step {
-  suspend fn step(n, resume) {
+  fn step(n) {
     st = use State[Int]
     st.update(|x| x + n)
     log_st = use State[String]
     log_st.update(|s| "#{s}#{n},")
-    resume(st.get())
+    st.get()
   }
 }
 
@@ -1922,7 +1923,7 @@ handler GuardH: Guard {
 }
 
 fn main() {
-  with GuardH {
+  with GuardH() {
     _ = dbg((use Guard).ping())
     _ = dbg(Bytes.hex("not-hex"))
   }
@@ -2200,6 +2201,94 @@ error RetryLater
 
 fn main() -> Int fails RetryLater {
   fail RetryLater
+}
+"#,
+        &[],
+    );
+}
+
+#[test]
+fn parity_nested_if_conv_recur_loop_fallthrough() {
+    // Regression test for AArch64 `emit_seq` + `fallthrough_loop_lbl`: when a
+    // branching array loop contains nested `if`s whose inner `else` sequences
+    // end in `Term::Unreachable` after an `emit_if_conv_recur` (as in
+    // `process_batch` after inlining `eval_tx`), the inner `IfConvRecur` must
+    // branch explicitly to the loop check instead of falling into the trailing
+    // `Term::Unreachable` (`exit(101)`) block.
+    assert_parity(
+        "nested_if_conv_recur_loop_fallthrough",
+        r#"
+import Std.Array.{Array}
+
+enum TxOutcome {
+  Committed(Int, Int)
+  Rejected(Int)
+}
+
+fn eval_tx(balance: Int, amount: Int, risk_tier: Int) -> TxOutcome {
+  if amount <= 0 {
+    Rejected(1)
+  } else {
+    fee = if risk_tier == 0 {
+      amount / 100
+    } else if risk_tier == 1 {
+      (amount * 2) / 100 + 5
+    } else {
+      (amount * 3) / 100 + 15
+    }
+    total = amount + fee
+    if total > balance {
+      Rejected(2)
+    } else if total > 50000 {
+      Rejected(3)
+    } else {
+      Committed(balance - total, fee)
+    }
+  }
+}
+
+fn process_batch(
+  balances: Array[Int],
+  from_ids: Array[Int],
+  amounts: Array[Int],
+  tiers: Array[Int],
+  n_tx: Int,
+) -> Int {
+  loop go(i: 0, ok_cnt: 0, rej_cnt: 0, fee_sum: 0, audit: 0) {
+    if i < n_tx {
+      acct = Array.get(from_ids, i).or(0)
+      bal = Array.get(balances, acct).or(0)
+      amt = Array.get(amounts, i).or(0)
+      tier = Array.get(tiers, i).or(0)
+      eval_tx(bal, amt, tier) match {
+        Committed(rem, fee) -> go(
+          i + 1,
+          ok_cnt + 1,
+          rej_cnt,
+          fee_sum + fee,
+          Int.bit_xor(audit * 33 + rem, fee),
+        )
+        Rejected(code) -> go(
+          i + 1,
+          ok_cnt,
+          rej_cnt + 1,
+          fee_sum,
+          Int.bit_xor(audit * 31 + code, i),
+        )
+      }
+    } else {
+      ok_cnt * 1000003 + rej_cnt * 9176 + fee_sum + audit
+    }
+  }
+}
+
+fn main() {
+  # Cover every branch: amount <= 0, tier 0/1/2, total > balance, total > 50000, Committed.
+  balances = Array.from_list([1000, 60000, 20000, 80000])
+  from_ids = Array.from_list([0, 0, 1, 1, 2, 2, 3, 3])
+  amounts  = Array.from_list([0, -5, 500, 55000, 25000, 1000, 5000, 52000])
+  tiers    = Array.from_list([0, 2, 0, 2, 1, 2, 1, 2])
+  _ = dbg(process_batch(balances, from_ids, amounts, tiers, 8))
 }
 "#,
         &[],

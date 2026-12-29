@@ -10,14 +10,18 @@
 //! clause into the tree of a uses clause, which the printer writes in its canonical form, and the
 //! old anonymous function is printed in the new form (`[fmt.io]`, `[fmt.signature]`,
 //! `[fmt.closure]`). A guard written after `if` (W1401) is a warning, kept apart from the errors
-//! by the parser, and is printed with `where` (`[fmt.block]`).
+//! by the parser, and is printed with `where` (`[fmt.block]`). An external function written with
+//! `uses {}` (W5001) is printed as a `pure fn` (`[fmt.signature]`).
 
 mod comments;
 mod printer;
 
 use std::fmt;
 
-use emela_syntax::{Diagnostic, DiagnosticCode, SyntaxKind, SyntaxNode, SyntaxToken};
+use emela_syntax::ast::Expr;
+use emela_syntax::{
+    Diagnostic, DiagnosticCode, Parse, SyntaxFeatures, SyntaxKind, SyntaxNode, SyntaxToken,
+};
 
 pub const DEFAULT_WIDTH: usize = 100;
 
@@ -55,13 +59,7 @@ pub fn format(src: &str) -> Result<String, FormatError> {
 /// `width` is a target for the display width of a line. Tokens that cannot fit (such as long
 /// strings) exceed it.
 pub fn format_with_width(src: &str, width: usize) -> Result<String, FormatError> {
-    let parse = emela_syntax::parse(src);
-    let errors: Vec<Diagnostic> = parse
-        .diagnostics()
-        .iter()
-        .filter(|d| !is_rewritten(d))
-        .cloned()
-        .collect();
+    let (parse, errors) = read(src);
     if !errors.is_empty() {
         return Err(FormatError::Syntax(errors));
     }
@@ -77,6 +75,38 @@ pub fn format_with_width(src: &str, width: usize) -> Result<String, FormatError>
     let out = finish(&printer::render(&doc, width));
     verify(&root, &out)?;
     Ok(out)
+}
+
+/// Parses `src`, with the syntax errors that the formatter does not rewrite.
+///
+/// The output depends only on the input (`[fmt]`), so the formatter is not told whether the
+/// feature `ensure` is enabled (`[intro.experimental]`). `ensure` and `instead` are reserved words
+/// with it and names without it (`[kw.future]`): the reading without errors is taken, and when
+/// both have errors, the one with fewer, whose errors are those of what was meant. A source with
+/// an ensure statement, which is E1109 as a whole without the feature, is meant to be read with
+/// it.
+fn read(src: &str) -> (Parse, Vec<Diagnostic>) {
+    let read_with = |features| {
+        let parse = emela_syntax::parse_with(src, features);
+        let errors: Vec<Diagnostic> = parse
+            .diagnostics()
+            .iter()
+            .filter(|d| !is_rewritten(d))
+            .cloned()
+            .collect();
+        (parse, errors)
+    };
+    let with_ensure = read_with(SyntaxFeatures { ensure: true });
+    if with_ensure.1.is_empty() {
+        return with_ensure;
+    }
+    let without = read_with(SyntaxFeatures::default());
+    let writes_ensure = (without.1.iter()).any(|d| d.code == DiagnosticCode::DisabledEnsure);
+    if !writes_ensure && without.1.len() < with_ensure.1.len() {
+        without
+    } else {
+        with_ensure
+    }
 }
 
 /// Strips trailing whitespace and ends the output with exactly one newline.
@@ -129,7 +159,7 @@ fn is_rewritten(diagnostic: &Diagnostic) -> bool {
 /// Checks that formatting did not change the meaning: the output must parse without errors, and
 /// its tokens (`normalized_tokens`) and comments must match the input's.
 fn verify(before: &SyntaxNode, out: &str) -> Result<(), FormatError> {
-    let parse = emela_syntax::parse(out);
+    let (parse, _) = read(out);
     if let Some(d) = parse.diagnostics().first() {
         return Err(FormatError::Internal(format!(
             "the output has a syntax error: {} at {:?}",
@@ -165,7 +195,8 @@ fn verify(before: &SyntaxNode, out: &str) -> Result<(), FormatError> {
 ///   dropped too: the formatter only adds them, and adding parentheses around a node does not
 ///   change what it means.
 /// - the rewrites of `[fmt.signature]`: the keyword of a uses clause is `uses` (the old `use`
-///   included), and its set is in braces
+///   included), and its set is in braces; an external function written with `uses {}` is a `pure
+///   fn` without the clause (W5001)
 /// - the rewrite of `[fmt.block]`: the keyword of a guard is `where` (the old `if` included)
 /// - the parentheses around the item list of a with, and a comma after its last item
 ///   (`[fmt.wrap]`): the formatter removes them where the header fits on one line and adds them
@@ -257,7 +288,7 @@ fn lambda_tokens(node: &SyntaxNode, out: &mut Vec<(SyntaxKind, String)>) {
             while body.kind() == BLOCK_EXPR {
                 let mut stmts = body.children().filter(|n| n.kind() != ERROR);
                 match (stmts.next(), stmts.next()) {
-                    (Some(only), None) if only.kind() != BINDING => body = only,
+                    (Some(only), None) if Expr::cast(only.clone()).is_some() => body = only,
                     _ => break,
                 }
             }
@@ -277,7 +308,32 @@ fn single_node_tokens(node: &SyntaxNode, out: &mut Vec<(SyntaxKind, String)>) {
         }
         SyntaxKind::LAMBDA_EXPR => lambda_tokens(node, out),
         SyntaxKind::WITH_EXPR => with_tokens(node, out),
+        SyntaxKind::FN_DECL => fn_tokens(node, out),
         _ => meaningful_tokens(node, out),
+    }
+}
+
+/// The tokens of a fn declaration, with an external function written with `uses {}` as the `pure
+/// fn` that the formatter writes (W5001, `[fmt.signature]`).
+fn fn_tokens(node: &SyntaxNode, out: &mut Vec<(SyntaxKind, String)>) {
+    let Some(clause) = emela_syntax::rewrite::uses_nothing_external(node) else {
+        meaningful_tokens(node, out);
+        return;
+    };
+    for child in node.children_with_tokens() {
+        match child {
+            rowan::NodeOrToken::Token(t) => {
+                if t.kind().is_trivia() || (t.kind() == SyntaxKind::NEWLINE && !separates(&t)) {
+                    continue;
+                }
+                if t.kind() == SyntaxKind::FN_KW {
+                    out.push((SyntaxKind::LOWER_NAME, "pure".to_owned()));
+                }
+                out.extend(uses_clause_tokens(&t));
+            }
+            rowan::NodeOrToken::Node(n) if n == clause => {}
+            rowan::NodeOrToken::Node(n) => single_node_tokens(&n, out),
+        }
     }
 }
 

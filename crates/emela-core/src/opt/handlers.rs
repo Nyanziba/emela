@@ -97,6 +97,8 @@ struct Site {
     params: Vec<Local>,
     name: String,
     ops: Vec<Expr>,
+    /// The function it is in, for [`Function::origin`].
+    owner: FnId,
     effect: EffectId,
 }
 
@@ -167,6 +169,7 @@ enum Work {
 /// The functions that nothing calls any more stay in the module; the caller drops them.
 pub(crate) fn static_handlers(m: &mut Module, roots: &[FnId]) -> u32 {
     let mut roots = roots.to_vec();
+    roots.extend(m.scheduler.iter().flat_map(crate::ir::Scheduler::functions));
     roots.extend(m.error_display.values().filter_map(|d| match d {
         ErrorDisplay::Impl(f) => Some(*f),
         ErrorDisplay::Structure => None,
@@ -464,11 +467,11 @@ impl<'m> Pass<'m> {
                 };
                 let ids = handlers
                     .iter()
-                    .map(|h| add_site(&mut sites, h, f.params.clone(), &f.name))
+                    .map(|h| add_site(&mut sites, h, f.params.clone(), &f.name, id))
                     .collect();
                 makers.insert(id, ids);
             }
-            bound_sites(&f.body, &mut sites, &mut bound);
+            bound_sites(&f.body, id, &mut sites, &mut bound);
             if f.external.is_none() && !f.constant {
                 let size = node_count(&f.body);
                 nodes += size;
@@ -826,17 +829,18 @@ impl<'m> Pass<'m> {
             .iter()
             .map(|v| v.as_ref().map(|v| self.with_fresh_leaves(v, &mut all)))
             .collect();
-        let base = match source {
-            Source::Fn(f) => self.m.functions[f].name.clone(),
+        let (base, owner) = match source {
+            Source::Fn(f) => (self.m.functions[f].name.clone(), f),
             Source::Op(site, op) => {
                 let site = &self.sites[site];
                 let op = &self.m.effects[site.effect].ops[op].name;
-                format!("{}.{op}", site.name)
+                (format!("{}.{op}", site.name), site.owner)
             }
         };
         let name = self.name(base, &key);
         let f = self.m.functions.alloc(Function {
             name,
+            origin: self.m.functions[owner].origin.clone(),
             exported: false,
             host_exports: Vec::new(),
             params: all,
@@ -955,7 +959,13 @@ impl<'m> Pass<'m> {
     }
 }
 
-fn add_site(sites: &mut Vec<Site>, handler: &Expr, params: Vec<Local>, name: &str) -> SiteId {
+fn add_site(
+    sites: &mut Vec<Site>,
+    handler: &Expr,
+    params: Vec<Local>,
+    name: &str,
+    owner: FnId,
+) -> SiteId {
     let Expr::Handler { effect, ops, .. } = handler else {
         unreachable!("a site is a handler value")
     };
@@ -963,16 +973,22 @@ fn add_site(sites: &mut Vec<Site>, handler: &Expr, params: Vec<Local>, name: &st
         params,
         name: name.to_owned(),
         ops: ops.clone(),
+        owner,
         effect: *effect,
     });
     sites.len() - 1
 }
 
 /// Adds the handler values in `e` that are bound where they are written.
-fn bound_sites(e: &Expr, sites: &mut Vec<Site>, bound: &mut FxHashMap<Local, Option<SiteId>>) {
+fn bound_sites(
+    e: &Expr,
+    owner: FnId,
+    sites: &mut Vec<Site>,
+    bound: &mut FxHashMap<Local, Option<SiteId>>,
+) {
     let mut add = |var: Local, value: &Expr| {
         if let Expr::Handler { name, .. } = value {
-            let site = add_site(sites, value, free_variables(value), name);
+            let site = add_site(sites, value, free_variables(value), name, owner);
             bound
                 .entry(var)
                 .and_modify(|s| *s = None)
@@ -984,7 +1000,7 @@ fn bound_sites(e: &Expr, sites: &mut Vec<Site>, bound: &mut FxHashMap<Local, Opt
         Expr::With { binds, .. } => binds.iter().for_each(|b| add(b.var, &b.value)),
         _ => {}
     }
-    e.for_each_child(&mut |c| bound_sites(c, sites, bound));
+    e.for_each_child(&mut |c| bound_sites(c, owner, sites, bound));
 }
 
 /// The variables that `e` reads and does not bind, in the order of their first read.

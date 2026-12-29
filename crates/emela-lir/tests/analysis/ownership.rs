@@ -396,9 +396,10 @@ fn a_value_saved_by_a_frame_is_not_unique() {
     let s_v = let_stmt(b.function(), v);
     let suspend_stmt = b.stmt(Stmt::Let {
         dst: None,
-        value: Value::Runtime {
-            op: emela_lir::RuntimeOp::Yield,
+        value: Value::Fiber {
+            op: emela_core::FiberOp::Kernel(emela_core::KernelOp::Stop),
             args: Vec::new(),
+            on_fail: None,
         },
         on_defect: None,
         on_suspend: Some(Suspend {
@@ -469,6 +470,29 @@ fn an_unkeyed_statement_is_unknown_not_not_unique() {
         Fact::Unknown,
         "a statement without a destination is not keyed"
     );
+}
+
+/// A `Switch` whose arms have no statements has many more points than statements: the fixpoint
+/// visits each of them.
+#[test]
+fn a_switch_with_many_arms_converges() {
+    let arms: String = (0..64)
+        .map(|n| format!("    {n} -> {}.0\n", n * n * 7919 % 1009))
+        .collect();
+    let m = heap(&format!(
+        "\
+fn digit(n: Int) -> Float {{
+  n match {{
+{arms}    _ -> 0.5
+  }}
+}}
+
+fn main(n: Int) {{
+  dbg(digit(n))
+}}
+"
+    ));
+    facts(&m);
 }
 
 #[test]
