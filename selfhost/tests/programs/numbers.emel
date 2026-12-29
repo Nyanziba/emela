@@ -1,4 +1,4 @@
-import Std.Process.{Process, Stdout}
+import Std.Process.{Stdout, SystemStdout}
 
 const LOWEST: Int = -2147483647 - 1
 const HIGHEST = 2147483647
@@ -26,7 +26,7 @@ fn relations(a: Int, b: Int) -> String {
 }
 
 fn main() {
-  with Process {
+  with SystemStdout {
     out <- Stdout
     numbers = [0, 1, -1, 7, -7, 31, 4095, 4096, -4096, 65535, 65536, 305419896, LOWEST, HIGHEST]
     List.each(numbers, |a| {

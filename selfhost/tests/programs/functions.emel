@@ -1,4 +1,4 @@
-import Std.Process.{Process, Stdout}
+import Std.Process.{Stdout, SystemStdout}
 
 const TABLE: List[(String, Int)] = [("one", 1), ("two", 2), ("three", 3)]
 const TOTAL: Int = List.fold(TABLE, from: 0, f: |acc, (_, n)| acc + n)
@@ -61,7 +61,7 @@ fn local(n: Int) -> Int {
 }
 
 fn main() {
-  with Process {
+  with SystemStdout {
     out <- Stdout
     out.print_line("#{twice(adder(5))(1)} #{twice(twice(|n| n * 2))(1)}")
     out.print_line(compose(|n| n + 1, |n| "<#{n}>")(41))

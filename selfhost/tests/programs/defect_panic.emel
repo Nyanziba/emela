@@ -1,7 +1,7 @@
-import Std.Process.{Process, Stdout}
+import Std.Process.{Stdout, SystemStdout}
 
 fn main() {
-  with Process {
+  with SystemStdout {
     out <- Stdout
     out.print_line("before")
     panic("stop #{1 + 1}")

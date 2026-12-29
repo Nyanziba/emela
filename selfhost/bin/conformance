@@ -9,7 +9,10 @@
 #
 #   bin/conformance [--linux LINUX-COMPILER] COMPILER [STAGE-0]
 #
-# STAGE-0 is `target/debug/emela` of this repository if it is not given.
+# STAGE-0 is `target/debug/emela` of this repository if it is not given. The environment variable
+# STAGE0_TARGET is the target that it compiles for: asm, or native.
+#
+# Off macOS for arm64, the programs of the self-hosted compiler are made but do not run.
 set -u
 linux=
 if [ "${1-}" = --linux ]; then linux=$2; shift 2; fi
@@ -17,6 +20,9 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 compiler=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 stage0=${2:-$here/../target/debug/emela}
 stage0=$(cd "$(dirname "$stage0")" && pwd)/$(basename "$stage0")
+stage0_target=${STAGE0_TARGET:-asm}
+runs_here=no
+if [ "$(uname -sm)" = "Darwin arm64" ]; then runs_here=yes; fi
 results="$here/build/conformance"
 mkdir -p "$results"
 
@@ -38,12 +44,13 @@ run() {
 accepted() {
   name=$(basename "$1" .emel) work="$results/$(basename "$1" .emel)"
   prepare "$1"
-  if ! (cd "$work" && limited "$stage0" build --target asm) > "$work/stage0.log" 2>&1; then
+  if ! (cd "$work" && limited "$stage0" build --target "$stage0_target") > "$work/stage0.log" 2>&1; then
     echo "FAILED $name: Stage-0 rejects it: $(grep -m1 error "$work/stage0.log")"
   elif ! limited "$here/bin/emelac" "$compiler" build "$1" "$work/self" 2> "$work/self.log"; then
     echo "FAILED $name: rejected: $(head -1 "$work/self.log")"
   else
-    run "$work/target/emela/asm/main" "$work/want"
+    run "$work/target/emela/$stage0_target/main" "$work/want"
+    if [ $runs_here = no ]; then echo "ok $name (made)"; return; fi
     run "$work/self" "$work/got"
     if cmp -s "$work/want.out" "$work/got.out" && cmp -s "$work/want.err" "$work/got.err"; then
       echo "ok $name"
@@ -56,7 +63,7 @@ accepted() {
 rejected() {
   name=$(basename "$1" .emel) work="$results/rejected_$(basename "$1" .emel)"
   prepare "$1"
-  if (cd "$work" && limited "$stage0" build --target asm) > "$work/stage0.log" 2>&1; then
+  if (cd "$work" && limited "$stage0" build --target "$stage0_target") > "$work/stage0.log" 2>&1; then
     echo "FAILED $name: Stage-0 accepts it"
   elif limited "$here/bin/emelac" "$compiler" build "$1" "$work/self" 2> "$work/self.log"; then
     echo "FAILED $name: accepted"

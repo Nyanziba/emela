@@ -1,8 +1,5 @@
-# The process (`[api.std.process]`). The compiler gives `Args`, `Stdout` and `Stderr` inside
-# `with Process { .. }`, or one of them inside `with` of its handler, and calls the functions named after an effect for its operations.
-
-@intrinsic
-pub type Process
+# The process (`[api.std.process]`). The compiler gives `Args`, `Stdout` and `Stderr` inside `with`
+# of their handlers, and calls the functions named after an effect for its operations.
 
 @intrinsic
 pub type SystemArgs

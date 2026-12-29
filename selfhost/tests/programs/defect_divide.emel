@@ -1,7 +1,7 @@
-import Std.Process.{Process, Stdout}
+import Std.Process.{Stdout, SystemStdout}
 
 fn main() {
-  with Process {
+  with SystemStdout {
     out <- Stdout
     out.print_line("before")
     out.print_line("#{10 / List.length([])}")

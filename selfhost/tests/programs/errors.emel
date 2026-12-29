@@ -1,4 +1,4 @@
-import Std.Process.{Process, Stdout}
+import Std.Process.{Stdout, SystemStdout}
 
 error NotANumber(text: String)
 error OutOfRange(value: Int, limit: Int)
@@ -52,7 +52,7 @@ fn outer(words: List[String]) -> Int {
 }
 
 fn main() {
-  with Process {
+  with SystemStdout {
     out <- Stdout
     cases = [["1", "2"], [], ["9", "9", "9"], ["1", "x"], ["q"]]
     List.each(cases, |c| out.print_line("#{report(c)} / #{outer(c)}"))

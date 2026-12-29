@@ -40,6 +40,15 @@ Stage-0 is an `emela` with `--target asm` that has `Std.Process`. The scripts ta
 `stage2-linux-arm64` and `stage3-linux-arm64`. The file of Stage-1 differs, since another compiler
 generated its code.
 
+## Continuous integration
+
+`bin/ci` does the same without `--target asm` and without macOS (`.github/workflows/ci-emela.yml`).
+Stage-0 compiles the compiler through C (`--target native`) on any system, and this seed writes
+`stage2` and `stage2-linux-arm64`. The second one then has to reproduce both on Linux for arm64,
+and passes the test programs there. The programs for macOS are made but do not run.
+
+A seed through C and Stage-1 give the same `stage2`, byte by byte.
+
 ## Input and output
 
 `--target asm` of Stage-0 has no file system. The compiler takes the names and the sources of the

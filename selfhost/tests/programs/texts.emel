@@ -1,5 +1,5 @@
 import Std.Bytes.{Bytes}
-import Std.Process.{Process, Stdout}
+import Std.Process.{Stdout, SystemStdout}
 
 const POEM = """
   one
@@ -8,7 +8,7 @@ const POEM = """
   """
 
 fn main() {
-  with Process {
+  with SystemStdout {
     out <- Stdout
     out.print("tab\there \"quoted\" back\\slash \#{no} \u{1F600} é 日本語\n")
     name = "ウンディーネ"

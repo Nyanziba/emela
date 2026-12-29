@@ -1,4 +1,4 @@
-import Std.Process.{Process, Stdout}
+import Std.Process.{Stdout, SystemStdout}
 
 type Point(x: Int, y: Int)
   derive Eq, Ord
@@ -68,7 +68,7 @@ fn describe(p: (Option[Int], List[String], Color)) -> String {
 }
 
 fn main() {
-  with Process {
+  with SystemStdout {
     out <- Stdout
     t = List.fold([5, 2, 8, 1, 9, 3, 5], from: Leaf, f: insert)
     out.print_line(List.join(List.map(in_order(t, []), |n| "#{n}"), " "))

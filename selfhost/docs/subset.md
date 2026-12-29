@@ -23,7 +23,7 @@ an error (`Module:line:column: message`) and exit code 1. The subset is the same
 - `+ - * / %`, comparisons, `&& || !`.
 - Blocks, bindings with patterns, local functions, `|x| body`, `if`, `match` with `where`,
   `loop name(p: v) { .. }`, `fail`, `escape` and `assert`.
-- `with` of `Process`, `SystemArgs`, `SystemStdout` and `SystemStderr`, and `args <- Args`,
+- `with` of `SystemArgs`, `SystemStdout` and `SystemStderr`, and `args <- Args`,
   `out <- Stdout`, `err <- Stderr`.
 
 ## Patterns
@@ -39,7 +39,7 @@ tuples, and lists with a rest. A `match` has to cover every value.
 ## Left out
 
 Float and the other number types, `trait` and `impl`, `effect`, `handler`, `layer` and `uses`,
-`suspend` and fibers, `@external`, `dbg` and `inspect`, Show for anything
+the layer `Process`, `suspend` and fibers, `@external`, `dbg` and `inspect`, Show for anything
 but Int, String and Bool, and functions with `fails` as values or as local functions.
 
 ## Differences

@@ -1,7 +1,7 @@
-import Std.Process.{ExitCode, Process, Stderr, Stdout}
+import Std.Process.{ExitCode, Stderr, Stdout, SystemStderr, SystemStdout}
 
 fn main() -> ExitCode {
-  with Process {
+  with SystemStderr, SystemStdout {
     out <- Stdout
     err <- Stderr
     out.print_line("to stdout")

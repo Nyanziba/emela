@@ -723,9 +723,6 @@ fn provide(env: Env, handlers: List[Name], at: Int, acc: List[String]) -> List[S
     [] -> acc
     [h, ..rest] -> {
       effects = qualify(env.home.scope, h) match {
-        Some("Std.Process.Process") -> {
-          ["Std.Process.Args", "Std.Process.Stdout", "Std.Process.Stderr"]
-        }
         Some("Std.Process.SystemArgs") -> ["Std.Process.Args"]
         Some("Std.Process.SystemStdout") -> ["Std.Process.Stdout"]
         Some("Std.Process.SystemStderr") -> ["Std.Process.Stderr"]
