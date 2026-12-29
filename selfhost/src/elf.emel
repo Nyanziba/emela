@@ -1,0 +1,105 @@
+# The executable file for Linux: a static ELF64 for arm64.
+
+import Assembler.{Image, bytes_of, little, zeros}
+import Std.Bytes.{Bytes}
+
+## The headers are before the code, which starts at this offset in the file. The code has to start
+## at the start of a page of 4 KiB (`Assembler`).
+const CODE_AT = 0x1000
+
+## The sizes of the ELF header and of a program header.
+const HEADER = 64
+const PROGRAM_HEADER = 56
+
+## The upper half of the address of the file in memory, whose lower half is 0. The file is at 4 GiB,
+## because the runtime takes a word below that for an Int or a tag (`Runtime`).
+const ADDRESS_HIGH = 1
+
+## 64 KiB, the largest page of a kernel for arm64.
+const ALIGNMENT = 0x10000
+
+## The whole file, in one segment that can be read and executed. `entry` is the offset of the first
+## instruction to run in the code.
+pub fn executable(image: Image, entry: Int) -> Bytes {
+  size = CODE_AT + Bytes.size(image.code) + Bytes.size(image.texts)
+  headers = bytes_of(
+    List.flat_map(List.append(header(CODE_AT + entry), program_header(size)), little),
+  )
+  Bytes.concat([headers, zeros(CODE_AT - Bytes.size(headers)), image.code, image.texts])
+}
+
+## Words of 32 bits, the numbers of 64 bits as two of them and those of 16 bits two in a word.
+fn header(entry: Int) -> List[Int] {
+  [
+    # "\x7FELF", and then 64 bits, the lowest byte first, version 1
+    0x464C457F,
+    0x00010102,
+    0,
+    0,
+    # ET_EXEC, EM_AARCH64
+    Int.bit_or(2, Int.shift_left(183, 16)),
+    1,
+    entry,
+    ADDRESS_HIGH,
+    # The program header follows. There are no sections.
+    HEADER,
+    0,
+    0,
+    0,
+    0,
+    Int.bit_or(HEADER, Int.shift_left(PROGRAM_HEADER, 16)),
+    1,
+    0,
+  ]
+}
+
+fn program_header(size: Int) -> List[Int] {
+  [
+    # PT_LOAD, with PF_R and PF_X
+    1,
+    5,
+    # The offset in the file, the virtual and the physical address
+    0,
+    0,
+    0,
+    ADDRESS_HIGH,
+    0,
+    ADDRESS_HIGH,
+    # The size in the file and in memory
+    size,
+    0,
+    size,
+    0,
+    ALIGNMENT,
+    0,
+  ]
+}
+
+@test
+fn the_headers_are_before_the_code() {
+  file = executable(Image(Bytes.hex("c0035fd6"), Bytes.hex("0102")), 0)
+  assert Bytes.size(file) == CODE_AT + 6
+  assert Bytes.slice(file, 0, HEADER)
+    == Bytes.hex(
+      String.concat(
+        [
+          "7f454c46020101000000000000000000",
+          "0200b700010000000010000001000000",
+          "40000000000000000000000000000000",
+          "00000000400038000100000000000000",
+        ],
+      ),
+    )
+  assert Bytes.slice(file, HEADER, HEADER + PROGRAM_HEADER)
+    == Bytes.hex(
+      String.concat(
+        [
+          "01000000050000000000000000000000",
+          "00000000010000000000000001000000",
+          "06100000000000000610000000000000",
+          "0000010000000000",
+        ],
+      ),
+    )
+  assert Bytes.slice(file, CODE_AT, CODE_AT + 6) == Bytes.hex("c0035fd60102")
+}

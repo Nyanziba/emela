@@ -1,0 +1,5 @@
+type Pair(Int, String)
+
+fn main() {
+  _ = Pair(1, "x")
+}

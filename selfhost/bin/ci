@@ -1,0 +1,41 @@
+#!/bin/sh
+# The checks of continuous integration, in two parts that run on different machines.
+#
+#   bin/ci seed EMELA   on any system: makes stage2 and stage2-linux-arm64 with a compiler that
+#                       EMELA has compiled through C, and records what the test programs write
+#   bin/ci linux        on Linux for arm64, with the build/ of the first part: the compiler
+#                       reproduces itself and passes the test programs
+set -eu
+here=$(cd "$(dirname "$0")/.." && pwd)
+
+seed() {
+  emela=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+  cd "$here"
+  mkdir -p build
+  "$emela" check
+  "$emela" fmt --check
+  "$emela" test --target native
+  "$emela" build --target native
+  cp target/emela/native/main build/seed
+  bin/emelac build/seed build . build/stage2
+  bin/emelac --target linux-arm64 build/seed build . build/stage2-linux-arm64
+  STAGE0_TARGET=native bin/conformance build/seed "$emela"
+}
+
+linux() {
+  cd "$here"
+  bin/emelac --target linux-arm64 build/stage2-linux-arm64 build . build/stage3-linux-arm64
+  bin/emelac --target macos-arm64 build/stage2-linux-arm64 build . build/stage3-macos-from-linux
+  cmp build/stage2-linux-arm64 build/stage3-linux-arm64
+  cmp build/stage2 build/stage3-macos-from-linux
+  sha256sum build/stage[23]*
+  report=$(bin/conformance-on-linux build/stage2-linux-arm64)
+  echo "$report"
+  if echo "$report" | grep -q '^FAILED'; then exit 1; fi
+}
+
+case ${1-} in
+  seed) seed "$2" ;;
+  linux) linux ;;
+  *) echo "usage: bin/ci (seed EMELA | linux)" >&2; exit 2 ;;
+esac

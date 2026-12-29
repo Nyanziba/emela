@@ -1,0 +1,12 @@
+# The order of values (`[trait.builtin]`). A trait with one function, whose implementation is the
+# comparison of the runtime: it goes by the structure of the values, like every derived Ord.
+
+pub enum Ordering {
+  Less
+  Equal
+  Greater
+}
+  derive Eq, Ord
+
+@intrinsic
+pub fn compare[A: Ord](a: A, b: A) -> Ordering

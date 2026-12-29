@@ -1,0 +1,420 @@
+# The declarations of every module, and how a name written in a module finds them
+# (`[module.resolution]`).
+
+import Core.{Con, Fun, Shape, Ty}
+import Lexer.{CompileError}
+import Syntax.{
+  Arrow,
+  ConstantDecl,
+  Data,
+  DataDecl,
+  Decl,
+  EnumKind,
+  ErrorKind,
+  Expr,
+  Function,
+  FunctionDecl,
+  Import,
+  IntLit,
+  Kind,
+  Module,
+  Name,
+  Named,
+  Param,
+  TextLit,
+  TupleOf,
+  TypeExpr,
+  TypeParam,
+  Variant,
+}
+import Table.{Table}
+
+pub type TypeInfo(
+  name: String,
+  module: String,
+  kind: Kind,
+  params: List[String],
+  derives: List[String],
+  constructors: List[CtorInfo],
+  is_pub: Bool,
+  is_opaque: Bool,
+)
+
+## `type_name` is the qualified name of its type.
+pub type CtorInfo(
+  name: String,
+  type_name: String,
+  type_params: List[String],
+  fields: List[(String, Ty)],
+  shape: Shape,
+)
+
+pub type FnInfo(
+  name: String,
+  module: String,
+  type_params: List[TypeParam],
+  params: List[(String, Ty)],
+  returns: Ty,
+  fails: List[String],
+  is_intrinsic: Bool,
+  is_pub: Bool,
+)
+
+## `literal` is the value of a const that is an Int literal.
+pub type ConstInfo(name: String, module: String, ty: Ty, literal: Option[Int], is_pub: Bool)
+
+pub type Globals(
+  types: Table[String, TypeInfo],
+  constructors: Table[String, CtorInfo],
+  functions: Table[String, FnInfo],
+  consts: Table[String, ConstInfo],
+)
+
+## What a module can write: modules by their last name, and unqualified names. Both give the
+## qualified name; the namespaces are kept apart by the tables of `Globals`.
+pub type Scope(module: String, modules: Table[String, String], names: Table[String, String])
+
+const PRELUDE: List[(String, String)] = [
+  ("Int", "Int.Int"),
+  ("String", "String.String"),
+  ("Bool", "Bool.Bool"),
+  ("True", "Bool.True"),
+  ("False", "Bool.False"),
+  ("List", "List.List"),
+  ("Option", "Option.Option"),
+  ("Some", "Option.Some"),
+  ("None", "Option.None"),
+  ("Ordering", "Ord.Ordering"),
+  ("Less", "Ord.Less"),
+  ("Equal", "Ord.Equal"),
+  ("Greater", "Ord.Greater"),
+  ("Never", "Prelude.Never"),
+  ("panic", "Prelude.panic"),
+]
+
+const CORE_MODULES: List[String] = [
+  "Bool",
+  "Eq",
+  "Int",
+  "List",
+  "Option",
+  "Ord",
+  "Prelude",
+  "String",
+]
+
+pub fn is_core(module: String) -> Bool {
+  List.any(CORE_MODULES, |m| m == module)
+}
+
+pub fn is_std(module: String) -> Bool {
+  String.starts_with(module, "Std.")
+}
+
+pub const UNIT: Ty = Con("()", [])
+pub const INT: Ty = Con("Int.Int", [])
+pub const TEXT: Ty = Con("String.String", [])
+pub const BOOL: Ty = Con("Bool.Bool", [])
+
+pub fn is_never(ty: Ty) -> Bool {
+  ty == Con("Prelude.Never", [])
+}
+
+pub fn tuple_of(types: List[Ty]) -> Ty {
+  Con("()", types)
+}
+
+pub fn list_of(ty: Ty) -> Ty {
+  Con("List.List", [ty])
+}
+
+pub fn tuple_shape(arity: Int) -> Shape {
+  Shape(0, arity, [(0, arity)])
+}
+
+pub fn nil_shape() -> Shape {
+  Shape(0, 0, [(0, 0), (1, 2)])
+}
+
+pub fn cons_shape() -> Shape {
+  Shape(1, 2, [(0, 0), (1, 2)])
+}
+
+# ---- Names in a module ----
+
+pub fn scope_of(module: Module, known: Table[String, Bool]) -> Scope fails CompileError {
+  modules = List.fold(CORE_MODULES, from: Table.empty(), f: |ms, m| Table.insert(ms, m, m))
+  prelude = List.fold(PRELUDE, from: Table.empty(), f: |ns, (name, q)| Table.insert(ns, name, q))
+  imported = import_names(module.imports, known, Scope(module.name, modules, prelude))
+  names = List.fold(module.decls, from: imported.names, f: |names, d| {
+    d match {
+      FunctionDecl(f) -> own_name(names, module.name, f.name)
+      ConstantDecl(c) -> own_name(names, module.name, c.name)
+      DataDecl(d) -> List.fold(
+        d.variants,
+        from: own_name(names, module.name, d.name),
+        f: |ns, v| own_name(ns, module.name, v.name),
+      )
+    }
+  })
+  Scope(module.name, imported.modules, names)
+}
+
+fn own_name(names: Table[String, String], module: String, name: String) -> Table[String, String] {
+  Table.insert(names, name, "#{module}.#{name}")
+}
+
+fn import_names(imports: List[Import], known: Table[String, Bool], scope: Scope) -> Scope
+  fails CompileError {
+  imports match {
+    [] -> scope
+    [i, ..rest] -> {
+      if !Table.contains(known, i.module) {
+        fail CompileError(i.at, "there is no module `#{i.module}`")
+      }
+      modules = Table.insert(scope.modules, last_segment(i.module), i.module)
+      names = List.fold(i.items, from: scope.names, f: |ns, n| own_name(ns, i.module, n))
+      import_names(rest, known, Scope(scope.module, modules, names))
+    }
+  }
+}
+
+pub fn last_segment(path: String) -> String {
+  List.last(String.split(path, ".")) |> Option.or(path)
+}
+
+## The module of a qualified name.
+pub fn module_of(name: String) -> String {
+  parts = String.split(name, ".")
+  List.join(List.take(parts, List.length(parts) - 1), ".")
+}
+
+## The qualified name that `name` stands for, whether or not it is defined.
+pub fn qualify(scope: Scope, name: Name) -> Option[String] {
+  if name.module == "" {
+    Table.get(scope.names, name.name)
+  } else {
+    Table.get(scope.modules, name.module) match {
+      Some(module) -> Some("#{module}.#{name.name}")
+      # `E.V` names the variant V of the enum E.
+      None         -> Table.get(scope.names, name.module) |> Option.map(|q| "#{q}.#{name.name}")
+    }
+  }
+}
+
+pub fn written(name: Name) -> String {
+  if name.module == "" { name.name } else { "#{name.module}.#{name.name}" }
+}
+
+pub fn find_type(g: Globals, scope: Scope, name: Name, at: Int) -> TypeInfo fails CompileError {
+  found = qualify(scope, name) |> Option.and_then(|q| Table.get(g.types, q))
+  found match {
+    Some(t) -> {
+      if !t.is_pub && t.module != scope.module {
+        fail CompileError(at, "the type `#{written(name)}` is private")
+      }
+      t
+    }
+    None -> fail CompileError(at, "there is no type `#{written(name)}`")
+  }
+}
+
+pub fn find_constructor(g: Globals, scope: Scope, name: Name, at: Int) -> CtorInfo
+  fails CompileError {
+  found = qualify(scope, name) |> Option.and_then(|q| Table.get(g.constructors, q))
+  found match {
+    Some(c) -> {
+      Table.get(g.types, c.type_name) match {
+        Some(t) where t.module != scope.module && (t.is_opaque || !t.is_pub) -> {
+          fail CompileError(at, "the constructor `#{written(name)}` is private")
+        }
+        _ -> c
+      }
+    }
+    None -> fail CompileError(at, "there is no constructor `#{written(name)}`")
+  }
+}
+
+# ---- Types ----
+
+## The type written as `e`. `params` are the type parameters in scope.
+pub fn type_of(g: Globals, scope: Scope, params: List[String], e: TypeExpr) -> Ty
+  fails CompileError {
+  e match {
+    TupleOf(es) -> tuple_of(types_of(g, scope, params, es, []))
+    Arrow(ps, r) -> {
+      from = types_of(g, scope, params, ps, [])
+      Fun(from, type_of(g, scope, params, r))
+    }
+    Named(name:, args:, at:) -> {
+      if name.module == "" && List.any(params, |p| p == name.name) {
+        Con("'#{name.name}", [])
+      } else {
+        t = find_type(g, scope, name, at)
+        if List.length(args) != List.length(t.params) {
+          fail CompileError(at, "`#{written(name)}` takes #{List.length(t.params)} type arguments")
+        }
+        Con(t.name, types_of(g, scope, params, args, []))
+      }
+    }
+  }
+}
+
+fn types_of(
+  g: Globals,
+  scope: Scope,
+  params: List[String],
+  es: List[TypeExpr],
+  acc: List[Ty],
+) -> List[Ty] fails CompileError {
+  es match {
+    [] -> List.reverse(acc)
+    [e, ..rest] -> {
+      t = type_of(g, scope, params, e)
+      types_of(g, scope, params, rest, [t, ..acc])
+    }
+  }
+}
+
+# ---- The table of the declarations ----
+
+pub fn no_globals() -> Globals {
+  Globals(Table.empty(), Table.empty(), Table.empty(), Table.empty())
+}
+
+## Adds the types of a module, without their constructors: a field can have a type of any module.
+pub fn declare_types(g: Globals, module: Module) -> Globals fails CompileError {
+  loop go(ds: module.decls, types: g.types) {
+    ds match {
+      []          -> Globals(types:, ..g)
+      [DataDecl(d), ..rest] -> {
+        name = "#{module.name}.#{d.name}"
+        if Table.contains(types, name) {
+          fail CompileError(d.at, "`#{d.name}` is defined more than once")
+        }
+        params = List.map(d.type_params, |p| p.name)
+        info = TypeInfo(name, module.name, d.kind, params, d.derives, [], d.is_pub, d.is_opaque)
+        go(rest, Table.insert(types, name, info))
+      }
+      [_, ..rest] -> go(rest, types)
+    }
+  }
+}
+
+## Adds the constructors, functions and consts of a module. All errors have different tags, taken
+## from `first_error` on; the next free one is returned.
+pub fn declare_values(g: Globals, scope: Scope, module: Module, first_error: Int) -> (Globals, Int)
+  fails CompileError {
+  loop go(ds: module.decls, g: g, tag: first_error) {
+    ds match {
+      [] -> (g, tag)
+      [DataDecl(d), ..rest] -> {
+        error_tag = if d.kind == ErrorKind { tag } else { 0 }
+        go(rest, declare_constructors(g, scope, d, error_tag), tag + 1)
+      }
+      [FunctionDecl(f), ..rest] -> {
+        name = "#{module.name}.#{f.name}"
+        if Table.contains(g.functions, name) {
+          fail CompileError(f.at, "`#{f.name}` is defined more than once")
+        }
+        info = function_info(g, scope, f, [])
+        go(rest, Globals(functions: Table.insert(g.functions, name, info), ..g), tag)
+      }
+      [ConstantDecl(c), ..rest] -> {
+        name = "#{module.name}.#{c.name}"
+        ty = c.ty match {
+          Some(t) -> type_of(g, scope, [], t)
+          None -> c.value.node match {
+            IntLit(_)  -> INT
+            TextLit(_) -> TEXT
+            _          -> fail CompileError(c.at, "write the type of the const `#{c.name}`")
+          }
+        }
+        literal = c.value.node match {
+          IntLit(n) -> Some(n)
+          _         -> None
+        }
+        info = ConstInfo(name, module.name, ty, literal, c.is_pub)
+        go(rest, Globals(consts: Table.insert(g.consts, name, info), ..g), tag)
+      }
+    }
+  }
+}
+
+fn declare_constructors(g: Globals, scope: Scope, d: Data, first_tag: Int) -> Globals
+  fails CompileError {
+  type_name = "#{scope.module}.#{d.name}"
+  params = List.map(d.type_params, |p| p.name)
+  arities = List.map(d.variants, |v| List.length(v.fields))
+  all = List.map(List.enumerate(arities), |(i, n)| (first_tag + i, n))
+  (constructors, table) = loop go(vs: d.variants, tag: first_tag, acc: [], table: g.constructors) {
+    vs match {
+      [] -> (List.reverse(acc), table)
+      [v, ..rest] -> {
+        fields = field_types(g, scope, params, v.fields, [])
+        shape = Shape(tag, List.length(fields), all)
+        info = CtorInfo("#{scope.module}.#{v.name}", type_name, params, fields, shape)
+        short = Table.insert(table, info.name, info)
+        go(rest, tag + 1, [info, ..acc], Table.insert(short, "#{type_name}.#{v.name}", info))
+      }
+    }
+  }
+  types = Table.get(g.types, type_name) match {
+    Some(t) -> Table.insert(g.types, type_name, TypeInfo(constructors:, ..t))
+    None    -> g.types
+  }
+  Globals(types:, constructors: table, ..g)
+}
+
+fn field_types(
+  g: Globals,
+  scope: Scope,
+  type_params: List[String],
+  params: List[Param],
+  acc: List[(String, Ty)],
+) -> List[(String, Ty)] fails CompileError {
+  params match {
+    [] -> List.reverse(acc)
+    [p, ..rest] -> {
+      ty = type_of(g, scope, type_params, p.ty)
+      field_types(g, scope, type_params, rest, [(p.name, ty), ..acc])
+    }
+  }
+}
+
+## `outer` are the type parameters of the function around a local one.
+pub fn function_info(g: Globals, scope: Scope, f: Function, outer: List[String]) -> FnInfo
+  fails CompileError {
+  names = List.append(List.map(f.type_params, |p| p.name), outer)
+  params = field_types(g, scope, names, f.params, [])
+  returns = type_of(g, scope, names, f.returns)
+  fails_ = error_names(g, scope, f.fails, f.at, [])
+  FnInfo(
+    "#{scope.module}.#{f.name}",
+    scope.module,
+    f.type_params,
+    params,
+    returns,
+    fails_,
+    Option.is_none(f.body),
+    f.is_pub,
+  )
+}
+
+fn error_names(
+  g: Globals,
+  scope: Scope,
+  names: List[Name],
+  at: Int,
+  acc: List[String],
+) -> List[String]
+  fails CompileError {
+  names match {
+    [] -> List.reverse(acc)
+    [n, ..rest] -> {
+      t = find_type(g, scope, n, at)
+      if t.kind != ErrorKind { fail CompileError(at, "`#{written(n)}` is not an error") }
+      error_names(g, scope, rest, at, [t.name, ..acc])
+    }
+  }
+}

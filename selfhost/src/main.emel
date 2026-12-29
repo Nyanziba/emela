@@ -1,0 +1,224 @@
+# The compiler. Its arguments are `build` or `test`, `--target` with the name of a target if it is
+# not macos-arm64, and then the name and the source of every
+# module, those of `lib/` included. It writes the executable file to standard output in
+# hexadecimal: the bytes of a file cannot be written as text.
+
+import Assembler
+import Check
+import Codegen
+import Core.{CallFn, Con, Core, CoreFn, Num, Prim, Program, Seq, Str}
+import Elf
+import Lexer.{CompileError}
+import Macho
+import Parser
+import Runtime.{Routine}
+import Scope.{Globals, Scope, UNIT, is_core, is_std}
+import Std.Bytes.{Bytes}
+import Std.Process.{
+  Args,
+  EXIT_FAILURE,
+  EXIT_SUCCESS,
+  ExitCode,
+  Stderr,
+  Stdout,
+  SystemArgs,
+  SystemStderr,
+  SystemStdout,
+}
+import Syntax.{ConstantDecl, DataDecl, Decl, FunctionDecl, Module}
+import Table.{Table}
+import Target.{LinuxArm64, MacOsArm64, Target}
+
+## What the compiler tells the user when it does not make a program.
+error Failure(message: String)
+
+type Source(name: String, text: String)
+
+## A module that has been read, with the names it can use.
+type Unit(source: Source, module: Module, scope: Scope)
+
+fn main() -> ExitCode {
+  with SystemArgs, SystemStdout, SystemStderr {
+    args <- Args
+    stdout <- Stdout
+    stderr <- Stderr
+    result = compile(args.list()) escape {
+      Failure(message:) -> {
+        stderr.print_line(message)
+        ""
+      }
+    }
+    if result == "" {
+      EXIT_FAILURE
+    } else {
+      stdout.print(result)
+      EXIT_SUCCESS
+    }
+  }
+}
+
+fn compile(args: List[String]) -> String fails Failure {
+  args match {
+    ["build", ..rest] -> build_for(rest, False)
+    ["test", ..rest]  -> build_for(rest, True)
+    _                 -> fail Failure("usage: (build | test) [--target NAME] { module source }")
+  }
+}
+
+fn build_for(args: List[String], is_test: Bool) -> String fails Failure {
+  args match {
+    ["--target", name, ..rest] -> Target.from_name(name) match {
+      Some(target) -> build(target, sources(rest, []), is_test)
+      None -> fail Failure("error: there is no target #{name}, only macos-arm64 and linux-arm64")
+    }
+    _ -> build(MacOsArm64, sources(args, []), is_test)
+  }
+}
+
+fn sources(args: List[String], acc: List[Source]) -> List[Source] fails Failure {
+  args match {
+    []                   -> List.reverse(acc)
+    [name, text, ..rest] -> sources(rest, [Source(name, text), ..acc])
+    [name]               -> fail Failure("the module #{name} has no source")
+  }
+}
+
+fn build(target: Target, modules: List[Source], is_test: Bool) -> String fails Failure {
+  known = List.fold(modules, from: Table.empty(), f: |m, s| Table.insert(m, s.name, True))
+  units = read(modules, known, [])
+  globals = declare(units)
+  checked = check_units(units, globals, Program(Table.empty(), Table.empty()))
+  program = if is_test { with_tests(checked, units) } else { checked }
+  returns_code = !is_test && main_returns_code(globals)
+  image = Assembler.assemble(Codegen.generate(target, program, returns_code))
+  file = target match {
+    MacOsArm64 -> Macho.executable(image, 0, "main")
+    LinuxArm64 -> Elf.executable(image, 0)
+  }
+  Bytes.to_hex(file)
+}
+
+## The message for a mistake, with its line and column.
+fn located(source: Source, at: Int, message: String) -> Failure {
+  before = Bytes.slice(Bytes.encode_utf8(source.text), 0, at)
+  (line, column) = List.fold(Bytes.to_list(before), from: (1, 1), f: |(line, column), c| {
+    if c == 0x0A { (line + 1, 1) } else { (line, column + 1) }
+  })
+  Failure("error: #{source.name}:#{line}:#{column}: #{message}")
+}
+
+fn read(modules: List[Source], known: Table[String, Bool], acc: List[Unit]) -> List[Unit]
+  fails Failure {
+  modules match {
+    [] -> List.reverse(acc)
+    [source, ..rest] -> {
+      unit = read_module(source, known) escape {
+        CompileError(at:, message:) -> fail located(source, at, message)
+      }
+      read(rest, known, [unit, ..acc])
+    }
+  }
+}
+
+fn read_module(source: Source, known: Table[String, Bool]) -> Unit fails CompileError {
+  module = Parser.parse(source.name, source.text)
+  Unit(source, module, Scope.scope_of(module, known))
+}
+
+fn declare(units: List[Unit]) -> Globals fails Failure {
+  types = loop go(rest: units, g: Scope.no_globals()) {
+    rest match {
+      [] -> g
+      [u, ..rest] -> {
+        g = Scope.declare_types(g, u.module) escape {
+          CompileError(at:, message:) -> fail located(u.source, at, message)
+        }
+        go(rest, g)
+      }
+    }
+  }
+  loop go(rest: units, g: types, next_error: 1) {
+    rest match {
+      [] -> g
+      [u, ..rest] -> {
+        (g, next_error) = Scope.declare_values(g, u.scope, u.module, next_error) escape {
+          CompileError(at:, message:) -> fail located(u.source, at, message)
+        }
+        go(rest, g, next_error)
+      }
+    }
+  }
+}
+
+fn check_units(units: List[Unit], g: Globals, program: Program) -> Program fails Failure {
+  units match {
+    [] -> program
+    [u, ..rest] -> {
+      program = check_decls(u.module.decls, u.scope, g, program) escape {
+        CompileError(at:, message:) -> fail located(u.source, at, message)
+      }
+      check_units(rest, g, program)
+    }
+  }
+}
+
+fn check_decls(decls: List[Decl], scope: Scope, g: Globals, program: Program) -> Program
+  fails CompileError {
+  decls match {
+    [] -> program
+    [decl, ..rest] -> {
+      next = decl match {
+        DataDecl(_) -> program
+        FunctionDecl(f) -> {
+          if Option.is_none(f.body) {
+            if !is_core(scope.module) && !is_std(scope.module) {
+              fail CompileError(f.at, "`@intrinsic` is only for the modules of the library")
+            }
+            program
+          } else {
+            checked = Check.check_function(g, scope, f)
+            Program(functions: Table.insert(program.functions, checked.name, checked), ..program)
+          }
+        }
+        ConstantDecl(c) -> {
+          checked = Check.check_const(g, scope, c)
+          Program(consts: Table.insert(program.consts, checked.name, checked), ..program)
+        }
+      }
+      check_decls(rest, scope, g, next)
+    }
+  }
+}
+
+fn main_returns_code(g: Globals) -> Bool fails Failure {
+  Table.get(g.functions, "Main.main") match {
+    None -> fail Failure("error: there is no function `main` in the module Main")
+    Some(f) -> {
+      if !List.is_empty(f.params) || !List.is_empty(f.fails) {
+        fail Failure("error: `main` takes no parameters and does not fail in this subset")
+      }
+      # Another value than an `ExitCode` is discarded.
+      f.returns == Con("Std.Process.ExitCode", [])
+    }
+  }
+}
+
+## The program whose main runs the test functions and names each one that has passed. A test that
+## does not pass ends the process with its defect.
+fn with_tests(program: Program, units: List[Unit]) -> Program {
+  tests = List.flat_map(
+    units,
+    |u| List.filter_map(u.module.decls, |d| {
+      d match {
+        FunctionDecl(f) -> if f.is_test { Some("#{u.source.name}.#{f.name}") } else { None }
+        _               -> None
+      }
+    }),
+  )
+  body = List.fold(List.reverse(tests), from: Num(0), f: |after, name| {
+    report = Prim("Std.Process.write", [Num(1), Str("#{name} ... ok\n")])
+    Seq(CallFn(name, [], False), Seq(report, after))
+  })
+  main = CoreFn("Main.main", [], body, False, Table.empty())
+  Program(functions: Table.insert(program.functions, "Main.main", main), ..program)
+}

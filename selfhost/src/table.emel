@@ -1,0 +1,110 @@
+# Immutable tables by a String or an Int.
+#
+# A table is a tree where the bits of a key, from the lowest, lead to its node: a 0 to the left and
+# a 1 to the right. The bits of a String are those of its hash. The tree needs no balancing, so a
+# table of a new type adds little code, unlike `Std.Map`.
+
+import Std.Bytes.{Bytes}
+
+pub opaque enum Table[K, V] {
+  Empty
+  Node(key: K, value: V, left: Table[K, V], right: Table[K, V])
+}
+
+pub fn empty[K, V]() -> Table[K, V] {
+  Empty
+}
+
+# ---- By a String ----
+
+pub fn get[V](t: Table[String, V], key: String) -> Option[V] {
+  find(t, hash(key), key)
+}
+
+pub fn insert[V](t: Table[String, V], key: String, value: V) -> Table[String, V] {
+  place(t, hash(key), key, value)
+}
+
+pub fn contains[V](t: Table[String, V], key: String) -> Bool {
+  get(t, key) |> Option.is_some
+}
+
+fn hash(key: String) -> Int {
+  b = Bytes.encode_utf8(key)
+  loop go(i: 0, acc: 17) {
+    Bytes.get(b, i) match {
+      Some(byte) -> go(i + 1, Int.bit_xor(acc, byte) * 0x01000193)
+      # The high bits of a product depend on more of the key than the low ones.
+      None       -> Int.bit_xor(acc, Int.shift_right_unsigned(acc, 15))
+    }
+  }
+}
+
+# ---- By an Int ----
+
+pub fn at[V](t: Table[Int, V], key: Int) -> Option[V] {
+  find(t, key, key)
+}
+
+pub fn set[V](t: Table[Int, V], key: Int, value: V) -> Table[Int, V] {
+  place(t, key, key, value)
+}
+
+# ---- By both ----
+
+## The keys, each one after those of its left subtree. The order depends on what was inserted
+## first, and is the same in every run.
+pub fn keys[K, V](t: Table[K, V]) -> List[K] {
+  keys_onto(t, [])
+}
+
+fn keys_onto[K, V](t: Table[K, V], acc: List[K]) -> List[K] {
+  t match {
+    Empty                         -> acc
+    Node(key:, left:, right:, ..) -> keys_onto(left, [key, ..keys_onto(right, acc)])
+  }
+}
+
+fn find[K: Eq, V](t: Table[K, V], path: Int, key: K) -> Option[V] {
+  t match {
+    Empty -> None
+    Node(key: here, value:, left:, right:) -> {
+      if here == key {
+        Some(value)
+      } else {
+        next = if Int.bit_and(path, 1) == 0 { left } else { right }
+        find(next, Int.shift_right_unsigned(path, 1), key)
+      }
+    }
+  }
+}
+
+fn place[K: Eq, V](t: Table[K, V], path: Int, key: K, value: V) -> Table[K, V] {
+  t match {
+    Empty -> Node(key, value, Empty, Empty)
+    Node(key: here, value: old, left:, right:) -> {
+      after = Int.shift_right_unsigned(path, 1)
+      if here == key {
+        Node(key, value, left, right)
+      } else if Int.bit_and(path, 1) == 0 {
+        Node(here, old, place(left, after, key, value), right)
+      } else {
+        Node(here, old, left, place(right, after, key, value))
+      }
+    }
+  }
+}
+
+@test
+fn finds_what_was_inserted() -> () {
+  names = List.fold(List.range(0, 300), from: empty(), f: |t, i| insert(t, "f#{i}", i))
+  names = insert(names, "f7", -7)
+  assert get(names, "f299") == Some(299)
+  assert get(names, "f7") == Some(-7)
+  assert get(names, "f300") == None
+  assert List.length(keys(names)) == 300
+  numbers = List.fold(List.range(-50, 50), from: empty(), f: |t, i| set(t, i, i * 2))
+  assert at(numbers, -50) == Some(-100)
+  assert at(numbers, 49) == Some(98)
+  assert at(numbers, 50) == None
+}

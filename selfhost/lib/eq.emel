@@ -1,0 +1,2 @@
+@intrinsic
+pub fn eq[A: Eq](a: A, b: A) -> Bool

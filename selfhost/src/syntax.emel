@@ -1,0 +1,118 @@
+# The syntax tree. Every `at` is a byte offset in the module.
+
+## `module` is what is written on the left of `.`, or "".
+pub type Name(module: String, name: String)
+
+pub enum TypeExpr {
+  Named(name: Name, args: List[TypeExpr], at: Int)
+  ## `()` is the tuple without elements.
+  TupleOf(List[TypeExpr])
+  Arrow(List[TypeExpr], TypeExpr)
+}
+
+pub type Expr(node: Node, at: Int)
+
+pub enum Node {
+  IntLit(Int)
+  TextLit(String)
+  ## The parts of a string with interpolation, joined in order. The literal parts are `TextLit`.
+  Interpolate(List[Expr])
+  ## A function, a const or a variable.
+  Variable(Name)
+  Constructor(Name)
+  Call(callee: Expr, args: List[Arg])
+  ## `Name(args, ..base)`.
+  Update(constructor: Name, args: List[Arg], base: Expr)
+  Method(receiver: Expr, name: String, args: List[Arg])
+  Field(Expr, String)
+  Binary(String, Expr, Expr)
+  Negate(Expr)
+  Not(Expr)
+  If(Expr, Expr, Option[Expr])
+  Match(Expr, List[Arm])
+  Escape(Expr, List[Arm])
+  Fail(Expr)
+  Assert(Expr)
+  Block(List[Statement])
+  Lambda(List[Pattern], Expr)
+  Loop(String, List[Arg], Expr)
+  Tuple(List[Expr])
+  ListOf(List[Expr], Option[Expr])
+  ## `with A, B { .. }`.
+  With(List[Name], Expr)
+}
+
+## `label` is "" for a positional argument.
+pub type Arg(label: String, value: Expr)
+
+pub type Arm(pattern: Pattern, guard: Option[Expr], body: Expr)
+
+pub enum Statement {
+  Bind(Pattern, Option[TypeExpr], Expr)
+  Do(Expr)
+  LocalFn(Function)
+  ## `name <- Effect`.
+  Alias(name: String, effect_name: Name, at: Int)
+}
+
+pub enum Pattern {
+  Wildcard
+  Binder(name: String, at: Int)
+  IntPattern(Int)
+  TextPattern(String)
+  ConstPattern(name: Name, at: Int)
+  ## `open` is whether `..` ends the arguments. A label is "" for a positional argument.
+  ConstructorPattern(name: Name, args: List[(String, Pattern)], open: Bool, at: Int)
+  TuplePattern(List[Pattern])
+  ListPattern(List[Pattern], Option[Pattern])
+}
+
+pub type TypeParam(name: String, bounds: List[String])
+
+pub type Param(name: String, ty: TypeExpr)
+
+pub type Function(
+  name: String,
+  type_params: List[TypeParam],
+  params: List[Param],
+  returns: TypeExpr,
+  fails: List[Name],
+  ## `None` for an `@intrinsic` function.
+  body: Option[Expr],
+  is_pub: Bool,
+  is_test: Bool,
+  at: Int,
+)
+
+pub type Variant(name: String, fields: List[Param])
+
+pub enum Kind {
+  EnumKind
+  RecordKind
+  ErrorKind
+}
+  derive Eq
+
+pub type Data(
+  name: String,
+  kind: Kind,
+  type_params: List[TypeParam],
+  variants: List[Variant],
+  derives: List[String],
+  is_pub: Bool,
+  is_opaque: Bool,
+  at: Int,
+)
+
+pub type Constant(name: String, ty: Option[TypeExpr], value: Expr, is_pub: Bool, at: Int)
+
+## `import module.{items}`.
+pub type Import(module: String, items: List[String], at: Int)
+
+pub enum Decl {
+  FunctionDecl(Function)
+  DataDecl(Data)
+  ConstantDecl(Constant)
+}
+
+pub type Module(name: String, imports: List[Import], decls: List[Decl])

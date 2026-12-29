@@ -1,0 +1,180 @@
+# Lays out the routines and the constant strings, and encodes the instructions that refer to them.
+
+import Aarch.{
+  AddressOf,
+  CallTo,
+  Goto,
+  GotoIf,
+  IfNotZero,
+  IfZero,
+  Ins,
+  JumpTo,
+  Mark,
+  Op,
+  TextAt,
+  add_i,
+  word,
+}
+import Runtime.{Routine}
+import Std.Bytes.{Bytes}
+import Table.{Table}
+
+## `texts` start right after `code`, both a whole number of 8 bytes.
+pub type Image(code: Bytes, texts: Bytes)
+
+## Where everything is, in bytes from the start of the code.
+type Layout(
+  routines: Table[String, Int],
+  labels: Table[Int, Int],
+  texts: Table[String, Int],
+  code_size: Int,
+)
+
+## The key of a label of the routine number `routine`.
+fn label_key(routine: Int, label: Int) -> Int {
+  if routine >= 65536 || label >= 32768 { panic("the program is too large") }
+  Int.shift_left(label, 16) |> Int.bit_xor(routine)
+}
+
+## The code has to start at an address that is a multiple of 4096.
+pub fn assemble(routines: List[Routine]) -> Image {
+  (layout, strings) = lay_out(routines)
+  parts = List.map(List.enumerate(routines), |(i, r)| encode_routine(layout, i, r))
+  code = Bytes.concat(parts)
+  padding = zeros(layout.code_size - Bytes.size(code))
+  Image(Bytes.concat([code, padding]), Bytes.concat(strings))
+}
+
+pub fn zeros(count: Int) -> Bytes {
+  bytes_of(List.map(List.range(0, count), |_| 0))
+}
+
+pub fn bytes_of(values: List[Int]) -> Bytes {
+  Bytes.from_list(values) match {
+    Some(b) -> b
+    None    -> panic("a byte is out of range")
+  }
+}
+
+fn size_of(i: Ins) -> Int {
+  i match {
+    Mark(_)         -> 0
+    AddressOf(_, _) -> 8
+    TextAt(_, _)    -> 8
+    _               -> 4
+  }
+}
+
+pub fn round_up(n: Int, to: Int) -> Int {
+  (n + to - 1) / to * to
+}
+
+## The layout, and the objects of the constant strings.
+fn lay_out(routines: List[Routine]) -> (Layout, List[Bytes]) {
+  empty = Layout(Table.empty(), Table.empty(), Table.empty(), 0)
+  placed = List.fold(List.enumerate(routines), from: empty, f: |l, (i, r)| {
+    named = Layout(routines: Table.insert(l.routines, r.name, l.code_size), ..l)
+    List.fold(r.code, from: named, f: |l, ins| {
+      size = l.code_size + size_of(ins)
+      ins match {
+        Mark(label) -> Layout(labels: Table.set(l.labels, label_key(i, label), size), ..l)
+        _           -> Layout(code_size: size, ..l)
+      }
+    })
+  })
+  code_size = round_up(placed.code_size, 8)
+  all = List.flat_map(routines, |r| List.filter_map(r.code, constant_text))
+  (texts, strings, _) = List.fold(all, from: (Table.empty(), [], code_size), f: |acc, s| {
+    (texts, strings, end) = acc
+    if Table.contains(texts, s) {
+      acc
+    } else {
+      object = text_object(s)
+      (Table.insert(texts, s, end), [object, ..strings], end + Bytes.size(object))
+    }
+  })
+  (Layout(texts:, code_size:, ..placed), List.reverse(strings))
+}
+
+fn constant_text(i: Ins) -> Option[String] {
+  i match {
+    TextAt(_, s) -> Some(s)
+    _            -> None
+  }
+}
+
+## The object of a string: the tag, the size, and the bytes up to a whole number of words.
+fn text_object(s: String) -> Bytes {
+  b = Bytes.encode_utf8(s)
+  size = Bytes.size(b)
+  header = bytes_of([255, 255, 255, 255, ..little(size)])
+  Bytes.concat([header, b, zeros(round_up(size, 8) - size)])
+}
+
+## The 4 bytes of `n`, the lowest first.
+pub fn little(n: Int) -> List[Int] {
+  [
+    Int.bit_and(n, 255),
+    Int.bit_and(Int.shift_right_unsigned(n, 8), 255),
+    Int.bit_and(Int.shift_right_unsigned(n, 16), 255),
+    Int.shift_right_unsigned(n, 24),
+  ]
+}
+
+fn encode_routine(layout: Layout, index: Int, r: Routine) -> Bytes {
+  start = Table.get(layout.routines, r.name) |> Option.or(0)
+  words = loop go(rest: r.code, at: start, acc: []) {
+    rest match {
+      []          -> List.reverse(acc)
+      [i, ..rest] -> go(rest, at + size_of(i), encode(layout, index, at, i, acc))
+    }
+  }
+  bytes_of(List.flat_map(words, little))
+}
+
+## Prepends the words of the instruction at `at` to `acc`, the last one first.
+fn encode(layout: Layout, routine: Int, at: Int, i: Ins, acc: List[Int]) -> List[Int] {
+  label = |n| Table.at(layout.labels, label_key(routine, n)) match {
+    Some(to) -> (to - at) / 4
+    None     -> panic("there is no label #{n}")
+  }
+  target = |name| Table.get(layout.routines, name) match {
+    Some(to) -> to
+    None     -> panic("there is no routine #{name}")
+  }
+  i match {
+    Op(w)              -> [w, ..acc]
+    Mark(_)            -> acc
+    Goto(to)           -> [far(word(0x1400, 0), label(to)), ..acc]
+    GotoIf(c, to)      -> [near(word(0x5400, 0) + c, label(to)), ..acc]
+    IfZero(r, to)      -> [near(word(0xB400, 0) + r, label(to)), ..acc]
+    IfNotZero(r, to)   -> [near(word(0xB500, 0) + r, label(to)), ..acc]
+    CallTo(name)       -> [far(word(0x9400, 0), (target(name) - at) / 4), ..acc]
+    JumpTo(name)       -> [far(word(0x1400, 0), (target(name) - at) / 4), ..acc]
+    AddressOf(r, name) -> address(r, at, target(name), acc)
+    TextAt(r, s)       -> address(r, at, Table.get(layout.texts, s) |> Option.or(0), acc)
+  }
+}
+
+## A branch with a distance of 26 bits.
+fn far(base: Int, distance: Int) -> Int {
+  Int.bit_or(base, Int.bit_and(distance, 0x3FFFFFF))
+}
+
+## A branch with a distance of 19 bits.
+fn near(base: Int, distance: Int) -> Int {
+  if distance > 0x3FFFF || distance < -0x40000 { panic("a function is too large") }
+  Int.bit_or(base, Int.shift_left(Int.bit_and(distance, 0x7FFFF), 5))
+}
+
+## `adrp r, page of to; add r, r, offset in the page`. The code starts at the start of a page.
+fn address(r: Int, at: Int, to: Int, acc: List[Int]) -> List[Int] {
+  pages = to / 4096 - at / 4096
+  low = Int.shift_left(Int.bit_and(pages, 3), 29)
+  high = Int.shift_left(Int.bit_and(Int.shift_right(pages, 2), 0x7FFFF), 5)
+  adrp = Int.bit_or(Int.bit_or(word(0x9000, 0), low), high + r)
+  add_i(r, r, to % 4096) match {
+    Op(w) -> [w, adrp, ..acc]
+    _     -> acc
+  }
+}

@@ -1,0 +1,16 @@
+error First
+error Second
+
+fn f() -> Int fails First | Second {
+  fail First
+}
+
+fn g() -> Int fails First {
+  f()
+}
+
+fn main() {
+  _ = g() escape {
+    First -> 0
+  }
+}

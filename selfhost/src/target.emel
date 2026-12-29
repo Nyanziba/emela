@@ -1,0 +1,15 @@
+# The systems that the compiler makes executable files for.
+
+pub enum Target {
+  MacOsArm64
+  LinuxArm64
+}
+  derive Eq
+
+pub fn from_name(name: String) -> Option[Target] {
+  name match {
+    "macos-arm64" -> Some(MacOsArm64)
+    "linux-arm64" -> Some(LinuxArm64)
+    _             -> None
+  }
+}

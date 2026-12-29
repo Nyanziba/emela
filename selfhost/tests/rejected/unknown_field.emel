@@ -1,0 +1,6 @@
+type Place(x: Int)
+
+fn main() {
+  p = Place(1)
+  _ = p.y
+}
