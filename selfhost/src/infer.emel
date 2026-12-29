@@ -142,3 +142,19 @@ pub fn show(ty: Ty) -> String {
     Open(_)       -> "_"
   }
 }
+
+@test
+fn fresh_types_agree_with_individual_allocations() {
+  # Locals and open types share the same counter.
+  (_, initial) = fresh(start())
+  List.each([0, 1, 2, 8], |count| {
+    (batch, after_batch) = fresh_types(initial, count)
+    (rev, after_each) = List.fold(List.range(0, count), from: ([], initial), f: |acc, _| {
+      (types, st) = acc
+      (ty, next) = fresh_type(st)
+      ([ty, ..types], next)
+    })
+    assert batch == List.reverse(rev)
+    assert after_batch.next == after_each.next
+  })
+}

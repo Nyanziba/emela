@@ -424,3 +424,47 @@ fn continues(lexemes: List[Lexeme]) -> Bool {
     _                                                      -> False
   }
 }
+
+fn tokens(source: String) -> List[Token] {
+  lex(source) |> List.map(|l| l.token) escape {
+    CompileError(at:, message:) -> panic("#{at}: #{message}")
+  }
+}
+
+fn lex_error(source: String) -> (Int, String) {
+  {
+    _ = lex(source)
+    panic("the lexer accepted #{source}")
+  } escape {
+    CompileError(at:, message:) -> (at, message)
+  }
+}
+
+@test
+fn symbols_stop_at_their_boundaries() {
+  assert tokens("< = >") == [Symbol("<"), Symbol("="), Symbol(">"), End]
+  # The offset counts bytes, including the two bytes of é.
+  assert lex_error("\"é\" ?") == (5, "unrecognized character")
+  assert lex_error("x ;") == (2, "unrecognized character")
+}
+
+@test
+fn numbers_and_unicode_escapes() {
+  assert tokens("0xaF 0xAf 2147483647") == [Number(175), Number(175), Number(2147483647), End]
+  assert lex_error("x 2147483648") == (2, "the integer is out of the range of Int")
+  assert lex_error("x 0xG") == (2, "malformed number")
+  assert lex_error("x 1.0") == (2, "Float is outside the supported subset")
+  assert tokens("\"\\u{41}\\u{01F600}\"") == [Text("A😀"), End]
+  assert lex_error("\"a\\u{D800}\"") == (2, "not a Unicode scalar value")
+  assert lex_error("\"a\\u{0000041}\"") == (2, "malformed `\\u{...}`")
+}
+
+@test
+fn line_breaks_between_tokens() {
+  List.each(["+", "*", "%", ">=", "|>"], |op| {
+    assert tokens("x\n\n#{op} y") == tokens("x #{op} y")
+  })
+  assert tokens("x\nmatch {") == tokens("x match {")
+  assert tokens("x\n\ny") == [Lower("x"), Newline, Lower("y"), End]
+  assert tokens("\"\"\"\n  a\n    b\n  \"\"\"") == [Text("a\n  b"), End]
+}
