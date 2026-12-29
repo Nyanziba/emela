@@ -49,8 +49,8 @@ impl DynBuilder {
 
     fn import(&mut self, dylib_idx: usize, sym: &str) -> Label {
         let mut flat = 0usize;
-        for d in 0..dylib_idx {
-            flat += self.dylib_syms[d].len();
+        for syms in self.dylib_syms.iter().take(dylib_idx) {
+            flat += syms.len();
         }
         if let Some(pos) = self.dylib_syms[dylib_idx].iter().position(|s| s == sym) {
             return self.stub_labels[flat + pos];

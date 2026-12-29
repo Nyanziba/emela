@@ -1329,10 +1329,10 @@ handler ScopedLog: Log {
 }
 
 handler Adder: Ask {
-  suspend fn ask(n, resume) {
-    st = use State[Int]
+  fn ask(n) {
+    st <- State[Int]
     st.update(|x| x + n)
-    resume(st.get())
+    st.get()
   }
 }
 
@@ -1350,11 +1350,14 @@ fn main() {
   ok_bytes = Bytes.from_hex(hex) == Some(joined) && Bytes.from_base64(b64) == Some(raw) && txt == "日本語"
   ((res, s_out), total) = State.run(0, || {
     State.run("init", || {
-      with ScopedLog, Adder {
-        a = (use Ask).ask(20)
-        b = (use Ask).ask(22)
-        (use State[String]).set("#{a}:#{b}")
-        (use Log).log("ok=#{ok_bytes}")
+      with ScopedLog(), Adder {
+        ask <- Ask
+        state <- State[String]
+        log <- Log
+        a = ask.ask(20)
+        b = ask.ask(22)
+        state.set("#{a}:#{b}")
+        log.log("ok=#{ok_bytes}")
         c = may_fail(True) escape { Boom(code:) -> code }
         b + c
       }
@@ -1365,6 +1368,8 @@ fn main() {
 "##;
 
         let interrupted_escape = r##"
+import Std.Queue.{Queue, QueueClosed}
+
 effect Wait {
   suspend fn wait() -> Int
 }
@@ -1374,7 +1379,11 @@ effect Tag {
 }
 
 handler Ignores: Wait {
-  suspend fn wait(resume) { () }
+  fn wait() {
+    with q = Queue[Int](capacity: 1) {
+      q.take() escape { QueueClosed -> panic("closed") }
+    }
+  }
 }
 
 handler MainTag: Tag {
@@ -1384,8 +1393,9 @@ handler MainTag: Tag {
 }
 
 fn main() -> () uses { Async } {
-  with Ignores, MainTag {
-    n = (use Wait).wait()
+  with Ignores, MainTag() {
+    wait <- Wait
+    n = wait.wait()
     _ = dbg("never #{n}")
   }
 }
@@ -1405,7 +1415,7 @@ handler GuardH: Guard {
 }
 
 fn main() {
-  with GuardH {
+  with GuardH() {
     _ = dbg(Bytes.hex("zz"))
   }
 }
@@ -1422,8 +1432,8 @@ fn main() {
             (
                 "interrupted_escape",
                 interrupted_escape,
-                130,
-                "\"close main\"\ninterrupted\n",
+                101,
+                "\"close main\"\ndefect: deadlock\nnote: the body waits in `take` of `q`\n",
                 false,
             ),
             (
@@ -1440,7 +1450,7 @@ fn main() {
             let fs = MemoryFiles::new([
                 (
                     "/proj/Pome.toml",
-                    "[pome]\nname = \"bytes_m7\"\nversion = \"0.1.0\"\nemela = \"0.29.2\"\n",
+                    "[pome]\nname = \"bytes_m7\"\nversion = \"0.1.0\"\nemela = \"0.29.3\"\n",
                 ),
                 ("/proj/src/main.emel", src),
             ]);

@@ -138,7 +138,9 @@ fn have_js_host() -> bool {
 
 fn fixture(name: &str) -> String {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../emela-codegen-c/tests/programs");
-    let src = std::fs::read_to_string(dir.join(format!("{name}.emel"))).expect("read a program");
+    let src = std::fs::read_to_string(dir.join(format!("{name}.emel")))
+        .expect("read a program")
+        .replace("\r\n", "\n");
     // `asm` has no external functions of a program: print with `dbg`.
     // The const probe must stay pure. dbg now requires Io.
     let src = src.replace("  print(\"probe\")\n", "");
