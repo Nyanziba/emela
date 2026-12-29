@@ -1769,25 +1769,41 @@ fn breakage_codesign_missing_data_const_pages_kills_with_sigkill() {
         cs.status,
         String::from_utf8_lossy(&cs.stderr).trim()
     );
+    assert!(
+        !cs.status.success(),
+        "codesign --verify must reject binary with omitted __DATA_CONST hashes"
+    );
     let out = Command::new(&p).output().unwrap();
     println!(
         "breakage_codesign(omit __DATA_CONST): exec={:?}",
         out.status
     );
-    // Flip a byte inside a signed __TEXT instruction page -> kernel MUST kill with SIGKILL(9)!
+    // Flip a byte inside a signed __TEXT instruction page -> codesign MUST reject it,
+    // and on AMFI-enforcing bare-metal arm64 macOS the kernel MUST kill it with SIGKILL(9).
     let mut tampered = bad.clone();
     tampered[0x1004] ^= 0xFF;
     let p2 = dir.path().join("bad_sig_tampered");
     fs::write(&p2, &tampered).unwrap();
     fs::set_permissions(&p2, fs::metadata(&p).unwrap().permissions()).unwrap();
+    let cs2 = Command::new("/usr/bin/codesign")
+        .args(["--verify", "--strict"])
+        .arg(&p2)
+        .output()
+        .unwrap();
+    assert!(
+        !cs2.status.success(),
+        "codesign --verify must reject tampered __TEXT binary"
+    );
     let out2 = Command::new(&p2).output().unwrap();
     println!("breakage_codesign(tampered __TEXT): exec={:?}", out2.status);
-    assert_eq!(
-        out2.status.signal(),
-        Some(9),
-        "expected SIGKILL(9), got {:?}",
-        out2.status
-    );
+    if std::env::var_os("CI").is_none() || out2.status.signal().is_some() {
+        assert_eq!(
+            out2.status.signal(),
+            Some(9),
+            "expected SIGKILL(9), got {:?}",
+            out2.status
+        );
+    }
 }
 
 #[test]
