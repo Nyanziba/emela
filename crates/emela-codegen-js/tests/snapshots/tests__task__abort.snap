@@ -10,6 +10,8 @@ const $err$Oops = Object.freeze({ show: () => "Oops" });
 
 const Oops$Oops = Object.freeze({ $tag: $err$Oops });
 
+const $c0 = Object.freeze([Option$None, 0]);
+
 function* main() {
   const c$0 = HostClock();
   const $t1 = (yield* Rootstock_Scheduler_scope$any(false, Option$None, (function* (s$1, ev$2) {

@@ -73,6 +73,12 @@ pub const FEATURES: &[Feature] = &[
         stage: Stage::Experimental,
         summary: "The ensure statement and the reserved words `ensure` and `instead`",
     },
+    Feature {
+        name: emela_resolve::FLOAT_MATH,
+        since: "0.30.0",
+        stage: Stage::Experimental,
+        summary: "Correctly rounded `Float.sqrt`",
+    },
 ];
 
 /// `capture-checking`, removed in 0.29 (`[effect.escape]`): its name is accepted with W2304.
