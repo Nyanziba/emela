@@ -546,3 +546,6 @@ fn display_width(s: &str) -> usize {
     render(&doc, HUGE);
     col.get()
 }
+
+#[cfg(test)]
+mod tests;

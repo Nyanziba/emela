@@ -738,3 +738,14 @@ fn fixes_that_do_not_end_are_not_written() {
         ]
     );
 }
+
+/// For W3003 the diagnostic range locates the function. An earlier
+/// private function that could also take an annotation must stay as written.
+#[test]
+fn a_signature_fix_uses_the_diagnosed_name() {
+    let source = "fn helper() { 1 }\n\npub fn ready() { True }\n\npub fn count() { helper() }\n";
+    let expected = "fn helper() { 1 }\n\npub fn ready() -> Bool { True }\n\npub fn count() -> Int { helper() }\n";
+    let (fixed, remaining) = fixed_main(source);
+    assert_eq!(fixed, expected);
+    assert!(remaining.is_empty(), "{remaining:?}");
+}
