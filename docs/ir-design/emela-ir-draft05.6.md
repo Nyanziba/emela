@@ -261,12 +261,15 @@ FactContract =
     Valid {
       apply_site:   SiteId                    // 対象 BindId / RegionId / LoweredOpId
       scope_region: RegionId                  // 命題が成立する有効領域
-      stage_scope:  ValueOnly | NeedsRepr | MachineOnly
+      stage_scope:  ValueOnly | NeedsRepr | ReprReady | MachineOnly
+        // NeedsRepr = Stage 1 未確定（PendingBufferRange 等の未確定ペイロードを保持、仮埋め禁止）
+        // ReprReady = JS 表現確定直後 / Stage 2.1a で実体化成功、または Stage 2.1b 以降に新規生成された表現確定済み事実
+        // MachineOnly = Stage 3 の AliasEpoch 等に依存する機械層事実
       provenance:   ProvenanceId              // ソース側不変識別子（宣言 ID・ソース span・パス種別のみ；IR ID 非保持）
       deps:         FactDepSet                // FactDepKey 集合（AliasEpoch は Stage 3+ 限定）
       dep_versions: Slice<(FactDepKey, u32)>  // FactTable.dep_ver と照合する依存バージョン
       predicate:    FactKind
-      payload:      FactPayload               // 範囲・stride・縮小種別・BufferRange 等
+      payload:      FactPayload               // PendingBufferRange（NeedsRepr 時）/ BufferRange（ReprReady 時）・縮小種別等
     }
   | Invalidated {                             // 軽量 tombstone：生きた IR ID を一切保持しない
       reason_code:  ReasonCode
@@ -320,7 +323,14 @@ FastPathPlan {
   effect_bounds:    EffectBoundSet
 }
 
-BufferRange {
+PendingBufferRange {                    // stage_scope == NeedsRepr 時の未確定ペイロード（仮埋め禁止）
+  logical_alloc_origin: LogicalAllocOrigin
+  element_count:        CountExpr           // max(0, count) 適用後
+  logical_index:        Option<IndexExpr>
+  guard_token:          Option<GuardToken>
+}
+
+BufferRange {                             // stage_scope == ReprReady | MachineOnly 時の確定済みペイロード
   allocation_identity: AllocId              // 生存 allocation の識別子（ValueId 相違だけでは不可）
   accessible_capacity: CapExpr              // 有効アクセス可能容量（byte_offset + byte_length <= capacity）
   byte_offset:         OffsetExpr
@@ -353,7 +363,7 @@ BufferRange {
 | **`BulkByteCompare`**（`Eq` / `LexicographicUnsigned`） | `{VerifiedStdContract, CheckedBufferRange(a), CheckedBufferRange(b)}` ＋ `FlatArray` `Eq` は `ReprPropertyProof(BITWISE_EQ_SAFE)`。**`LexicographicUnsigned` の対象は `Bytes`、または正規 UTF-8 本文バイト列であると証明された `String`（`byte_length` 比較）のみ**（`[trait.builtin]` L206、`[target.string]` L36–44）。本文バイト列のみ（SSO タグ・ポインタ・RC ヘッダ・終端 NUL 除外）。`Eq` は論理長一致先判定（ZST `Array[()]` 要素数違い含む）、`Ord` は `common = min(len_a, len_b)` の符号なしバイト比較→長さ比較 | **C11**: `memcmp`（空長ガード）<br>**WASM**: WASI 0.3 外部インポートを増やさず**内部バイト比較ループまたは通常経路**<br>**JS**: `Bytes`（`Uint8Array`）の内部比較ループのみ（**UTF-16 `String` `Ord` 禁止**；U+E000/U+10000 順逆転回避）<br>**Assembly**: SIMD 比較 | `Float`・パディング/不活性 payload 含有型・ユーザー定義 `Eq`・`FlatArray` `Ord`・JS UTF-16 `String` `Ord` は自動拒否 |
 | **`BulkScan`** | **`{VerifiedStdContract, CheckedBufferRange, InBoundsAccess, ByteEqualityPredicate, ShortCircuitOrder}`** ＋ **`FlatArray` 走査（`Array.find_index` 等）は `ReprPropertyProof(BITWISE_EQ_SAFE(TypeId, EqImplId, ReprId, TargetABI))` 必須**。1B 要素・探索値 `0..=255`・`String` は非空 ASCII `0..=127` 限定（`""` 書記素分割禁止、`[api.string]` L126–127）。`find_index` は最初の一致 `Some(i)`／空列・不一致は `None`、`contains` は `Bool` | **C11**: `memchr`（空長ガード）<br>**WASM**: 内部走査ループまたは通常経路<br>**JS**: `Bytes`=`Uint8Array.indexOf`（空・未発見規則整合）<br>**Assembly**: SIMD スキャン | 独自 `impl Eq` ニュータイプ（例：`type Ci(b: UInt8)`）や非等値述語（例：`bit_and(x,1)==1`）・先行 defect 述語を完全排除。マルチバイト UTF-8 候補探索は候補後全バイト照合を行う別経路へ分離 |
 | **`StringConcatN` / `BytesConcatN`** | `{VerifiedStdContract, CheckedBufferRange, FreshBufferAlloc}` ＋ 左→右評価完了＋元連結木の途中長さ検査位置（ヘッダ・NUL・`size_t`、`Bytes` 最大長 `2^31 - 1`［`[ext.boundary]` L130］） | 各ターゲットの単一確保高速連結 API | `EMELA_LIB_DIR` 差し替え未検証時は融合禁止。オーバーフロー不能証明時のみ検査統合 |
-| **`DenseLoopKernel`**（5 種別） | **全種別共通必須**：`{KernelOrigin /* VerifiedStdContract \| SourceLoop(RegionId) */, PureNoInterruptRegion, AffineTripCount /* ④は最大反復数 */, InBoundsAccess, NoLoopCarriedMemoryDep}`<br>① **`IndependentMap`**：＋ **`{ (FreshOutputAlloc ＋ RETURNS_FRESH_ARRAY ＋ DisjointBuffers(dst, srcs)) | (UniqueInPlaceOutput(array_phi) ＋ DisjointBuffers(array_phi, other_srcs)), NoLoopCarriedSsaDep(iv_set, allowed_unique_array_phi?, None) }`**<br>② **`OrderedFold`**：＋ `{NoLoopCarriedSsaDep(iv_set, None, Some(acc_phi)), ReductionShape(StrictBinary64Ordered \| CustomOrdered)}`（順序固定スカラー実行限定）<br>③ **`ReassociableReduction`**：＋ `{NoLoopCarriedSsaDep(iv_set, None, Some(acc_phi)), ReductionShape(WrappingIntAdd \| BitAnd \| BitOr \| BitXor)}`（厳密正規形 `acc_next = op(acc, g(...))`・初期値 1 回・部分レーン単位元・空入力＝初期値）<br>④ **`OrderedScan`**：＋ `{ShortCircuitOrder, NoLoopCarriedSsaDep(iv_set, None, None)}`<br>⑤ **`StructuredFor`（予約種別）**：現行 `#155` 保守対応（`n+1` 箇所 `InterruptPoint`）下では**常時標準構造化 `Loop` へ降格**。`#155` の結論または正当な証明で `InterruptPoint` 除去かつ `break` なしの場合、または中断点保持外側ループと中断点なし内側カーネルを分離した場合のみ採用（根拠のない `InterruptPoint` 削除禁止） | Stage 2.1b で構造化 `Loop` へ展開後：<br>**C11**: Stage 3 で `C11KernelOutline`（`restrict` 付き `static` 関数；捕捉値・暗黙 RC 含む非重複必須）<br>**Assembly**: Stage 2.7 で `Core.SIMD` 化（閉ループ・末尾処理・証明保持）→ Stage 3 出力<br>**WASM**: インライン展開済みスカラーループ<br>**JS**: Stage 1 出口の JS 向け展開 | 辞書フォールバック・条件未達時は Stage 2.1b 以前に通常経路（Stage 2.2 以降は所有権同一かつ意味論同値のスカラーループ）。一般ループ補助経路も必ず `FastPathPlan`＋`required_facts` を生成 |
+| **`DenseLoopKernel`**（5 種別） | **全種別共通必須**：`{KernelOrigin /* VerifiedStdContract \| SourceLoop(RegionId) */, PureNoInterruptRegion, AffineTripCount /* ④は最大反復数 */, InBoundsAccess, NoLoopCarriedMemoryDep}`<br>① **`IndependentMap`**：＋ **`{ (FreshOutputAlloc ＋ RETURNS_FRESH_ARRAY ＋ DisjointBuffers(dst, srcs)) \| (UniqueInPlaceOutput(array_phi) ＋ DisjointBuffers(array_phi, other_srcs)), NoLoopCarriedSsaDep(iv_set, allowed_unique_array_phi?, None) }`**<br>② **`OrderedFold`**：＋ `{NoLoopCarriedSsaDep(iv_set, None, Some(acc_phi)), ReductionShape(StrictBinary64Ordered \| CustomOrdered)}`（順序固定スカラー実行限定）<br>③ **`ReassociableReduction`**：＋ `{NoLoopCarriedSsaDep(iv_set, None, Some(acc_phi)), ReductionShape(WrappingIntAdd \| BitAnd \| BitOr \| BitXor)}`（厳密正規形 `acc_next = op(acc, g(...))`・初期値 1 回・部分レーン単位元・空入力＝初期値）<br>④ **`OrderedScan`**：＋ `{ShortCircuitOrder, NoLoopCarriedSsaDep(iv_set, None, None)}`<br>⑤ **`StructuredFor`（予約種別）**：現行 `#155` 保守対応（`n+1` 箇所 `InterruptPoint`）下では**常時標準構造化 `Loop` へ降格**。`#155` の結論または正当な証明で `InterruptPoint` 除去かつ `break` なしの場合、または中断点保持外側ループと中断点なし内側カーネルを分離した場合のみ採用（根拠のない `InterruptPoint` 削除禁止） | Stage 2.1b で構造化 `Loop` へ展開後：<br>**C11**: Stage 3 で `C11KernelOutline`（`restrict` 付き `static` 関数；捕捉値・暗黙 RC 含む非重複必須）<br>**Assembly**: Stage 2.7 で `Core.SIMD` 化（閉ループ・末尾処理・証明保持）→ Stage 3 出力<br>**WASM**: インライン展開済みスカラーループ<br>**JS**: Stage 1 出口の JS 向け展開 | 辞書フォールバック・条件未達時は Stage 2.1b 以前に通常経路（Stage 2.2 以降は所有権同一かつ意味論同値のスカラーループ）。一般ループ補助経路も必ず `FastPathPlan`＋`required_facts` を生成 |
 
 #### (4) 消費後まで閉じたフェイルクローズ失効 ＆ 証明付き高速化命令 ＆ 3 値 Verifier
 
@@ -449,7 +459,7 @@ BufferRange {
    - **8b（任意最適化・`OptPolicy` 連動）**：範囲解析・BCE・論理 CFG 正常完了支配 CSE・**`guard` 証拠トークン付き `DivUnchecked` / `DivNonZero` / `UnsignedDivUnchecked` / `UnsignedRemUnchecked` / `ShiftInRange` / `NoWrap`**（DCE は `Dev` のみ省略可）。`emit_facts == true` 時のみ、新たに可視化された ③ 解析由来 `VerifiedFact`（`InBoundsAccess` / `CheckedBufferRange` / `AffineTripCount` / `NoLoopCarriedMemoryDep` / `NoLoopCarriedSsaDep` 等）を 2 回目付与・再証明し、`rev_deps` / `dep_ver` を更新する。
 9. **（必須、`StaticConst` 予算は `OptPolicy` 連動）`dbg[A]` 具象展開**（宣言順フィールド名保持）・**`Assert` 降下**（`AssertInstance(AssertSiteId, InstanceId)`、左→右 1 回評価、`False` 時のみ `inspect` 呼出）・**`StaticConst` 昇格**（`OptPolicy` ステップ/サイズ予算・`!RETURNS_FRESH_ARRAY`）・`ValueSig` SCC freeze。
 10. **（必須）全ターゲット共通 `ValueVerifier`（JS 分岐前必須）**：能力非リーク（value/error/`R`/closure env/外側固定型）、論理 CFG 支配、**`guard` 証拠トークン支配**、**Value 層で判定可能な `Valid` 事実の 3 値 `Proved` 検証（`PendingRepr` は許容し、非 `Proved` な Value 層 `Valid` はエラー；`FactTable` 空時は再証明のみ省略し §2.4(4) の空テーブル整合カウンタ不変条件を検証）**、評価順、`AssertSiteId` / `AssertInstance`、自己末尾再帰 `Loop` 化、配列 O(1) 義務非破壊を検証。
-- **ターゲット出口 ①：JS バックエンド** → `ValueVerifier` → **JS 表現確定 ＋ 全 `NeedsRepr` 事実の実体化（`OptPolicy.emit_facts == true` 時のみ `CheckedBufferRange`・`InBoundsAccess`・`DisjointBuffers`・`ReprPropertyProof`・`AllZeroFillConstant` を確定して `Valid` 化、`rev_deps`/`dep_ver` 更新；`false` 時は無生成、実体化・証明不能は tombstone 化＆降格）** → **JS 専用 `FastPathPlan` 適合判定（`AdoptionPoint = JsExit`）＆境界降下**（最適化 ON/OFF フラグを参照せず、`FactTable` 空なら自動的に `canonical` 降下；`PendingRepr` / `NeedsRepr` を完全解消）→
+- **ターゲット出口 ①：JS バックエンド** → `ValueVerifier` → **JS 表現確定 ＋ 全 `NeedsRepr` 事実の実体化（`OptPolicy.emit_facts == true` 時のみ `FreshOutputAlloc`・`FreshBufferAlloc`・`CheckedBufferRange`・`InBoundsAccess`・`DisjointBuffers`・`ReprPropertyProof`・`AllZeroFillConstant` の `PendingBufferRange` 等を確定して `stage_scope: NeedsRepr → ReprReady` へ遷移、`rev_deps`/`dep_ver` 更新；`false` 時は無生成、実体化・証明不能は tombstone 化＆降格）** → **JS 専用 `FastPathPlan` 適合判定（`AdoptionPoint = JsExit`）＆境界降下（JS 出口での `DenseLoopKernel` 展開で新規生成される事実も展開と同一トランザクションで初期状態 `ReprReady` として生成・登録する；最適化 ON/OFF フラグを参照せず、`FactTable` 空なら自動的に `canonical` 降下；`PendingRepr` / `NeedsRepr` を完全解消）** →
   - **JS 外部境界コピー契約（外部関数戻り値・非同期解決値・コールバック引数・`@export` 引数すべてに適用、`[target.js.value]` L41–60、`[ext.boundary]` L93–96）**：
     - **`Bytes` 受取**：`instanceof Uint8Array` を検証し、**`byteOffset` から正確に `byteLength` バイト（`[byteOffset, byteOffset + byteLength)`）を防御的コピー**（ホストの `ArrayBuffer` へのビュー保持禁止）。
     - **`Array[A]` 受取**：`Array.isArray` を検証し、**新規配列コピー＋各要素の再帰変換**（`String` サロゲート正規化・sparse Array hole → `undefined`・`UInt8`/`UInt`/`UInt64` 範囲 defect）。内部 TypedArray 最適化による境界検証迂回を禁止。
@@ -471,9 +481,9 @@ BufferRange {
      | `InlineSSO.Heap` | RC 増加 | RC 減少 |
      | `Niche`（非ペイロード） | 値コピー | no-op |
 
-   - **1a. 全 `NeedsRepr` 事実の実体化（`OptPolicy.emit_facts == true` 時のみ）**：確定した `ReprId`・`stride`・`alignment`・`accessible_capacity`・`AllocId`・`TypeLayout`・`TargetABI` に基づき、**すべての `NeedsRepr` 事実（`CheckedBufferRange`・`InBoundsAccess`・`DisjointBuffers`・`ReprPropertyProof`・`AllZeroFillConstant`）を実体化して `Valid` 化**（`rev_deps` / `dep_ver` 更新）する。`emit_facts == false` 時は無生成、実体化・証明できない事実は即 tombstone 化し計画を次段で降格する。
+   - **1a. 全 `NeedsRepr` 事実の実体化（`OptPolicy.emit_facts == true` 時のみ）**：確定した `ReprId`・`stride`・`alignment`・`accessible_capacity`・`AllocId`・`TypeLayout`・`TargetABI` に基づき、**すべての `NeedsRepr` 事実（`FreshOutputAlloc`・`FreshBufferAlloc`・`CheckedBufferRange`・`InBoundsAccess`・`DisjointBuffers`・`ReprPropertyProof`・`AllZeroFillConstant`）の `PendingBufferRange` 等を実体化して `stage_scope: NeedsRepr → ReprReady` へ遷移**（`rev_deps` / `dep_ver` 更新）する。`emit_facts == false` 時は無生成、実体化・証明できない事実は即 tombstone 化し計画を次段で降格する。
 - **1b. `FastPathPlan` 採否確定（`AdoptionPoint = ResourcePreFreeze`）＆ `DenseLoopKernel` `body_slot` 構造化 `Loop` 展開（Stage 2.2 共同固定点より前；`FactTable` 空なら O(1) no-op）**：
-  - Stage 2.1 / 2.1a で確定した `Repr`・実体化済み全 `Valid` 事実・効果許可リストのみを用いて、すべての `PendingRepr` 計画を **`Adopted { point: ResourcePreFreeze, ... }`** または **`Downgraded(reason_code)`**（`canonical_fallback` 選択）へ確定し、不採用側を即座に IR から削除・`rev_deps` 登録解除・失効事実の tombstone 化（削除済み ID を構造上保持しない）。**`body_slot` の構造化 `Loop` 展開で新規生成される領域・アクセス・帰納変数の事実（`AffineTripCount` / `InBoundsAccess` / `CheckedBufferRange` / `NoLoopCarriedMemoryDep` / `NoLoopCarriedSsaDep` 等）は展開と同一トランザクションで生成・登録する。**
+  - Stage 2.1 / 2.1a で確定した `Repr`・実体化済み全 `Valid` 事実（`ReprReady`）・効果許可リストのみを用いて、すべての `PendingRepr` 計画を **`Adopted { point: ResourcePreFreeze, ... }`** または **`Downgraded(reason_code)`**（`canonical_fallback` 選択）へ確定し、不採用側を即座に IR から削除・`rev_deps` 登録解除・失効事実の tombstone 化（削除済み ID を構造上保持しない）。**`body_slot` の構造化 `Loop` 展開で新規生成される領域・アクセス・帰納変数の事実（`AffineTripCount` / `InBoundsAccess` / `CheckedBufferRange` / `NoLoopCarriedMemoryDep` / `NoLoopCarriedSsaDep` 等）は展開と同一トランザクションで生成・登録する（初期状態 `ReprReady`、Stage 3 の `AliasEpoch` 依存事実は `MachineOnly`）。**
   - `DenseLoopKernel` のコールバック本体 `body_slot` を構造化 `Loop` へ展開し、捕捉値の所有権を次の 4 パターンで厳密処理する（0 反復・全異常出口を含む）：
 
     | 捕捉形態 | ループ内利用・終了時処理 |
@@ -497,7 +507,7 @@ BufferRange {
    - （必須）線形 `Unique` トークン（動的 `rc == 1` かつ静的生存 `Borrow` 空、一般クロージャ消費規約による捕捉値 `Move` 含む、`RequiresO1Unshared` サイト直前の余剰 RC 消費）。
    - （コード本体パレート・`Dev` のみ省略可）**`..expr` レコード更新の `Reuse` その場上書き**（`type` / `error` / フィールド付き `handler` 共通）：明示フィールド式を左→右評価した後に `..expr` を最後評価（`[dyn.order]` L8）。**明示フィールドと `..expr` が正常完了するまで旧オブジェクトを変更しない**。`BoxedHeap` で **線形 `Unique<Record>`（フィールド由来の `BytesBorrowSlice` を含む全生存 `Borrow` 終了を、所有元 ID と静的な借用生存区間で追跡し、Stage 3 で `AliasEpoch` へ射影）**を取得でき、`ReprId`/`TypeLayout` 一致なら変更フィールドのみ上書きし旧値のみ `Drop`（継承フィールドの `Dup`/`Drop` ゼロ）；`AllocationClass` のみ一致（型引数変化等、`[data.type]` L59）なら同じ `Unique<Record>` 前提で通常 `Reuse`；不一致または非 `Unique` なら新規割当。`UnboxedValue` は 1→N 展開で既に無割当。
    - （必須）**非再帰 `Drop`**：`rc == 0` の `DeadButAllocated` ノードを RC ヘッダ／`RcShape` 予約リンク欄で作業リストへ連結 → 子の参照を処理 → 最後に物理 `free`（UAF ゼロ・O(1) スタック；`InlineSSO` は上記タグ別表に従う）。
-   - （`OptPolicy` 連動）**Core `List`-TRMC（高速化専用）**：`ResSig` 維持ラッパ＋内部ワーカー、安全空センチネル初期化で全 `ExitSet \ {Normal}`（`InterruptPoint` 含む）に安全化。Opt-In 汎用 ADT TRMC。任意でブロック内 `BindNode` を 1 回線形化（`FactTable`・`rev_deps`・`dep_ver`・`counters` 原子張り替え）。
+   - （`OptPolicy` 連動）**Core `List`-TRMC（高速化専用）**：`ResSig` 維持ラッパ＋内部ワーカー、安全空センチネル初期化で全 `ExitSet \ {Normal}`（`InterruptPoint` 含む）に安全化。Opt-In 汎用 ADT TRMC。任意でブロック内 `BindNode` を 1 回線形化（`FactTable`・`rev_deps`・`dep_ver`・関数ヘッダ常設の `FuncFactCounters` 原子張り替え）。
    - **`TargetFastPathTable` 最終適合判定（`FactTable` 空なら O(1) no-op）**：Stage 2.1b で展開・固定点・RC 挿入済みの本体に対して、確定済み `Unique`・`BorrowNoEscape`・`rev_deps` を照合し、下位高速化 API 経路を確定する。**Stage 2.2 以降の不適合・失効時の降格先は `canonical_fallback` ではなく、同一オペランド・`UseMode`・所有権・`ExitSet` かつ意味論同値なスカラーループ**に限定し、§5 `OptRemark(FastPathDowngraded)` へ記録する。
 6. **`Frame` 構築（必須）＋ Frame Packing（`OptPolicy.frame_packing_level` 連動、`Dev` 省略時も同一 `pc` 初期化/`Drop` 表は厳密維持）**：
    - `SUSPENDS_OUTWARD | HAS_INTERNAL_SUSPEND` のみ。全中断点・全 `UnwindEdge`・cleanup 経路を含む生存解析に基づき、生存期間の重ならない変数を同型スロットまたは C11 `union` 状態構造体へ重ね合わせる。`Completion`・`cleanup_cursor`・入れ子 `mask_bound` 退避・`release_pc`・`wait_slot` を収容する。
