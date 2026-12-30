@@ -1,4 +1,4 @@
-# Emela IR 設計案 — DRAFT 05.5（OptPolicy・Lowering 分離・ダイレクト引き渡し凍結候補版）
+# Emela IR 設計案 — DRAFT 05.6（OptPolicy・Lowering 分離・ダイレクト引き渡し凍結候補版）
 
 ## 0. 位置づけ・前提・役割分担・`OptPolicy`・Non-Goals・将来拡張の境界
 
@@ -23,11 +23,11 @@
 4. **4 軸重みベクトル由来の `BuildProfile` / `OptPolicy`（非規範コンパイラ設定）**：
    - **位置づけ**：実行意味論を一切変えない非規範設定（`--profile` サンプリングプロファイリング `[cmd.profile]` とは別物）。
    - **4 軸重みベクトルと名前付きプリセット**：`CostWeights { time, runtime_mem, binary_size, compile_time }` を裏付けとする 5 プリセット（**`Speed` / `Balanced` / `Size` / `LowMemory` / `Dev`**）を提供し、ターゲット別既定を持つ（例：Native 既定 `Balanced`、WASM は `binary_size` 重視寄り、`LowMemory` は `runtime_mem` / Frame Packing 重視、`Dev` は `compile_time` 最優先・`emit_facts: false`）。
-   - **決定的 1 回変換（`derive_opt_policy(CostWeights, Target) → OptPolicy`）**：各パスで生の重みをアドホック評価せず、コンパイル開始時に単一の不変 **`OptPolicy`** へ決定的に 1 回変換する。含まれるパラメータは、単相化予算・辞書フォールバック閾値・インライン／CPS スプライス閾値・小 `release` 複製閾値・`StaticConst` ステップ/サイズ予算・`C11KernelOutline` / `Core.SIMD` 閾値・`Frame Packing` 優先度（`frame_packing_level`）・Opt-In 採否・**`emit_facts: bool` / `enable_fact_harvest: bool`**・連結融合（Stage 1.5）・コード本体側パレート優位パスの採否・`List`-TRMC 有効化・`cc_opt_level`（`Speed: -O3` / `Balanced: -O2` / `Size: -Os` / `LowMemory: -Oz` → `-Os` 固定順 / `Dev: -O0`；**`[cmd.compiler]`・`[target.native.cc]` 整合のため `EMELA_CC` 実行時プローブは禁止し、`flags` はコンパイラ非依存に静的決定して `emela build` / `emela compiler emit` で共有する。現行最小要件下では未規定 `-O*`/`-ffp-contract=off` を既定 `flags` へ混入させず、[#175](https://github.com/emela-lang/spec/issues/175) 決着に対するパラメータ化契約とする**）。
+   - **決定的 1 回変換（`derive_opt_policy(CostWeights, Target) → OptPolicy`）**：各パスで生の重みをアドホック評価せず、コンパイル開始時に単一の不変 **`OptPolicy`** へ決定的に 1 回変換する。含まれるパラメータは、単相化予算・辞書フォールバック閾値・インライン／CPS スプライス閾値・小 `release` 複製閾値・`StaticConst` ステップ/サイズ予算・`C11KernelOutline` / `Core.SIMD` 閾値・`Frame Packing` 優先度（`frame_packing_level`）・Opt-In 採否・**`emit_facts: bool` / `enable_fact_harvest: bool`**・連結融合（Stage 1.5）・コード本体側パレート優位パスの採否・`List`-TRMC 有効化・`cc_opt_level`（`Speed: -O3` / `Balanced: -O2` / `Size: -Os` / `LowMemory:` [#175](https://github.com/emela-lang/spec/issues/175) で `-Oz` が必須化されれば `-Oz` 単一、`-Os` のみ必須化なら `-Os` 単一［両同時出力なし］ / `Dev: -O0`；**`[cmd.compiler]`・`[target.native.cc]` 整合のため `EMELA_CC` 実行時プローブは禁止し、`flags` はコンパイラ非依存に静的決定して `emela build` / `emela compiler emit` で共有する。現行最小要件下では未規定 `-O*`/`-ffp-contract=off` を既定 `flags` へ混入させず、[#175](https://github.com/emela-lang/spec/issues/175) 決着に対するパラメータ化契約とする**）。
    - **`derive_opt_policy` の必須事後条件**：**`emit_facts == false ⇒ enable_fact_harvest == false && Stage 1.5（連結融合）無効 && Stage 1.7（Opt-In）無効 && Stage 2.7（Core.SIMD）無効 && C11KernelOutline（補助経路含む）無効`**。
    - **局所判断（決定的固定小数／整数演算）**：局所コスト判定では **`time` 項のみ**に、① **静的ループ深度**（hotness 推定）、② **cold 経路（defect / panic / assert 失敗 / unwind cleanup）での強制サイズ優先**（`time` 倍率抑止に加え、**サイズ増加を伴う変形を明示拒否する別条件**を適用）、③ **前座パス（クロージャ／定数引数インライン等）の後続簡約ボーナス**を掛け合わせる。
    - **重み非依存の 3 つのハード境界（全プリセット共通の不変条件）**：
-     1. **SPEC MUST 義務（ハード制約、`Dev` 含む全プリセット常時必須）**：`Array.set` O(1) MUST（`LayoutWitness` 適用不可時の強制単相化・`RETURNS_FRESH_ARRAY` 共有禁止・`RequiresO1Unshared`・一般クロージャ環境 `rc == 1` `Move`・`EnsureUnique` その場更新）、**`List`（`[api.list]` L63–74：O(1) `head`/`tail`/`[x, ..rest]`・`append` 尾部共有・全演算定数スタック）・`Map`/`Set`（`15-stdlib.md` L113：O(log n) 計算量と木深さ）**、自己末尾再帰 `Loop` 化、非再帰 `Drop`、安全整数/シフト/厳格 binary64/`guard` 意味論、`count`/`checked_mul`/容量包含/空長ガード実行、全 `with`/`release`/`Tasks`/`Background`/`Generator`/`HostPin`/外部境界契約。
+     1. **SPEC MUST 義務（ハード制約、`Dev` 含む全プリセット常時必須）**：`Array.set` O(1) MUST（`LayoutWitness` 適用不可時の強制単相化・`RETURNS_FRESH_ARRAY` 共有禁止・`RequiresO1Unshared`・一般クロージャ環境 `rc == 1` `Move`・`EnsureUnique` その場更新）、**`List`（`[api.list]` L63–74：O(1) `head`/`tail`/`[x, ..rest]`・`append` 尾部共有・全演算定数スタック）・`Map`/`Set`（`15-stdlib.md` L113：`get`/`insert`/`remove`/`update`/`contains` は O(log n)、`from_list`/`union` は O(n log n) 以下、その他は O(n)、木深さは O(log n)）**、自己末尾再帰 `Loop` 化、非再帰 `Drop`、安全整数/シフト/厳格 binary64/`guard` 意味論、`count`/`checked_mul`/容量包含/空長ガード実行、全 `with`/`release`/`Tasks`/`Background`/`Generator`/`HostPin`/外部境界契約。
      2. **実行意味論・計算量義務・外部/正規境界 ABI 不変性**：**全プリセット（`Dev` 含む）で不変とする対象は「実行結果（出力・エラー・defect・評価順・SPEC MUST 計算量義務）・外部 ABI・正規型レイアウト（同一具象型の `Repr`/`TypeLayout`・SSO 幅・`FlatArray`・`struct Hdr h`）・統一クロージャ ABI・共有境界 ABI」とする。** どの内部実体を単相化するか／辞書フォールバックするか（正規境界へのアダプタ経由で所有権と計算量義務を保存）のみ `OptPolicy` 予算に依存する。
      3. **パレート優位パスの区分**：レイアウト系パレートパス（ニュータイプ消去・フィールド並び替え・拡張 Niche 圧縮）は上記正規型レイアウト不変性のため **`Dev` 含む全プリセットで常時有効**とする。レイアウト／ABI 非依存のコード本体・解析側パレートパス（DCE、SPEC MUST 外の `..expr` レコード `Reuse`、非逃避 `Bytes.slice` ゼロコピー借用、`State`→SSA 昇格、`Frame Packing` 等）は `Speed` / `Balanced` / `Size` / `LowMemory` で常時有効とし、**`Dev` のみコンパイル時間短縮のため一部省略可**とする。
 5. **現実的な性能目標・物理メモリ契約**：
@@ -42,7 +42,7 @@
 
 | テーブル | 役割と契約 |
 |---|---|
-| `TypeTable` / `ReprTable` | 論理型 `TypeId(u32)` と表現 `ReprId(u32)` を分離。**1 段階確定（`CandidateRepr → FinalRepr` 分離を廃止し、逃避・借用解析に非依存。同一具象型の正規 `Repr`/`TypeLayout` は `OptPolicy` に関わらず不変。再帰型のみ先にサイズ依存グラフの SCC で固定幅 `BoxedHeap` へ切断し、残る DAG 上で確定する）**。`Array[A]` は **AoS `FlatArray` 固定**。**型引数を含む全多相コンテナ（`Array` / `List` / `Map` / `Set` およびユーザー定義総称コンテナ）は辞書フォールバック時もコンテナ自体の `ReprId` を維持し `LayoutWitness` 経由で直接操作する。要素数比例の O(n) コンテナ再構築 `Coerce` を厳禁とし、`Coerce(val, from_repr, to_repr)` は裸の単一 `A` 値の O(1) 変換のみ許可する。** 表現種別は `Scalar` / `UnboxedValue`（同一 SCC 外の非再帰 1 フィールド `type` 消去・非 `@external` フィールド自動並び替え・単調縮小する拡張 Niche 圧縮含む）/ `MixedUnboxed` / `InlineSSO`（短い `String`/`Bytes`）/ `BoxedHeap` / `OpaqueBoxed` / `UniformClosure`。下位高速化引き渡し判定用の**表現性質述語**を次の 3 つに厳密分離する：<br>• **`TRIVIAL_BITWISE_COPY(ReprId)`**：同一 `ReprId` 間で、RC・`HostPin`・所有権操作（`Dup`/`Drop`）を一切持たず、対象バイト範囲が有効であること（`InlineSSO` は Heap arm に RC を持つため除外、`OpaqueBoxed` も既定除外）。<br>• **`BITWISE_EQ_SAFE(TypeId, EqImplId, ReprId, TargetABI)`**：裸の `ReprId` ではなく **`(TypeId, EqImplId, ReprId, TargetABI)` をキーとする名目＋ABI 述語**。「`TypeId` の全有効値について、意味論上の `Eq`（`EqImplId`）と比較対象バイト列の一致が**双方向に同値**である」と定義する。条件：① `EqImplId` が再帰的にコンパイラ所有または `derive Eq`（ユーザー定義 `impl Eq` を含むニュータイプ消去型 `type Mod7(n: Int)` や `type Ci(b: UInt8)` 等を確実に除外）、② 値によって内容が一意に定まらない**全バイト（初期化済みを含むパディング・`enum` の不活性バリアントペイロード・未使用領域）**、`Float`（NaN / ±0.0）、ヒープポインタ・RC ヘッダを完全除外、③ `OpaqueBoxed` / `InlineSSO` / `MixedUnboxed` は既定拒否（本文バイトのみの正規表現を個別証明した arm のみ別途許可）。<br>• **`ZERO_BIT_VALID(ReprId)`**：純粋に「全 0 バイト列が `ReprId` の有効な正規表現である」という型・表現のみの性質（**「充填値との一致」は含めず**、§2.4 `AllZeroFillConstant` で別途証明する）。 |
+| `TypeTable` / `ReprTable` | 論理型 `TypeId(u32)` と表現 `ReprId(u32)` を分離。**1 段階確定（`CandidateRepr → FinalRepr` 分離を廃止し、逃避・借用解析に非依存。同一具象型の正規 `Repr`/`TypeLayout` は `OptPolicy` に関わらず不変。再帰型のみ先にサイズ依存グラフの SCC で固定幅 `BoxedHeap` へ切断し、残る DAG 上で確定する）**。`Array[A]` は **AoS `FlatArray` 固定**。**型引数を含む全多相コンテナ（`Array` / `List` / `Map` / `Set` およびユーザー定義総称コンテナ）は辞書フォールバック時もコンテナ自体の `ReprId` を維持し `LayoutWitness` 経由で直接操作する。要素数比例の O(n) コンテナ再構築 `Coerce` を厳禁とし、裸の単一 `A` 値の O(1) 変換には `CoerceScalar(val, from_repr, to_repr)` を用いる（逃避 `BytesBorrowSlice` の O(len) 実体化は別語彙 `MaterializeBytesSlice(base, off, len)` を用いる）。** 表現種別は `Scalar` / `UnboxedValue`（同一 SCC 外の非再帰 1 フィールド `type` 消去・非 `@external` フィールド自動並び替え・単調縮小する拡張 Niche 圧縮含む）/ `MixedUnboxed` / `InlineSSO`（短い `String`/`Bytes`）/ `BoxedHeap` / `OpaqueBoxed` / `UniformClosure`。下位高速化引き渡し判定用の**表現性質述語**を次の 3 つに厳密分離する：<br>• **`TRIVIAL_BITWISE_COPY(ReprId)`**：同一 `ReprId` 間で、RC・`HostPin`・所有権操作（`Dup`/`Drop`）を一切持たず、対象バイト範囲が有効であること（`InlineSSO` は Heap arm に RC を持つため除外、`OpaqueBoxed` も既定除外）。<br>• **`BITWISE_EQ_SAFE(TypeId, EqImplId, ReprId, TargetABI)`**：裸の `ReprId` ではなく **`(TypeId, EqImplId, ReprId, TargetABI)` をキーとする名目＋ABI 述語**。「`TypeId` の全有効値について、意味論上の `Eq`（`EqImplId`）と比較対象バイト列の一致が**双方向に同値**である」と定義する。条件：① `EqImplId` が再帰的にコンパイラ所有または `derive Eq`（ユーザー定義 `impl Eq` を含むニュータイプ消去型 `type Mod7(n: Int)` や `type Ci(b: UInt8)` 等を確実に除外）、② 値によって内容が一意に定まらない**全バイト（初期化済みを含むパディング・`enum` の不活性バリアントペイロード・未使用領域）**、`Float`（NaN / ±0.0）、ヒープポインタ・RC ヘッダを完全除外、③ `OpaqueBoxed` / `InlineSSO` / `MixedUnboxed` は既定拒否（本文バイトのみの正規表現を個別証明した arm のみ別途許可）。<br>• **`ZERO_BIT_VALID(ReprId)`**：純粋に「全 0 バイト列が `ReprId` の有効な正規表現である」という型・表現のみの性質（**「充填値との一致」は含めず**、§2.4 `AllZeroFillConstant` で別途証明する）。 |
 | `AllocClassTable` | `AllocationClass { size_class: u32, align: u16, rc_shape: RcShape, non_null: bool }` とターゲット別 `TypeLayout`（残余ニッチ集合 `NicheRange` を単調追跡；枯渇時は明示タグへフォールバック）を `Stage 2.1` で論理型とターゲット ABI のみから確定する。**`DeadButAllocated` 作業リスト用リンク欄を RC ヘッダ／`RcShape` 内に予約し、最小割当サイズはポインタ幅以上とする**。**`Option[Ptr]=null` Niche は `non_null == true` な Emela ヒープ参照のみ**（`@external type` の `void *` には適用禁止）。 |
 | `ErrorTable` | 各 `error` 宣言に `ErrorDescriptor { nominal_id, canonical_payload_layout, dup, drop, inspect?, display_name }` を割り当てる（`Option.Missing` を他モジュールの `Missing` と名目区別）。`Cause` と `FailureRecord` が型消去・`Cause.raise` を跨いで保持する。 |
 | `ConstTable` | `ConstDef`（`[data.const]`）：`state: Unevaluated \| Evaluating(owner_id) \| Ready(canonical_val, per_repr_cache) \| Failed(defect_record)`（**評価所有者と実行中評価系列を区別**）。多相 `const` は単一の `canonical_val` と `(ConstId, ReprId)` ごとの遅延実体化キャッシュを持ち、RHS を再実行しない。**`EvalConst` 命令＋`ConstEvalPolicy { interrupt: Propagate \| MaskOuter, unwind: Inherit \| Fresh }`** により [emela-lang/spec#154](https://github.com/emela-lang/spec/issues/154) の両結論へ対応する（`Fresh` は `unwind_depth` を退避して 0 にし全異常出口含む終了時に復元；`mask_bound` も同様）。自己参照は独立 `origin: ConstSelfRef(ConstId)` で識別。効果ビットは両結論の和集合（`MAY_INTERRUPT \| UNWIND_SENSITIVE \| MAY_DEFECT \| MAY_DIVERGE`）。<br>**全終了遷移**：① 正常終了 → `Ready`、② 通常 defect → `Failed`、③ `ConstSelfRef` 退出 → 当該退出フレームのみ `Unevaluated`、④ `#154` `Propagate` 中断退出 → `Unevaluated`（または採択仕様に対応する状態）、⑤ launch 終了 → 評価所有者の失効処理。<br>**`StaticConst` 昇格条件**：`effects == 0 && !UNWIND_SENSITIVE && !MAY_INTERRUPT && !HAS_INTERNAL_SUSPEND && !RETURNS_FRESH_ARRAY && ProvenTerminates` に加え、**評価ステップ数・結果サイズ予算（`OptPolicy` 連動、`Dev` は予算 0 で遅延評価）**を満たすこと（超過時は遅延評価へ戻す）。 |
@@ -69,16 +69,21 @@
     parent: RegionId(u32)                               // 4..8
     entry_block: BlockId(u32), exit_block: BlockId(u32) // 8..16
     ```
+  - **関数ヘッダ常設の整合性カウンタ（`emit_facts == false` で `FactTable` が 0 バイト割当のときも常時存在）**：
+    ```text
+    FuncFactCounters {
+      pending_repr: u32, adopted_plan: u32,
+      proof_required_lowered_op: u32, live_has_fact: u32
+    }
+    ```
   - **`FactTable`（`FuncPersistentAux` 内・`OptPolicy.emit_facts == false` 時は 0 書込み／0 バイト割当）**：
-    `OpHeader.flags::HAS_FACT` または `ControlRegionHeader.flags::HAS_FACT` が立った `Bind` / 領域のみ適応密度の疎テーブル **`FactTable`** を引く（**O(1) 整合性カウンタ**を併設し、`FactTable.empty` 時のフェイルオープンを構造的に塞ぐ）：
+    `OpHeader.flags::HAS_FACT` または `ControlRegionHeader.flags::HAS_FACT` が立った `Bind` / 領域のみ適応密度の疎テーブル **`FactTable`** を引く（あるノード／領域に紐付く最後の生存事実・計画が失効［tombstone 化］または除去された時点で、**`HAS_FACT` フラグをクリアし関数ヘッダの `live_has_fact` を減算する**）：
     ```text
     FactTable {
       bind:     SparseMap<BindId, FactBundleId>
       region:   SparseMap<RegionId, FactBundleId>
-      rev_deps: SparseMap<FactDepKey, Slice<FactId>>   // バージョン更新・逆引き開始は O(1)、k 件失効は O(k)
+      rev_deps: SparseMap<FactDepKey, Slice<FactId>>   // dep_ver 更新・逆引き開始は O(1)；k 件失効＋e 辺解除は O(k + e)（直接削除ハンドル時、スライス再構築は別計上）
       dep_ver:  SparseMap<FactDepKey, u32>             // 追跡対象キーの単調バージョン番号
-      counters: { pending_repr: u32, adopted_plan: u32,
-                  proof_required_lowered_op: u32, live_has_fact: u32 }
     }
     FactDepKey = BindId | RegionId | BlockId | LoweredOpId | ValueId | GuardToken
                | AllocId | ReprId | AliasEpoch /* Stage 3+ 限定 */ | CallSummaryId | DeclId
@@ -87,6 +92,7 @@
       plan:  Option<PlanId>
     }
     ```
+    - **`FactTable.empty`** とは「生存中の `Valid` 事実・`FactBundle`・`FastPathPlan` が 0 件（未割当または tombstone のみ）」を指す。
   - **事実ストレージの寿命（SCC 解放・複数呼出元 `RetainedInlineAux` 共有）**：
     - 関数ローカルの `FactTable` / `FactBundle` / `FactContract` / `FastPathPlan` / 消費済み証明は Stage 1〜3 を貫通して **SCC 完了時に即座に解放される関数／SCC 単位の `FuncPersistentAux`** に格納する（層解放を跨いでも宙吊りゼロ・全関数累積ゼロ）。
     - クロス SCC インライン用に保持する関数本体 `F` は、依存閉包（関連する `FactBundle` / `FactContract` / `ProvenanceId`）ごと専用の **`RetainedInlineAux(F)`** へ昇格する。**複数呼出元 SCC から参照される場合、Phase A で確定した最終利用呼出元 SCC `last_caller_scc(F)` まで共有保持し、`last_caller_scc(F)` の完了直後に解放する。** インライン展開時は `FactBundle` / `FactContract` を呼出元の `FuncPersistentAux` へ複製し、内部 ID を一括写像する。
@@ -105,7 +111,7 @@
   - **`HAS_UNWIND`＋適応密度**：`flags::HAS_UNWIND` が立っている `Bind` のみ `UnwindEdgeTable` を引く。`SparseMap` ↔ 密 `IndexVec` の切替は**一方向昇格またはヒステリシス**（例：25% 超で密化／10% 未満で疎化）とし、再構築はバッチ単位に限定する。
   - **`ord` と支配木**：`ord: IndexVec<BindId, u32>` はブロック内前後判定専用。パスは「一括挿入フェーズ」と「順序照会フェーズ」を分離して変更ブロックだけ 1 回再採番する。ブロック間は論理 CFG の支配木で判定する。
   - **1→N / 1→0 展開（2 ステップ・不変スライス共有維持・型付き射影写像）**：① 全参照 ID（ブロック引数・後方辺・`UnwindEdge`・`Terminator`・**`guard` 証拠トークン**・**`BytesBorrowSlice`**・**`AssertInstance`**・**`FactTable`（`BindId` / `RegionId` / `BlockId` / `BodyId` / `LoweredOpId` / `ValueId` / `GuardToken` / `AllocId`［再証明時は現行 IR から再導出］ / `ProvenanceId` / `ReprId` / `AliasEpoch`［Stage 3+ 限定］ / `CallSummaryId` / `DeclId` / `FactId`・`FactBundleId`）**・`HostPin`・`ResSig`）の展開写像を事前確定する（`Invalidated` 事実は軽量 tombstone 化して全生存参照列から除去し、`Adopted` 後の `FastPathPlan` も削除済み ID を保持しないため参照切れゼロ）。**1→N 展開は型付き射影写像**（例：`InlineSSO` が `(tag, payload, len)` へ展開された場合、本文バイト事実は `(payload, len)` へ射影し `tag` への機械置換を禁止する）、**1→0 展開（ZST）**はバイトバッファ証明を消去または ZST 論理長規則で再証明し、写像不能な依存はフェイルクローズで tombstone 化する → ② 旧スライス→新スライス対応表で共有を維持しながら新プールへ 1 回で実データを書き出し、全疎テーブル（`rev_deps` / `dep_ver` 含む）を同時更新・検証後に旧プール破棄（RC 挿入で後続追加される辺は CoW 増分として別記し、実データ再構築を伴わない）。
-  - **任意の RC 後線形化・`FlattenRegion`**：実施する場合は `BindId` / `RegionId` / `BlockId` / `LoweredOpId` 写像を保持し、全疎テーブル（`UnwindEdge`/`MemAttrs`/`AssertSite`/**`FactTable`［`bind`/`region`/`rev_deps`/`dep_ver`/`counters`］**/`ord`）および消費済み高速化命令の必須 `FactId` 参照を原子的に張り替える（写像不能時は tombstone 化）。
+  - **任意の RC 後線形化・`FlattenRegion`**：実施する場合は `BindId` / `RegionId` / `BlockId` / `LoweredOpId` 写像を保持し、全疎テーブル（`UnwindEdge`/`MemAttrs`/`AssertSite`/**`FactTable`［`bind`/`region`/`rev_deps`/`dep_ver`］**＋関数ヘッダの `FuncFactCounters`/`ord`）および消費済み高速化命令の必須 `FactId` 参照を原子的に張り替える（写像不能時は tombstone 化）。
 
 ---
 
@@ -240,7 +246,7 @@ FiberState {
 
 - **Delayed Lowering ＋ `FactHarvest` ＋ `emit_facts: bool` 契約**：
   - 各 Stage では「高水準語彙（解決済み `core`/`std` 演算・連結列等）を保ったまま任意最適化フェーズを実行 → その後で必須 Lowering」の順を維持する。
-  - 最適化 ON 時（`OptPolicy.emit_facts == true`）のみ、Lowering 直前の **`FactHarvest`** パス（Stage 1.4b）、解析後 2 回目付与パス（Stage 1.8b）、および **表現依存証明生成ステップ（JS 表現確定直後・Stage 2.1 直後）** が `FactTable` を埋める。
+  - 最適化 ON 時（`OptPolicy.emit_facts == true`）のみ、Lowering 直前の **`FactHarvest`** パス（Stage 1.4b）、解析後 2 回目付与パス（Stage 1.8b）、および **表現依存実体化ステップ（JS 表現確定直後・Stage 2.1a）** が `FactTable` を埋める。**Stage 1 では `ReprId`/`stride`/`alignment`/`AllocId` を仮埋めせず、要素数・論理添字・`guard` トークン・論理割当由来のみを `stage_scope: NeedsRepr` の未確定事実として記録する。**
   - `for` 展開（Stage 1.8a）など「必須 Lowering 自体が構造上タダで知っている事実」のみ、必須 Lowering へ **`emit_facts: bool`**（`OptPolicy` 由来）を渡し、`false` 時は `FactTable` 0 書込み、`true` 時のみその場で O(1) 出力する。
 - **「最適化 OFF ＝ `FactTable` 空 ＝ `canonical` 降下」への統一**：
   - 必須 Lowering 自体は最適化 ON/OFF フラグを参照せず、**「`Valid` かつ `Adopted`（全必須証明が `Proved`）な `FastPathPlan` が存在すれば高速経路、存在しなければ（最適化 OFF 時・失効時・`Unknown`・`OptPolicy` 不採用すべて同一経路で）`canonical` 降下」**のみを行う（Stage 2.2 以降の降格は所有権同一のスカラーループ）。
@@ -248,7 +254,7 @@ FiberState {
   - 現行 SPEC 上、`Array.map` / `Array.repeat` / `Bytes.append` / `String.concat` / `Json.decode` 等の多くは **Emela 実装**であり、`EMELA_LIB_DIR`（`[cmd.lib-dir]` L234–240）により core / std ソースが差し替え可能である。
   - **解決済み標準宣言 ID ＋ 検証済み演算契約（`VerifiedStdContract`）**を、**Stage 1.4b `FactHarvest`・Stage 1.5 `String`/`Bytes` 連結融合・Stage 1.7 コレクション融合＆`Json.decode` 直接読込・直接 intrinsic 化を含むすべての標準演算置換の共通前提**とする。差し替え本体が契約を満たすことを検証できない場合は置換・計画付与を一切行わず通常経路で実行し、差し替え本体の変更時は依存証明も即 tombstone 化する（`@intrinsic` は引き続き固有の組込境界で識別する）。
 
-#### (1) `VerifiedFact`（全 16 `FactKind`・生成由来軸分離）と有限・決定可能な局所証明規則
+#### (1) `VerifiedFact`（全 17 `FactKind`・生成由来軸分離）と有限・決定可能な局所証明規則
 
 ```text
 FactContract =
@@ -256,7 +262,7 @@ FactContract =
       apply_site:   SiteId                    // 対象 BindId / RegionId / LoweredOpId
       scope_region: RegionId                  // 命題が成立する有効領域
       stage_scope:  ValueOnly | NeedsRepr | MachineOnly
-      provenance:   ProvenanceId              // 根拠となった宣言 ID・解析パス・ガード生成点
+      provenance:   ProvenanceId              // ソース側不変識別子（宣言 ID・ソース span・パス種別のみ；IR ID 非保持）
       deps:         FactDepSet                // FactDepKey 集合（AliasEpoch は Stage 3+ 限定）
       dep_versions: Slice<(FactDepKey, u32)>  // FactTable.dep_ver と照合する依存バージョン
       predicate:    FactKind
@@ -264,7 +270,7 @@ FactContract =
     }
   | Invalidated {                             // 軽量 tombstone：生きた IR ID を一切保持しない
       reason_code:  ReasonCode
-      provenance:   ProvenanceId
+      provenance:   ProvenanceId              // 削除され得る IR ID を含まないソース側不変メタデータ識別子のみ
     }
 ```
 
@@ -274,13 +280,14 @@ FactContract =
 | **`VerifiedStdContract(decl_id, contract_id)`** | `Structural` | 解決済み標準宣言 ID（`EMELA_LIB_DIR` 差し替え考慮）が対象演算契約を満たすと検証済みであること |
 | **`FreshOutputAlloc(alloc_id)`** | `Structural` | **配列専用**：① の `RETURNS_FRESH_ARRAY` に基づく支配された新規配列割当であり、入力との `Reuse` 共有や逃避別名が介入していないこと |
 | **`FreshBufferAlloc(alloc_id)`** | `Structural` | **非配列バッファ専用（`Bytes` / `String`）**：支配された新規バッファ割当であり、入力バッファとの共有・別名書込がないこと |
+| **`UniqueInPlaceOutput(array_phi)`** | `Analysis` *(Stage 2.5 後)* | ループ進入前に `EnsureUnique` が 1 回完了してループを支配し、全反復で同一 backing バッファをその場更新し、更新後の旧版参照が存在せず、同一バッファ上の全読み書きが同一アフィン添字式（単射 `step != 0`、単一 `restrict` ポインタ由来）に限られること |
 | **`ShortCircuitOrder(exit_site)`** | `Structural` | 最初の一致・評価打切り位置と未評価要素の非投機性が元演算契約と一致すること |
 | **`AffineTripCount(start, len_or_upper, step, width, non_wrap, iv_set)`** | `Structural` / `Analysis` | 正規化された帰納変数集合 `iv_set`、単調終了条件、定数 step、算術幅、非 wrap 証明（`for` 展開時は `Structural`、`loop` 解析時は `Analysis`；`OrderedScan` では最大反復数） |
 | **`InBoundsAccess(guard_token, buffer_range)`** | `Analysis` | `guard_token` が対象アクセスを正常完了点支配し、バッファ長・アクセス幅・`byte_offset`・`byte_length` の包含が一致すること |
 | **`CheckedBufferRange(buffer_range)`** | `Structural` / `Analysis` | ① 必須検査の結果記録：**`live(allocation_identity) && 0 <= byte_offset <= accessible_capacity && byte_length <= accessible_capacity - byte_offset && byte_length == checked_mul(element_count, stride)`**（`element_count = max(0, count)`）に加え、**実アクセス長と証明対象長の一致・読書き権限（`access_mode`）・アラインメント・SSO 本文範囲整合・空長時のポインタ形成禁止（`NULL + offset` 禁止）** |
 | **`DisjointBuffers(dst_range, src_ranges)`** | `Analysis` | 異なる生存 `AllocId`（例：支配する新規割当と入力）、または同一 `AllocId` 内の非交差定数アフィンバイト区間のみ（**単なる論理 `ValueId` 相違は不可**） |
 | **`NoLoopCarriedMemoryDep(region)`** | `Analysis` | ループ内の全ロード／ストア、捕捉値、呼出要約、および**暗黙 RC アクセス**を含めた有限のメモリ依存検査で反復間依存がないこと |
-| **`NoLoopCarriedSsaDep(region, allowed_iv_set, allowed_acc_phi?)`** | `Analysis` | `State→SSA` 昇格後の phi 依存を含め、**`AffineTripCount` 証明済みの帰納変数集合 `allowed_iv_set`（例：`i = phi(0, i + 1)`）および `allowed_acc_phi`** 以外に反復間 SSA データ依存がないこと |
+| **`NoLoopCarriedSsaDep(region, allowed_iv_set, allowed_unique_array_phi?, allowed_acc_phi?)`** | `Analysis` | `State→SSA` 昇格後の phi 依存を含め、**`AffineTripCount` 証明済みの帰納変数集合 `allowed_iv_set`（例：`i = phi(0, i + 1)`）・`UniqueInPlaceOutput` 証明済みの `allowed_unique_array_phi`・および `allowed_acc_phi`** 以外に反復間 SSA データ依存がないこと（要素間依存は引き続き `NoLoopCarriedMemoryDep` で拒否） |
 | **`ReductionShape(kind, op, init, acc_phi)`** | `Analysis` | **`ReassociableReduction` 正規形**：`acc_next = op(acc, g(i, input, invariant_captures))`。`op` は同一幅の単一・同種演算 **`WrappingIntAdd \| BitAnd \| BitOr \| BitXor`** の有限許可リスト（混在禁止）。**`g` およびループ内制御条件は `acc` に一切依存せず、ループ内での `acc` の使用はこの単一縮約のみ**。初期値 `init` は全体で 1 回のみ適用、部分縮約レーンは対応する単位元（`WrappingIntAdd`/`BitOr`/`BitXor`=`0`、`BitAnd`=`~0`）から開始、空入力は `init` を返す。満たさないものはすべて `CustomOrdered`（Float は **`StrictBinary64Ordered`**）として `OrderedFold` へ降格する |
 | **`PureNoInterruptRegion(region)`** | `Analysis` | `ExitSet(body) == {Normal} && effects(body) == 0 && !SUSPENDS_OUTWARD && !HAS_INTERNAL_SUSPEND`、かつ**ループ領域全体に `InterruptPoint` を含まない**こと |
 | **`ByteEqualityPredicate(pred, needle, range)`** | `Structural` / `Analysis` | 元述語が副作用・異常・中断・発散のない単一バイト等値 `x == needle`（`needle` ループ不変、`0..=255` または `String` 非空 ASCII `0..=127`）と同値であること（ビット演算等の非等値述語を拒否） |
@@ -290,9 +297,16 @@ FactContract =
 #### (2) `FastPathPlan` 状態別ペイロード・共通 `BufferRange`・意味論同値性契約
 
 ```text
+AdoptionPoint =
+    JsExit            // Stage 1 JS 出口での PendingRepr 解消
+  | ResourcePreFreeze // Stage 2.1b での PendingRepr 解消
+  | ResourcePostRC    // Stage 2.7 (Core.SIMD) 補助経路の後段直接採用
+  | MachineOutline    // Stage 3 (C11KernelOutline) 補助経路の後段直接採用
+
 FastPathPlanState =
     PendingRepr { body_slot: Option<BodyId>, canonical_fallback: BlockOrCalleeId }
-  | Adopted     { provenance: ProvenanceId, lowered_op: Option<LoweredOpId>, required_facts: Slice<FactId> }
+  | Adopted     { point: AdoptionPoint, provenance: ProvenanceId,
+                  lowered_op: Option<LoweredOpId>, required_facts: Slice<FactId> }
   | Downgraded  { reason_code: ReasonCode, provenance: ProvenanceId }
 
 FastPathPlan {
@@ -321,8 +335,8 @@ BufferRange {
 ```
 
 - **状態遷移と削除済み ID の根絶**：
-  - `PendingRepr`：Stage 1 で `Repr`・表現性質述語が未確定の計画。`ValueVerifier` は Value 層で判定可能な事実のみ検証し `PendingRepr` を許容する。**`JSVerifier`（JS 出口）および `ResourceVerifier`（Stage 2.1b 以降）への `PendingRepr` 残存を禁止**する。
-  - `Adopted`：JS 出口（Stage 1 後）または **Stage 2.1b（Stage 2.2 共同固定点より前）**で採否確定した状態。不採用側（`canonical_fallback` / 展開済み `body_slot`）を IR から即削除し、**`rev_deps` からの登録解除および失効事実の tombstone 化・`verified_facts` からの除去を同一トランザクションで行い、削除済み ID を構造上保持しない**。
+  - `PendingRepr`：Stage 1 で `Repr`・表現性質述語が未確定の計画。`ValueVerifier` は Value 層で判定可能な事実のみ検証し、Value 層欄が `Proved` な `NeedsRepr` 事実および `PendingRepr` 計画を許容する。**`JSVerifier`（JS 出口）および `ResourceVerifier`（Stage 2.1b 以降）への `PendingRepr` 計画・`NeedsRepr` 事実の残存を禁止**する。
+  - `Adopted`：`point` に応じた 4 時点で成立する状態。**`JsExit` / `ResourcePreFreeze`** は `PendingRepr` を解消し、不採用側（`canonical_fallback` / 展開済み `body_slot`）を IR から即削除・`rev_deps` 登録解除・失効事実の tombstone 化・`verified_facts` からの除去を同一トランザクションで行い、削除済み ID を構造上保持しない。**`ResourcePostRC`（Stage 2.7 `Core.SIMD` 補助経路）・`MachineOutline`（Stage 3 `C11KernelOutline` 補助経路）** は、`OptPolicy.emit_facts == true` 時のみ、既存スカラーループの **`ResSig`・所有権/`UseMode`・`ExitSet` を一切変更せず、すべての `required_facts` が `Proved` の場合に限り直接 `Adopted` を新規生成**する（1 件でも未達なら元ループを無変更維持；Stage 2.1b 以後に `PendingRepr` は生成しない）。
   - `Downgraded`：コンパイル時に不適合・失効した計画（§5 `OptRemark(FastPathDowngraded)` 記録対象）。
 - **`RETURNS_FRESH_ARRAY` 必須（① SPEC MUST）**：配列割当を伴う全高速化語彙（配列向け `BulkFill`、配列割当を伴う `BulkCopy`、`DenseLoopKernel(IndependentMap)` 等）は、通常経路と同一に必ず ① の `RETURNS_FRESH_ARRAY` を持つ（非配列バッファ割当は `FreshBufferAlloc` で別途証明する）。
 - **コンパイル時降格と実行時分岐・意味論同値性契約**：
@@ -339,15 +353,15 @@ BufferRange {
 | **`BulkByteCompare`**（`Eq` / `LexicographicUnsigned`） | `{VerifiedStdContract, CheckedBufferRange(a), CheckedBufferRange(b)}` ＋ `FlatArray` `Eq` は `ReprPropertyProof(BITWISE_EQ_SAFE)`。**`LexicographicUnsigned` の対象は `Bytes`、または正規 UTF-8 本文バイト列であると証明された `String`（`byte_length` 比較）のみ**（`[trait.builtin]` L206、`[target.string]` L36–44）。本文バイト列のみ（SSO タグ・ポインタ・RC ヘッダ・終端 NUL 除外）。`Eq` は論理長一致先判定（ZST `Array[()]` 要素数違い含む）、`Ord` は `common = min(len_a, len_b)` の符号なしバイト比較→長さ比較 | **C11**: `memcmp`（空長ガード）<br>**WASM**: WASI 0.3 外部インポートを増やさず**内部バイト比較ループまたは通常経路**<br>**JS**: `Bytes`（`Uint8Array`）の内部比較ループのみ（**UTF-16 `String` `Ord` 禁止**；U+E000/U+10000 順逆転回避）<br>**Assembly**: SIMD 比較 | `Float`・パディング/不活性 payload 含有型・ユーザー定義 `Eq`・`FlatArray` `Ord`・JS UTF-16 `String` `Ord` は自動拒否 |
 | **`BulkScan`** | **`{VerifiedStdContract, CheckedBufferRange, InBoundsAccess, ByteEqualityPredicate, ShortCircuitOrder}`** ＋ **`FlatArray` 走査（`Array.find_index` 等）は `ReprPropertyProof(BITWISE_EQ_SAFE(TypeId, EqImplId, ReprId, TargetABI))` 必須**。1B 要素・探索値 `0..=255`・`String` は非空 ASCII `0..=127` 限定（`""` 書記素分割禁止、`[api.string]` L126–127）。`find_index` は最初の一致 `Some(i)`／空列・不一致は `None`、`contains` は `Bool` | **C11**: `memchr`（空長ガード）<br>**WASM**: 内部走査ループまたは通常経路<br>**JS**: `Bytes`=`Uint8Array.indexOf`（空・未発見規則整合）<br>**Assembly**: SIMD スキャン | 独自 `impl Eq` ニュータイプ（例：`type Ci(b: UInt8)`）や非等値述語（例：`bit_and(x,1)==1`）・先行 defect 述語を完全排除。マルチバイト UTF-8 候補探索は候補後全バイト照合を行う別経路へ分離 |
 | **`StringConcatN` / `BytesConcatN`** | `{VerifiedStdContract, CheckedBufferRange, FreshBufferAlloc}` ＋ 左→右評価完了＋元連結木の途中長さ検査位置（ヘッダ・NUL・`size_t`、`Bytes` 最大長 `2^31 - 1`［`[ext.boundary]` L130］） | 各ターゲットの単一確保高速連結 API | `EMELA_LIB_DIR` 差し替え未検証時は融合禁止。オーバーフロー不能証明時のみ検査統合 |
-| **`DenseLoopKernel`**（5 種別） | **全種別共通必須**：`{KernelOrigin /* VerifiedStdContract \| SourceLoop(RegionId) */, PureNoInterruptRegion, AffineTripCount /* ④は最大反復数 */, InBoundsAccess, NoLoopCarriedMemoryDep}`<br>① **`IndependentMap`**：＋ `{FreshOutputAlloc, DisjointBuffers, NoLoopCarriedSsaDep(iv_set, None)}` ＋ `RETURNS_FRESH_ARRAY`<br>② **`OrderedFold`**：＋ `{NoLoopCarriedSsaDep(iv_set, Some(acc_phi)), ReductionShape(StrictBinary64Ordered \| CustomOrdered)}`（順序固定スカラー実行限定）<br>③ **`ReassociableReduction`**：＋ `{NoLoopCarriedSsaDep(iv_set, Some(acc_phi)), ReductionShape(WrappingIntAdd \| BitAnd \| BitOr \| BitXor)}`（厳密正規形 `acc_next = op(acc, g(...))`・初期値 1 回・部分レーン単位元・空入力＝初期値）<br>④ **`OrderedScan`**：＋ `{ShortCircuitOrder, NoLoopCarriedSsaDep(iv_set, None)}`<br>⑤ **`StructuredFor`（予約種別）**：現行 `#155` 保守対応（`n+1` 箇所 `InterruptPoint`）下では**常時標準構造化 `Loop` へ降格**。`#155` の結論または正当な証明で `InterruptPoint` 除去かつ `break` なしの場合、または中断点保持外側ループと中断点なし内側カーネルを分離した場合のみ採用（根拠のない `InterruptPoint` 削除禁止） | Stage 2.1b で構造化 `Loop` へ展開後：<br>**C11**: Stage 3 で `C11KernelOutline`（`restrict` 付き `static` 関数；捕捉値・暗黙 RC 含む非重複必須）<br>**Assembly**: Stage 2.7 で `Core.SIMD` 化（閉ループ・末尾処理・証明保持）→ Stage 3 出力<br>**WASM**: インライン展開済みスカラーループ<br>**JS**: Stage 1 出口の JS 向け展開 | 辞書フォールバック・条件未達時は Stage 2.1b 以前に通常経路（Stage 2.2 以降は所有権同一かつ意味論同値のスカラーループ）。一般ループ補助経路も必ず `FastPathPlan`＋`required_facts` を生成 |
+| **`DenseLoopKernel`**（5 種別） | **全種別共通必須**：`{KernelOrigin /* VerifiedStdContract \| SourceLoop(RegionId) */, PureNoInterruptRegion, AffineTripCount /* ④は最大反復数 */, InBoundsAccess, NoLoopCarriedMemoryDep}`<br>① **`IndependentMap`**：＋ **`{ (FreshOutputAlloc ＋ RETURNS_FRESH_ARRAY ＋ DisjointBuffers(dst, srcs)) | (UniqueInPlaceOutput(array_phi) ＋ DisjointBuffers(array_phi, other_srcs)), NoLoopCarriedSsaDep(iv_set, allowed_unique_array_phi?, None) }`**<br>② **`OrderedFold`**：＋ `{NoLoopCarriedSsaDep(iv_set, None, Some(acc_phi)), ReductionShape(StrictBinary64Ordered \| CustomOrdered)}`（順序固定スカラー実行限定）<br>③ **`ReassociableReduction`**：＋ `{NoLoopCarriedSsaDep(iv_set, None, Some(acc_phi)), ReductionShape(WrappingIntAdd \| BitAnd \| BitOr \| BitXor)}`（厳密正規形 `acc_next = op(acc, g(...))`・初期値 1 回・部分レーン単位元・空入力＝初期値）<br>④ **`OrderedScan`**：＋ `{ShortCircuitOrder, NoLoopCarriedSsaDep(iv_set, None, None)}`<br>⑤ **`StructuredFor`（予約種別）**：現行 `#155` 保守対応（`n+1` 箇所 `InterruptPoint`）下では**常時標準構造化 `Loop` へ降格**。`#155` の結論または正当な証明で `InterruptPoint` 除去かつ `break` なしの場合、または中断点保持外側ループと中断点なし内側カーネルを分離した場合のみ採用（根拠のない `InterruptPoint` 削除禁止） | Stage 2.1b で構造化 `Loop` へ展開後：<br>**C11**: Stage 3 で `C11KernelOutline`（`restrict` 付き `static` 関数；捕捉値・暗黙 RC 含む非重複必須）<br>**Assembly**: Stage 2.7 で `Core.SIMD` 化（閉ループ・末尾処理・証明保持）→ Stage 3 出力<br>**WASM**: インライン展開済みスカラーループ<br>**JS**: Stage 1 出口の JS 向け展開 | 辞書フォールバック・条件未達時は Stage 2.1b 以前に通常経路（Stage 2.2 以降は所有権同一かつ意味論同値のスカラーループ）。一般ループ補助経路も必ず `FastPathPlan`＋`required_facts` を生成 |
 
 #### (4) 消費後まで閉じたフェイルクローズ失効 ＆ 証明付き高速化命令 ＆ 3 値 Verifier
 
-- **依存先変更の即失効（`rev_deps` 逆引き ＋ `dep_ver`）**：`HAS_FACT` 付きノード／領域だけでなく、**`rev_deps` に登録された依存先（`HAS_FACT` のない割当ノードの `Reuse` 置換・領域外 `Guard` 条件・ループ上限・別名関係・呼出要約・差し替え標準宣言・`LoweredOpId` 変更を含む）**が書き換え・置換・削除された場合、**`dep_ver` 更新と逆引き開始は O(1)、依存先 `k` 件の即時失効（tombstone 化と生存参照列からの除去）は O(k)** で実行する。失効・降格は §5 `OptRemark(kind: FastPathDowngraded)` に記録可能。
+- **依存先変更の即失効（`rev_deps` 逆引き ＋ `dep_ver`）**：`HAS_FACT` 付きノード／領域だけでなく、**`rev_deps` に登録された依存先（`HAS_FACT` のない割当ノードの `Reuse` 置換・領域外 `Guard` 条件・ループ上限・別名関係・呼出要約・差し替え標準宣言・`LoweredOpId` 変更を含む）**が書き換え・置換・削除された場合、**`dep_ver` 更新・逆引き開始は O(1)、失効事実 `k` 件および解除対象の依存辺・参照辺総数 `e` 本の即時失効（tombstone 化と参照解除）は直接削除可能な逆参照ハンドル導入時に O(k + e)（スライス再構築を伴う場合はその再構築費用を別途計上）**で実行する。ノード／領域の最後の生存事実・計画が失効または除去された時点で、**`HAS_FACT` フラグをクリアし関数ヘッダの `live_has_fact` を減算**する。失効・降格は §5 `OptRemark(kind: FastPathDowngraded)` に記録可能。
 - **証明付き高速化命令（Proof-Carrying Lowered Ops）**：`FastPathPlan` を消費して生成した下位高速化命令（`memset`/`memcpy`/`memcmp`/`memchr`/`memory.fill`/`memory.copy`/`C11KernelOutline`/`Core.SIMD` 等；TBAA 用通常 `Bitcast` `memcpy` は別命令種別として除外）は、**`required_facts(op_kind, target, stage)` を漏れなく最終 `MachineVerifier` まで保持**する。必須集合の欠落・計画削除後の前提破壊・失効済み高速化命令はすべて Verifier ハードエラーとする。
 - **3 値 Verifier（`Proved | Refuted | Unknown`）＋ 空テーブル整合不変条件**：
   - `ValueVerifier`・`JSVerifier`・`ResourceVerifier`・各 `MachineVerifier`（WASM / C11 / `Machine(Flat)`）は、`dep_ver` のみを盲信せず、残存するすべての `Valid` な `FactContract`・`FastPathPlan`・高速化命令の必須証明を §2.4(1) の有限規則で現行 IR に対して **`Proved | Refuted | Unknown`** 再判定する。変換パスは `Unknown` や予算超過を **`Invalidated`（tombstone）→ fallback** へ倒さねばならず、**Verifier は `Proved` 以外の `Valid`（`Refuted` および `Unknown`）をすべてハードエラーとする**。
-  - **空 `FactTable` で省略してよいのは事実の再証明のみ**とし、O(1) 整合性カウンタ（IR ビルダー保守＋必須走査整合）により、次の不変条件を常時検証する（違反時はハードエラー）：
+  - **空 `FactTable` で省略してよいのは事実の再証明のみ**とし、**関数ヘッダ常設の `FuncFactCounters`**（IR ビルダー保守＋必須走査整合）により、次の不変条件を常時検証する（違反時はハードエラー）：
     ```text
     FactTable.empty ⇒ pending_repr == 0 && adopted_plan == 0
                       && proof_required_lowered_op == 0 && live_has_fact == 0
@@ -382,14 +396,14 @@ BufferRange {
 
 ## 4. 2 段階パイプライン・語彙マトリクス・現行 SPEC 自動最適化・4 ターゲット完了条件
 
-### 4.1 語彙マトリクス（DRAFT 05.5 確定語彙）
+### 4.1 語彙マトリクス（DRAFT 05.6 確定語彙）
 
 | 命令群 | 主な語彙 | `Poly` | `Value` | `Resource` | `Machine` |
 |---|---|---|---|---|---|
 | **`Core`** | 定数・整数（`Wrap`/`NoWrap`, `SignedDiv`/`SignedRem`, `DivNonZero`/`DivUnchecked`, `UnsignedDiv`/`UnsignedRem`, `UnsignedDivUnchecked`/`UnsignedRemUnchecked`, `ShiftChecked(kind)`/`ShiftInRange(kind)`）・厳格 FP・ビット・`Select`・`Call`・**`Guard`（証拠トークン生成）**・**`EvalConst`**・`InterruptPoint`・`ExitTo`・`Break`・`ControlRegion`/`Block` | ✓ | ✓ | ✓ | ✓ |
 | **`Poly`** | `TypeParam`・`TraitCall`・多相 `Match`・抽象 `Effect` | ✓ | — | — | — |
-| **`High`** | `Record`・`Enum`・`Array`（AoS `FlatArray` 固定）・`Tuple`・`Closure`・`LinearClosure`・`Handler`・`WithGroup`・`Protect(release_abort_pad)`・`TasksGroup`・`BackgroundGroup`・`GeneratorMachine`・`DynBracketCall`・`RunNested`・`Escape`・`Attempt`・`Assert`・**`StringConcatN`/`BytesConcatN`**・**`DenseLoopKernel`（5 種別；`StructuredFor` は予約） / `BulkFill` / `BulkCopy` / `BulkByteCompare` / `BulkScan`（`FastPathPlan` 付き）**・コンビネータ / `Seq`・構造化 `If`/`Switch`/`Loop` | ✓ | ✓ | **構造＋型**（制御・保護・論理型＋`Repr`＋`Coerce`［裸の単一 `A` 値のみ；コンテナ O(n) `Coerce` 禁止］；**Stage 2.1b で採否確定・`body_slot` 構造化 `Loop` 展開、Stage 2.5 で最終適合判定**） | — *(WASM 非中断・C11 非中断のみ構造化 `If`/`Switch`/`Loop` 維持)* |
-| **`Res`** | オペランド 4bit モード・`Dup`・非再帰 `Drop(kind)`・`Unpack`・`Reuse(AllocClass)`・`EnsureUnique`→線形 **`Unique`**・`ResRegion(storage)`・**`BytesBorrowSlice`**・`ListHole`/`ListFill` *(Core 高速化)*・`Frame`（Packing 済）・`HostPin`・*(Opt-In: 汎用 ADT TRMC；**Stage 2.7 `Core.SIMD`［Assembly / 将来 WASM SIMD 向け］**)* | — | — | ✓ | — |
+| **`High`** | `Record`・`Enum`・`Array`（AoS `FlatArray` 固定）・`Tuple`・`Closure`・`LinearClosure`・`Handler`・`WithGroup`・`Protect(release_abort_pad)`・`TasksGroup`・`BackgroundGroup`・`GeneratorMachine`・`DynBracketCall`・`RunNested`・`Escape`・`Attempt`・`Assert`・**`StringConcatN`/`BytesConcatN`**・**`DenseLoopKernel`（5 種別；`StructuredFor` は予約） / `BulkFill` / `BulkCopy` / `BulkByteCompare` / `BulkScan`（`FastPathPlan` 付き）**・コンビネータ / `Seq`・構造化 `If`/`Switch`/`Loop` | ✓ | ✓ | **構造＋型**（制御・保護・論理型＋`Repr`＋**`CoerceScalar`［裸の単一 `A` 値 O(1) 変換のみ；コンテナ O(n) `Coerce` 禁止］**；**Stage 2.1b で採否確定・`body_slot` 構造化 `Loop` 展開、Stage 2.5 で最終適合判定**） | — *(WASM 非中断・C11 非中断のみ構造化 `If`/`Switch`/`Loop` 維持)* |
+| **`Res`** | オペランド 4bit モード・`Dup`・非再帰 **`Drop(kind)`（通常 `Drop` および空殻解放用 `DropRaw` を含む）**・`Unpack`・`Reuse(AllocClass)`・`EnsureUnique`→線形 **`Unique`**・`ResRegion(storage)`・**`BytesBorrowSlice`**・**`MaterializeBytesSlice(base, off, len)`** *(O(len))*・`ListHole`/`ListFill` *(Core 高速化)*・`Frame`（Packing 済）・`HostPin`・*(Opt-In: 汎用 ADT TRMC；**Stage 2.7 `Core.SIMD`［Assembly / 将来 WASM SIMD 向け］**)* | — | — | ✓ | — |
 | **`Mach`** | `Ptr`・`Gep`・`Load`・`Store`（＋有効範囲付き `AliasEpoch` / `GlobalInvariant`）・`Align`・`Bitcast`（C11 は TBAA 用通常 `memcpy`；証明必須高速化命令と別種別）・**証明付き `TargetFastPathTable` 直接降下（C11 `memset`/`memcpy`/`memcmp`/`memchr`、WASM `memory.fill`/`memory.copy`・内部比較/走査・インライン展開スカラーループ、Assembly SIMD 比較/スキャン/ベクトルストア）**・`DemoteUnwindArgs`（並列コピー）・`goto` cleanup *(C11 非中断)*・`C11KernelOutline` *(C11)*・共通 **`StateMachine`** *(WASM `br_table` / C11 `switch` / Assembly 分岐表)*・`FlatBr` *(Assembly)*・`MustTail` *(Assembly)*・`Core.SIMD` *(Stage 3 最終出力：Assembly / 将来 WASM SIMD)* | — | — | — | ✓ |
 
 *(注：DRAFT 04 の `TakeSlot`/`PutSlot`/`SoAArray` は撤去。制御入れ子 `ControlRegion` と割当領域 `ResRegion` を型レベルで分離。`Core.SIMD` は Stage 2.7 で生成（Assembly / 将来 WASM SIMD 向け）し Stage 3 で最終出力する。)*
@@ -412,7 +426,7 @@ BufferRange {
 各 SCC に Stage 1 → Stage 2 → Stage 3 を流し、完了後に本体アリーナおよび **`FuncPersistentAux`** を即座に解放／モジュール freelist へ返却する。また当該 SCC が `last_caller_scc(F)` である保持インライン候補 `F` の **`RetainedInlineAux(F)`** を解放する。Phase B 中に新規生成してよい補助関数は、**既存の freeze 済みシグネチャのみを参照する関数に限定**する（逆向き再エントリ禁止）。
 
 **ピークメモリ式**：
-- **厳密ピークメモリ** ＝ `max_t (同時刻 t における 共有モジュールテーブル + InstantiatedGraph + 処理中 SCC の生存 IR + 生存 FuncPersistentAux［FactTable / FactBundle / rev_deps / dep_ver / counters / 消費済み証明］ + 展開中の旧・新プールおよび置換一時領域 + 生存 RetainedInlineAux + 再証明一時領域 + 専用 OptRemark バッファ + 返却済み未使用プールページ)`。
+- **厳密ピークメモリ** ＝ `max_t (同時刻 t における 共有モジュールテーブル + InstantiatedGraph + 処理中 SCC の生存 IR［関数ヘッダ常設の FuncFactCounters 含む］ + 生存 FuncPersistentAux［FactTable / FactBundle / rev_deps / dep_ver / 消費済み証明］ + 展開中の旧・新プールおよび置換一時領域 + 生存 RetainedInlineAux + 再証明一時領域 + 専用 OptRemark バッファ + 返却済み未使用プールページ)`。
 - 各項目の高水位を単純加算した値は**保守的上界**（同一物理ページの重複計上を含む）とみなす。
 
 #### Stage 1（`Poly` → `Value`、Delayed Lowering ＋ `FactHarvest` 構造）
@@ -435,12 +449,12 @@ BufferRange {
    - **8b（任意最適化・`OptPolicy` 連動）**：範囲解析・BCE・論理 CFG 正常完了支配 CSE・**`guard` 証拠トークン付き `DivUnchecked` / `DivNonZero` / `UnsignedDivUnchecked` / `UnsignedRemUnchecked` / `ShiftInRange` / `NoWrap`**（DCE は `Dev` のみ省略可）。`emit_facts == true` 時のみ、新たに可視化された ③ 解析由来 `VerifiedFact`（`InBoundsAccess` / `CheckedBufferRange` / `AffineTripCount` / `NoLoopCarriedMemoryDep` / `NoLoopCarriedSsaDep` 等）を 2 回目付与・再証明し、`rev_deps` / `dep_ver` を更新する。
 9. **（必須、`StaticConst` 予算は `OptPolicy` 連動）`dbg[A]` 具象展開**（宣言順フィールド名保持）・**`Assert` 降下**（`AssertInstance(AssertSiteId, InstanceId)`、左→右 1 回評価、`False` 時のみ `inspect` 呼出）・**`StaticConst` 昇格**（`OptPolicy` ステップ/サイズ予算・`!RETURNS_FRESH_ARRAY`）・`ValueSig` SCC freeze。
 10. **（必須）全ターゲット共通 `ValueVerifier`（JS 分岐前必須）**：能力非リーク（value/error/`R`/closure env/外側固定型）、論理 CFG 支配、**`guard` 証拠トークン支配**、**Value 層で判定可能な `Valid` 事実の 3 値 `Proved` 検証（`PendingRepr` は許容し、非 `Proved` な Value 層 `Valid` はエラー；`FactTable` 空時は再証明のみ省略し §2.4(4) の空テーブル整合カウンタ不変条件を検証）**、評価順、`AssertSiteId` / `AssertInstance`、自己末尾再帰 `Loop` 化、配列 O(1) 義務非破壊を検証。
-- **ターゲット出口 ①：JS バックエンド** → `ValueVerifier` → **JS 表現確定 ＋ 表現依存証明生成（`OptPolicy.emit_facts == true` 時のみ `ReprPropertyProof` / `AllZeroFillConstant` を生成・登録；`false` 時は無生成、未証明は降格）** → **JS 専用 `FastPathPlan` 適合判定＆境界降下**（最適化 ON/OFF フラグを参照せず、`FactTable` 空なら自動的に `canonical` 降下；`PendingRepr` を完全解消）→
+- **ターゲット出口 ①：JS バックエンド** → `ValueVerifier` → **JS 表現確定 ＋ 全 `NeedsRepr` 事実の実体化（`OptPolicy.emit_facts == true` 時のみ `CheckedBufferRange`・`InBoundsAccess`・`DisjointBuffers`・`ReprPropertyProof`・`AllZeroFillConstant` を確定して `Valid` 化、`rev_deps`/`dep_ver` 更新；`false` 時は無生成、実体化・証明不能は tombstone 化＆降格）** → **JS 専用 `FastPathPlan` 適合判定（`AdoptionPoint = JsExit`）＆境界降下**（最適化 ON/OFF フラグを参照せず、`FactTable` 空なら自動的に `canonical` 降下；`PendingRepr` / `NeedsRepr` を完全解消）→
   - **JS 外部境界コピー契約（外部関数戻り値・非同期解決値・コールバック引数・`@export` 引数すべてに適用、`[target.js.value]` L41–60、`[ext.boundary]` L93–96）**：
     - **`Bytes` 受取**：`instanceof Uint8Array` を検証し、**`byteOffset` から正確に `byteLength` バイト（`[byteOffset, byteOffset + byteLength)`）を防御的コピー**（ホストの `ArrayBuffer` へのビュー保持禁止）。
     - **`Array[A]` 受取**：`Array.isArray` を検証し、**新規配列コピー＋各要素の再帰変換**（`String` サロゲート正規化・sparse Array hole → `undefined`・`UInt8`/`UInt`/`UInt64` 範囲 defect）。内部 TypedArray 最適化による境界検証迂回を禁止。
     - `Array[A]` は JS `Array`（`Int64`/`UInt64` は `bigint`［充填 `0n`］、`Bool`=`boolean`）、**`Array.set` は常時コピー**（Native/WASM の `Unique` 条件流用禁止）、UTF-16 `String` `Ord` 直接引き渡し禁止、`AbortSignal`、`emela.fail`＋notes、stdout 切断 141。
-  - `DemoteUnwindArgs`（並列コピー）→ **`JSVerifier`（`PendingRepr` 残存禁止・空テーブル整合カウンタ検証・消費済み高速化命令の `required_facts` 欠落および 3 値 `Proved` 検証）**。標準ライブラリ `List` は TRMC 非依存（末尾再帰＋`reverse` 等）で全ターゲット O(1) スタックを保証する。
+  - `DemoteUnwindArgs`（並列コピー）→ **`JSVerifier`（`PendingRepr` / `NeedsRepr` 残存禁止・空テーブル整合カウンタ検証・消費済み高速化命令の `required_facts` 欠落および 3 値 `Proved` 検証）**。標準ライブラリ `List` は TRMC 非依存（末尾再帰＋`reverse` 等）で全ターゲット O(1) スタックを保証する。
 
 #### Stage 2（`Value` → `Resource`、SCC 単位）
 1. **（必須・同一具象型の正規レイアウトは全プリセット完全不変）1 段階 `Repr`・`TypeLayout`・`AllocationClass`・表現性質述語確定**（論理型・Phase A 境界・ターゲット ABI のみから決定し逃避解析に非依存）：
@@ -457,9 +471,9 @@ BufferRange {
      | `InlineSSO.Heap` | RC 増加 | RC 減少 |
      | `Niche`（非ペイロード） | 値コピー | no-op |
 
-   - **1a. 表現依存証明の生成（`OptPolicy.emit_facts == true` 時のみ）**：確定した `Repr`・`TypeLayout`・`TargetABI` に基づき、**`ReprPropertyProof`** および **`AllZeroFillConstant`** を生成して `FactTable` へ登録（`rev_deps` / `dep_ver` 更新）する。`emit_facts == false` 時は無生成、未証明の計画は次段で降格。
-- **1b. `FastPathPlan` 採否確定 ＆ `DenseLoopKernel` `body_slot` 構造化 `Loop` 展開（Stage 2.2 共同固定点より前；`FactTable` 空なら O(1) no-op）**：
-  - Stage 2.1 / 2.1a で確定した `Repr`・表現依存証明・効果許可リスト・検証済み `FactContract` のみを用いて、すべての `PendingRepr` 計画を **`Adopted`** または **`Downgraded(reason_code)`**（`canonical_fallback` 選択）へ確定し、不採用側を即座に IR から削除＋`rev_deps` 登録解除＋失効事実の tombstone 化（削除済み ID を構造上保持しない）。
+   - **1a. 全 `NeedsRepr` 事実の実体化（`OptPolicy.emit_facts == true` 時のみ）**：確定した `ReprId`・`stride`・`alignment`・`accessible_capacity`・`AllocId`・`TypeLayout`・`TargetABI` に基づき、**すべての `NeedsRepr` 事実（`CheckedBufferRange`・`InBoundsAccess`・`DisjointBuffers`・`ReprPropertyProof`・`AllZeroFillConstant`）を実体化して `Valid` 化**（`rev_deps` / `dep_ver` 更新）する。`emit_facts == false` 時は無生成、実体化・証明できない事実は即 tombstone 化し計画を次段で降格する。
+- **1b. `FastPathPlan` 採否確定（`AdoptionPoint = ResourcePreFreeze`）＆ `DenseLoopKernel` `body_slot` 構造化 `Loop` 展開（Stage 2.2 共同固定点より前；`FactTable` 空なら O(1) no-op）**：
+  - Stage 2.1 / 2.1a で確定した `Repr`・実体化済み全 `Valid` 事実・効果許可リストのみを用いて、すべての `PendingRepr` 計画を **`Adopted { point: ResourcePreFreeze, ... }`** または **`Downgraded(reason_code)`**（`canonical_fallback` 選択）へ確定し、不採用側を即座に IR から削除・`rev_deps` 登録解除・失効事実の tombstone 化（削除済み ID を構造上保持しない）。**`body_slot` の構造化 `Loop` 展開で新規生成される領域・アクセス・帰納変数の事実（`AffineTripCount` / `InBoundsAccess` / `CheckedBufferRange` / `NoLoopCarriedMemoryDep` / `NoLoopCarriedSsaDep` 等）は展開と同一トランザクションで生成・登録する。**
   - `DenseLoopKernel` のコールバック本体 `body_slot` を構造化 `Loop` へ展開し、捕捉値の所有権を次の 4 パターンで厳密処理する（0 反復・全異常出口を含む）：
 
     | 捕捉形態 | ループ内利用・終了時処理 |
@@ -476,7 +490,7 @@ BufferRange {
    - `State.get` / `Queue.take` 由来値は `SUSPENDS` / `WRITES_MUT(same StorageId)` 越しの `Borrow` 禁止。
 3. **配置・局所洗練**：
    - （必須）SRA / `ResRegion(Stack | FiberFrame | HeapArena)`（中断跨ぎ `Stack` 禁止）。
-   - （コード本体パレート・`Dev` のみ省略可）**非逃避・短寿命 `Bytes.slice` のゼロコピー借用化**：結果が関数外・ヒープ・`Owned` 引数・`@external suspend fn` へ逃避せず、生存区間全体で元 `Bytes` が `Borrow` 生存（かつ SSO 移動・中断跨ぎで無効化されない）場合に `BytesBorrowSlice(base: Borrow, clamped_off, clamped_len)` へ降下する。**両端を個別に `[0, size(b)]` へクランプ（`lo`, `hi`）してから `len = (hi > lo) ? (hi - lo) : 0` を求め、`len == 0` は `ptr = NULL`（`NULL` へのポインタ加算禁止、C11 `memcpy`/`memcmp` に `len == 0` を渡さない［C11 7.24.1］、`[api.std.bytes]` L385）**。`BytesBorrowSlice` を関数引数へ渡せるのは **`BorrowNoEscape`（`Dup`・格納・返却なし）な intrinsic・インライン展開・専用 `(ptr, len)` クローン**に限定し、それ以外（通常呼出・レコード格納・返却・所有権移譲）は `Coerce` で実体化する。長寿命の暗黙部分ビューは禁止（Non-Goal）。
+   - （コード本体パレート・`Dev` のみ省略可）**非逃避・短寿命 `Bytes.slice` のゼロコピー借用化**：結果が関数外・ヒープ・`Owned` 引数・`@external suspend fn` へ逃避せず、生存区間全体で元 `Bytes` が `Borrow` 生存（かつ SSO 移動・中断跨ぎで無効化されない）場合に `BytesBorrowSlice(base: Borrow, clamped_off, clamped_len)` へ降下する。**両端を個別に `[0, size(b)]` へクランプ（`lo`, `hi`）してから `len = (hi > lo) ? (hi - lo) : 0` を求め、`len == 0` は `ptr = NULL`（`NULL` へのポインタ加算禁止、C11 `memcpy`/`memcmp` に `len == 0` を渡さない［C11 7.24.1］、`[api.std.bytes]` L385）**。`BytesBorrowSlice` を関数引数へ渡せるのは **`BorrowNoEscape`（`Dup`・格納・返却なし）な intrinsic・インライン展開・専用 `(ptr, len)` クローン**に限定し、それ以外（通常呼出・レコード格納・返却・所有権移譲）は **`MaterializeBytesSlice(base, off, len)`**（O(len) コピー、`[api.std.bytes]` L399）で実体化する。長寿命の暗黙部分ビューは禁止（Non-Goal）。
    - （必須）**`@external` 境界での共通 String/Bytes 処理**：`String` の **U+0000 検査（呼出前かつ `HostTask` 登録前に defect）と NUL 終端**を同期・`suspend`・`@export` 戻り値で共通化する（`Bytes` には適用しない、`[ext.boundary]` L118）。同期 `@external fn` の SSO 値は一時スタックバッファまたはヒープ渡し、`@external suspend fn`（`HostPin`）は必ずヒープ昇格して `HostTask.pins` へ所有移譲する。
 4. **（必須）2 ステップ 1→N / 1→0 表現展開**（§1.2 の型付き射影写像・`guard` 証拠トークン・`BytesBorrowSlice`・`AssertInstance`・`FactTable` 全参照 ID 一括更新 → 不変スライス共有維持で新プールへ 1 回書出し＋疎テーブル同時更新 → 旧プール破棄；写像不能な事実はフェイルクローズで tombstone 化）。
 5. **Core 所有権・RC・線形 `Unique`・`Reuse`・非再帰 `Drop`・`List`-TRMC・`TargetFastPathTable` 最終適合判定**：
@@ -488,8 +502,8 @@ BufferRange {
 6. **`Frame` 構築（必須）＋ Frame Packing（`OptPolicy.frame_packing_level` 連動、`Dev` 省略時も同一 `pc` 初期化/`Drop` 表は厳密維持）**：
    - `SUSPENDS_OUTWARD | HAS_INTERNAL_SUSPEND` のみ。全中断点・全 `UnwindEdge`・cleanup 経路を含む生存解析に基づき、生存期間の重ならない変数を同型スロットまたは C11 `union` 状態構造体へ重ね合わせる。`Completion`・`cleanup_cursor`・入れ子 `mask_bound` 退避・`release_pc`・`wait_slot` を収容する。
    - **初期化状態・active member 一致契約**：**同一 `pc` に合流する全経路で所有値・初期化済み集合・active member を一致させる**（異なる場合は `pc` を分割、または動的な初期化ビット＋active member 識別子を保持する）。`LaunchUnwind`・`ReleaseCutOff`・未完了 `wait_slot` も含めた `pc` ごとの厳密な所有値 `Drop` 表を生成する。
-7. **（`OptPolicy` 連動、`emit_facts == false` 時は無効）ターゲット別ループベクトル化（`Core.SIMD`）**：Direct Assembly（および将来 WASM SIMD）向けのみ Stage 2.7 で実行し、Stage 3 で最終出力する（**C11 既定経路では実行しない**）。**主経路は上位から引き渡された検証済み `FastPathPlan`（`DenseLoopKernel` 等）＋ `VerifiedFact` の直接消費**。一般ループ補助経路も**必ず `FastPathPlan`（`KernelOrigin = SourceLoop`）と `required_facts` を生成して同一の検証経路へ乗せる**（証明なし SIMD 化禁止）。初期版は**中断・異常出口・cleanup 境界のない閉ループ**に限定（`Frame` 破壊防止）、反復間独立性（`IndependentMap` / 厳密正規形 `ReassociableReduction`）・厳格 binary64 非再結合（`StrictBinary64Ordered`）・**末尾（remainder）スカラー処理・`required_facts` 保持**を必須化する。
-8. **（必須）`ResourceVerifier`**：`PendingRepr` 残存禁止、論理 CFG 支配、`guard` 証拠トークン支配、**残存 `Valid` 事実および高速化命令の `required_facts` 欠落チェック＋3 値 `Proved` 検証（`Refuted`/`Unknown` はエラー；`FactTable` 空時は再証明のみ省略し §2.4(4) の空テーブル整合カウンタ不変条件を検証）**、全 `ExitSet`（`propagate_pad`・`release_abort_pad`・連鎖 cleanup pad 含む）、線形トークン（`Unique`/`Reuse`/`ListHole`）、`Dup`/`Drop`/`DropRaw` 収支、`Borrow`/`BytesBorrowSlice`/`BorrowNoEscape` 非重複・寿命、一般クロージャ含む `RequiresO1Unshared`、`Frame` Packing 非干渉・同一 `pc` 初期化状態・`pc` 別 `Drop` 整合、`HostPin` ヒープ昇格・U+0000 検査を検証する。
+7. **（`OptPolicy` 連動、`emit_facts == false` 時は無効）ターゲット別ループベクトル化（`Core.SIMD`）**：Direct Assembly（および将来 WASM SIMD）向けのみ Stage 2.7 で実行し、Stage 3 で最終出力する（**C11 既定経路では実行しない**）。**主経路は上位から引き渡された検証済み `FastPathPlan`（`DenseLoopKernel` 等）＋ `VerifiedFact` の直接消費**。一般ループ補助経路（`UniqueInPlaceOutput` その場更新 `SourceLoop` 含む）は、**既存スカラーループの `ResSig`・所有権/`UseMode`・`ExitSet` を変更せず、すべての `required_facts` が `Proved` の場合に限り直接 `Adopted { point: ResourcePostRC, ... }` を新規生成**する（1 件でも未達なら元ループを無変更維持；証明なし SIMD 化禁止）。初期版は**中断・異常出口・cleanup 境界のない閉ループ**に限定（`Frame` 破壊防止）、反復間独立性（`IndependentMap` / 厳密正規形 `ReassociableReduction`）・厳格 binary64 非再結合（`StrictBinary64Ordered`）・**末尾（remainder）スカラー処理・`required_facts` 保持**を必須化する。
+8. **（必須）`ResourceVerifier`**：`PendingRepr` / `NeedsRepr` 残存禁止、論理 CFG 支配、`guard` 証拠トークン支配、**残存 `Valid` 事実および高速化命令の `required_facts` 欠落チェック＋3 値 `Proved` 検証（`Refuted`/`Unknown` はエラー；`FactTable` 空時は再証明のみ省略し §2.4(4) の空テーブル整合カウンタ不変条件を検証）**、全 `ExitSet`（`propagate_pad`・`release_abort_pad`・連鎖 cleanup pad 含む）、線形トークン（`Unique`/`Reuse`/`ListHole`）、`Dup`/`Drop`/`DropRaw` 収支、`Borrow`/`BytesBorrowSlice`/`BorrowNoEscape` 非重複・寿命、一般クロージャ含む `RequiresO1Unshared`、`Frame` Packing 非干渉・同一 `pc` 初期化状態・`pc` 別 `Drop` 整合、`HostPin` ヒープ昇格・U+0000 検査を検証する。
 
 #### Stage 3（`Resource` → `Machine` → コード生成、SCC `MachSig` freeze → 関数単位 in-place 降下）
 - `GlobalInvariant` は `StaticConst` 等の永久不変領域のみ。`Borrow` 不変性・`Unique` 排他性は、Stage 2 の検証済み借用生存区間を射影して有効開始／終了点を持つ **`AliasEpoch`** として付与（**`AliasEpoch` 依存は Stage 3 以降の事実のみ使用可**）。
@@ -501,10 +515,10 @@ BufferRange {
   - **WASM `MachineVerifier`**：書戻し網羅、再開点ごとの `Frame` スロット初期化、`ExitSet` 全分岐、**`guard`（述語・対象・支配）・メモリバージョン・`Unique` 由来 `AliasEpoch`・空テーブル整合カウンタ検証・残存 `Valid` 事実および消費後の高速化命令に紐付く `required_facts` の欠落チェック＋3 値 `Proved` 検証**を行う。
 - **ターゲット出口 ③：Native C11（`[target.native]` / `[target.native.cc]` / `[cmd.compiler]` 準拠）**：
   - 単一の C コンパイラ起動で `-std=c11` を含む**コンパイラ非依存の静的 `flags`** を `emela build` と `emela compiler emit` で完全共有する（`EMELA_CC` 実行時プローブ禁止）。`EMELA_CC_ARGS` は `[target.native.cc]` に従い**全ソースファイルおよびライブラリの後ろ（コマンドライン末尾）**へ配置する。
-  - FP 契約は常に `#pragma STDC FP_CONTRACT OFF` で担保する。`OptPolicy.cc_opt_level`（`Speed: -O3` / `Balanced: -O2` / `Size: -Os` / `LowMemory: -Oz` → `-Os` 固定順 / `Dev: -O0`）の `flags` 出力は **[#175](https://github.com/emela-lang/spec/issues/175) 決着に対するパラメータ化契約**とし、現行最小要件 `[target.native.cc]` 下では未規定 `-O*`/`-ffp-contract=off` を既定 `flags` へ混入させない（`--profile` 拡張 `-g`/`-fno-omit-frame-pointer`/asm ラベルは通常ビルドと分離）。
+  - FP 契約は常に `#pragma STDC FP_CONTRACT OFF` で担保する。`OptPolicy.cc_opt_level`（`Speed: -O3` / `Balanced: -O2` / `Size: -Os` / `LowMemory:` [#175](https://github.com/emela-lang/spec/issues/175) で `-Oz` が必須化されれば `-Oz` 単一、`-Os` のみ必須化なら `-Os` 単一［両同時出力なし］ / `Dev: -O0`）の `flags` 出力は **[#175](https://github.com/emela-lang/spec/issues/175) 決着に対するパラメータ化契約**とし、現行最小要件 `[target.native.cc]` 下では未規定 `-O*`/`-ffp-contract=off` を既定 `flags` へ混入させない（`--profile` 拡張 `-g`/`-fno-omit-frame-pointer`/asm ラベルは通常ビルドと分離）。
   - **C11 厳格エイリアス（TBAA）＋内部表現契約**：全ヒープ構造体は先頭メンバに `struct Hdr h;` を埋め込みヘッダは必ず `h` 経由でアクセス、`Bitcast` は TBAA 用通常 `memcpy`（証明必須高速化命令と別種別）、スタック領域・`Frame` Packing・SSO は実型宣言または C11 `union`（文字配列型パニング禁止）。**内部格納の `Bool` と `Enum` タグは `uint8_t` 等の固定幅符号なし整数とし、`_Bool` は `[ext.boundary]` 外部関数プロトタイプのみに使用する（C11 6.3.1.2）**。
   - **C11 制御・整数安全降下**：非中断関数は構造化制御＋`goto` cleanup、中断あり関数は共通 **`StateMachine`**（`switch`）。`SignedDiv`/`SignedRem`（`MIN/-1` wrap）、`UnsignedDiv`/`UnsignedRem`、`ShiftChecked(kind)`（`Left | ArithRight | LogicalRight`；`<0` defect / `>=width` 0 or -1、`shift_right_unsigned` は符号付き型でも `LogicalRight`）、幅明示符号なしラップ演算、`UInt8` 明示キャスト、`len == 0` 時の `memcpy`/`memcmp` 回避、`for (;;)` 無限ループ。
-  - **`C11KernelOutline`（`emit_facts == false` 時は補助経路含め無効）**：**主経路は上位から引き渡された検証済み `FastPathPlan`（`DenseLoopKernel` 等）＋ `VerifiedFact` の直接消費**。一般ループ補助経路も**必ず `FastPathPlan`（`KernelOrigin = SourceLoop`）と `required_facts` を生成して同一の検証経路へ乗せる**（証明なしでの `restrict` 関数生成禁止）。`EnsureUnique`・境界検査・**アクセス範囲／由来による `restrict` 非重複（同一ベースは単一ポインタから派生し、捕捉値・暗黙 RC アクセスを含めて検査）**・**反復間依存＆厳格 FP 順序保存（`StrictBinary64Ordered`）**・外出しコスト閾値（`OptPolicy` 連動）をすべて満たす最内ループを `static` 関数へ外出しし、素直なループのまま自動ベクトル化を引き出す。`BulkFill`/`BulkCopy`/`BulkByteCompare`/`BulkScan` は証明付きのまま `TargetFastPathTable` で直接 `memset`/`memcpy`/`memcmp`/`memchr`（すべてポインタ形成前の空長ガード・検査付き `byte_len` 付き）へ降下する（`FactTable` 空時は `canonical` 降下）。
+  - **`C11KernelOutline`（`emit_facts == false` 時は補助経路含め無効）**：**主経路は上位から引き渡された検証済み `FastPathPlan`（`DenseLoopKernel` 等）＋ `VerifiedFact` の直接消費**。一般ループ補助経路（`UniqueInPlaceOutput` その場更新 `SourceLoop` 含む）は、**既存スカラーループの `ResSig`・所有権/`UseMode`・`ExitSet` を変更せず、すべての `required_facts` が `Proved` の場合に限り直接 `Adopted { point: MachineOutline, ... }` を新規生成**する（1 件でも未達なら元ループを無変更維持；証明なしでの `restrict` 関数生成禁止）。`EnsureUnique`・境界検査・**アクセス範囲／由来による `restrict` 非重複（同一ベースは単一ポインタから派生し、捕捉値・暗黙 RC アクセスを含めて検査）**・**反復間依存＆厳格 FP 順序保存（`StrictBinary64Ordered`）**・外出しコスト閾値（`OptPolicy` 連動）をすべて満たす最内ループを `static` 関数へ外出しし、素直なループのまま自動ベクトル化を引き出す。`BulkFill`/`BulkCopy`/`BulkByteCompare`/`BulkScan` は証明付きのまま `TargetFastPathTable` で直接 `memset`/`memcpy`/`memcmp`/`memchr`（すべてポインタ形成前の空長ガード・検査付き `byte_len` 付き）へ降下する（`FactTable` 空時は `canonical` 降下）。
   - **C11 `MachineVerifier`**：`DemoteUnwindArgs`、`StateMachine`、`Frame` 初期化/Packing、`AliasEpoch`/`restrict`、TBAA、`ExitSet` 全分岐、**`guard`（述語・対象・支配）・メモリバージョン・空テーブル整合カウンタ検証・残存 `Valid` 事実および消費後の高速化命令に紐付く `required_facts` の欠落チェック＋3 値 `Proved` 検証**を行う。
 - **ターゲット出口 ④：実験的 Direct Assembly（非 SPEC 実験ターゲット）**：
   - トランザクション **`FlattenRegion`**（全 `ExitSet` 収集 → `Completion` 値による共有 `release` ディスパッチまたは `OptPolicy` 閾値［cold 経路サイズ増加拒否含む］に応じた小 `release` 複製［`AssertSiteId`・ハンドラ名・1 回実行契約維持］→ 所属・エッジ張替え → `FactTable`・必須証明 ID 更新 → 支配木失効）。

@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Emela IR (DRAFT 05.5) CS初学者向け講義スライド</title>
+<title>Emela IR (DRAFT 05.6) CS初学者向け講義スライド</title>
 <style>
   :root {
     --slide-fg: var(--foreground, #e5e7eb);
@@ -372,7 +372,7 @@
       <span class="badge">CS 101 入門講義</span>
       <span class="slide-num">01 / 13</span>
     </div>
-    <h1>はじめてのコンパイラ設計講義：<br>Emela IR（DRAFT 05.5）</h1>
+    <h1>はじめてのコンパイラ設計講義：<br>Emela IR（DRAFT 05.6）</h1>
     <p class="muted">対象：変数・<code>if</code>・ループ・配列・関数を知っている初学者 ／ 基準：<code>upstream/main</code> SPEC（<code>79250b44</code>）</p>
     <div class="grid-3">
       <div class="box">
@@ -489,7 +489,7 @@
       <span class="slide-num">04 / 13</span>
     </div>
     <h2>1 つの IR を 4 段階で育てる ＋ 32 バイト設計</h2>
-    <p>段階ごとに別の IR へ引っ越しさせるとメモリが無駄になります。DRAFT 05.5（ベースは凍結版 05.1）は同じ設計図のまま、<code>Poly → Value → Resource → Machine</code> と情報を書き足します（JS は GC 付きなので <code>Value</code> 後に出口へ）。</p>
+    <p>段階ごとに別の IR へ引っ越しさせるとメモリが無駄になります。DRAFT 05.6（ベースは凍結版 05.1）は同じ設計図のまま、<code>Poly → Value → Resource → Machine</code> と情報を書き足します（JS は GC 付きなので <code>Value</code> 後に出口へ）。</p>
     <div class="svg-wrap">
       <svg viewBox="0 0 680 124" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="64バイトキャッシュラインに32バイトのBindNodeが2枚収まる図">
         <text x="340" y="18" text-anchor="middle" fill="var(--slide-primary, #60a5fa)" font-size="12" font-weight="700">64 bytes = CPU の作業机 1 枚（キャッシュライン）</text>
@@ -724,7 +724,7 @@
       <span class="slide-num">10 / 13</span>
     </div>
     <h2>上位の意図を落とさず下位の高速窓口へ直送する</h2>
-    <p>上位の指令を低水準ループへ崩して捨ててしまうと情報消失が起きます。DRAFT 05.5 は<strong>事実を 3 分類</strong>し（SPEC MUST は必須側へ固定）、<strong><code>FactBundle</code></strong> で直送。<strong>最適化 OFF ＝ <code>FactTable</code> 空 ＝ <code>canonical</code></strong> に統一します。</p>
+    <p>上位の指令を低水準ループへ崩して捨ててしまうと情報消失が起きます。DRAFT 05.6 は<strong>事実を 3 分類</strong>し（SPEC MUST は必須側へ固定）、<strong><code>FactBundle</code></strong> で直送。<strong>最適化 OFF ＝ <code>FactTable</code> 空 ＝ <code>canonical</code></strong> に統一します。</p>
     <div class="svg-wrap">
       <svg viewBox="0 0 680 120" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="VerifiedFact と FastPathPlan が下位高速化 API へ直送され、OFF や失効時は通常経路へ降格する図">
         <defs>
@@ -850,7 +850,7 @@
       </table>
     </div>
     <div class="callout info">
-      <strong>ステータス：</strong>DRAFT 05.1 は Claude・Astra 両レビューで <strong><code>Freeze Approved</code></strong> 取得済み。DRAFT 05.5 は「<code>OptPolicy</code>・Lowering/最適化分離・Round 7 指摘全件（<code>#175</code> 起票含む）」を統合した最新凍結候補版です。
+      <strong>ステータス：</strong>DRAFT 05.1 は Claude・Astra 両レビューで <strong><code>Freeze Approved</code></strong> 取得済み。DRAFT 05.6 は全指摘収束済み（Critical 0・SPEC 違反ゼロ）の最終凍結サインオフ版です。
     </div>
   </section>
 </div>
