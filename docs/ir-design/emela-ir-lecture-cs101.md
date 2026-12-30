@@ -1,4 +1,4 @@
-# はじめてのコンパイラ設計講義：Emela IR（DRAFT 05.2）をゼロから理解する
+# はじめてのコンパイラ設計講義：Emela IR（DRAFT 05.3）をゼロから理解する
 
 > [!NOTE]
 > **この講義の対象読者**
@@ -6,7 +6,7 @@
 
 ## はじめに：この講義のゴールと全体地図
 
-この資料は、設計書 [emela-ir-draft05.2.md](./emela-ir-draft05.2.md)（凍結版 DRAFT 05.1 ＋ 上位→下位ダイレクト引き渡し統合、Emela SPEC `upstream/main` コミット `79250b44` 準拠）の中身を、次の 3 つの問いに答えられる状態までかみ砕いて解説します。
+この資料は、設計書 [emela-ir-draft05.3.md](./emela-ir-draft05.3.md)（凍結版 DRAFT 05.1 ＋ 上位→下位ダイレクト引き渡し統合・凍結候補、Emela SPEC `upstream/main` コミット `79250b44` 準拠）の中身を、次の 3 つの問いに答えられる状態までかみ砕いて解説します。
 
 1. **「安全性や書きやすさを保ったまま、どうして C 言語並みに速くできるの？」**
 2. **「最適化のせいでプログラムの答えやエラーが変わらないって、どうやって保証するの？」**
@@ -36,7 +36,7 @@ flowchart LR
 
 > [!IMPORTANT]
 > **LLVM について（範囲の確認）**
-> 世の中の有名なコンパイラ基盤に **LLVM** がありますが、Emela IR DRAFT 05.2 の現行対象は上の **4 ターゲットだけ**です。LLVM や Cranelift の直接出力は、将来の別プロジェクトとして切り離されています。
+> 世の中の有名なコンパイラ基盤に **LLVM** がありますが、Emela IR DRAFT 05.3 の現行対象は上の **4 ターゲットだけ**です。LLVM や Cranelift の直接出力は、将来の別プロジェクトとして切り離されています。
 
 ### 1.2 最適化のたった 1 つの絶対ルール
 
@@ -75,7 +75,7 @@ Emela は人間にとって読みやすく安全な言語仕様を持ってい�
 
 大きなコンパイラは、段階ごとに「別のデータ構造（IR-A → IR-B → IR-C → IR-D）」へ丸ごと作り直すことがよくあります。しかしそれだと、毎回メモリを確保し直してデータを引っ越しさせるだけで、コンパイル時間とメモリ消費が膨らんでしまいます。
 
-Emela IR DRAFT 05.1 は、**1 つの共通 IR（単一 IR）** のまま、4 つの見方（ステージ）を順に進みます。
+Emela IR DRAFT 05.3（ベースは凍結版 DRAFT 05.1）は、**1 つの共通 IR（単一 IR）** のまま、4 つの見方（ステージ）を順に進みます。
 
 | ステージ | 何が決まる段階？ | たとえ |
 |---|---|---|
@@ -234,18 +234,18 @@ flowchart TD
 レストランの注文を想像してみてください。
 
 - **情報の消失が起きる仕組み**：ホール担当（上位レイヤー）が「カレー 1 皿・辛口なし」という注文票を **「たまねぎを切る・鍋に入れる・煮る…」という細かいメモだけに書き換えて注文票を捨ててしまう** と、キッチン（下位レイヤー）は出来かけの具材を見て「これは何の料理だったっけ？」と **推測し直す手間** が発生し、専用の高速調理鍋（下位の高速化 API）を使えなくなります。
-- **DRAFT 05.2 の解決策（`VerifiedFact` ＋ `FastPathPlan`）**：注文票の代わりに、**検証済みのハンコ付きタグ** を 32 バイトの `BindNode` を太らせずに脇の表（`FactTable` → `PersistentAux`）へ付け、Stage 1 → 2 → 3 までそのまま届けます！
+- **DRAFT 05.3 の解決策（`VerifiedFact` ＋ `FastPathPlan`）**：注文票の代わりに、**検証済みのハンコ付きタグ** を 32 バイトの `BindNode` を太らせずに脇の表（`FactTable` の `FactBundle` → SCC 完了時に解放される `FuncPersistentAux`）へ付け、Stage 1 → 2 → 3 までそのまま届けます！
 
 ```mermaid
 flowchart LR
-  H["上位の意図 (Array.map / Bytes 比較 / BulkFill)"] --> T["ハンコ付きタグ (VerifiedFact + FastPathPlan)"]
-  T -->|"条件をすべて満たす"| F["下位の高速窓口 (memset / memcpy / memcmp / C11KernelOutline / Core.SIMD)"]
-  T -->|"途中で書き換わり失効"| C["通常経路 (CanonicalFallback) + OptRemark(FastPathDowngraded)"]
+  H["上位の意図 (解決済み標準 ID + 契約)"] --> T["ハンコ付きタグ (FactBundle + 依存逆引き)"]
+  T -->|"Stage 2.1b で展開 / JS 出口で判定"| F["証明付き高速窓口 (memset / memcpy / memcmp / C11KernelOutline / Core.SIMD)"]
+  T -->|"失効・Unknown (3 値 Verifier)"| C["通常経路 (canonical_fallback / 同一所有権スカラーループ) + OptRemark"]
 ```
 
-- **`VerifiedFact`（事実タグ）**：「何回ループするか」「範囲外に出ない」「配列どうしが重ならない」「FP の順番を変えてはいけない（`StrictBinary64Ordered`）」などの確定事実。
-- **`FastPathPlan` ＋ `TargetFastPathTable`**：`BulkFill` → C11 `memset` / WASM `memory.fill`、`BulkCopy` → `memcpy` / `memory.copy`、`BulkByteCompare` → `memcmp`（`Float`・パディング・独自 `Eq`・**UTF-16 の JS `String` `Ord`** は自動拒否！）、`DenseLoopKernel`（`Array.map` 等）→ Stage 2 で `Repr`・`Unique` 確定後に中身 `f` を展開してそのまま `C11KernelOutline` / `Core.SIMD` へ直送。
-- **ウソのタグを防ぐルール（フェイルクローズ）**：途中の変換で状況が変わって再証明できないタグは自動で「失効」に倒し、毎ステージの関所（Verifier）が生き残ったタグを機械チェックします。
+- **`VerifiedFact`（事実タグ）**：「何回ループするか」「範囲外に出ない」「メモリが重ならない（`NoLoopCarriedMemoryDep`）」「FP の順番を変えてはいけない（`StrictBinary64Ordered`）」などの有限ルールで検査できる確定事実。
+- **`FastPathPlan` ＋ `TargetFastPathTable`**：`BulkFill` → C11 `memset` / WASM `memory.fill`、`BulkCopy` → `memcpy` / `memory.copy`、`BulkByteCompare` → `memcmp`（**`Array.repeat(-0.0, n)`・負の `count`・`Float`・不活性ペイロード・独自 `Eq` ニュータイプ・UTF-16 の JS `String` `Ord`** は自動拒否！）。`DenseLoopKernel`（`Array.map` 等）は **Stage 2.1 の直後（所有権 RC を入れる前）の Stage 2.1b** で中身 `f` を構造化ループへ展開し、そのまま C11 `C11KernelOutline` / Assembly `Core.SIMD` へ直送します。JS は Stage 1 出口に専用の適合判定（`Bytes`=`Uint8Array`、`Int64`=`bigint` `0n`、`Array.set` 常時コピー）を持ちます。
+- **ウソのタグを防ぐルール（フェイルクローズ ＋ 3 値 Verifier）**：途中の変換で依存先が変わったら逆引き表で即「失効」に倒し、消費してできた高速化命令自身にも証明書を付けたまま最終 Verifier まで運びます。関所は **証明済み（`Proved`）以外（`Refuted` / `Unknown`）を一切通さない**ので、推測ミスによるバグが起きません。
 
 ### 7.1 C コンパイラの力（自動ベクトル化）を引き出す
 
@@ -258,7 +258,7 @@ Native 向けでは、Emela は最終的に **C11 のソースコード** を出
 
 ### 7.2 「コンパイラの仕事」と「人間／AI の仕事」の分担
 
-DRAFT 05.1 は、無理に何でも自動でやろうとはしません。
+DRAFT 05.3（ベースは凍結版 DRAFT 05.1）は、無理に何でも自動でやろうとはしません。
 
 - **コンパイラがやること（Core / Opt-In）**：ニュータイプ消去、フィールド並び替え、Niche、SSO、短寿命 `Bytes.slice` 借用、`..expr` `Reuse`、決定木、連結融合、`State` 昇格、`C11KernelOutline`、`Frame Packing`、Perceus RC/非再帰 `Drop`。
 - **あえてやらないこと（Non-Goals）**：自動 `SoAArray` 化、自動 `TakeSlot`/`PutSlot`、`Map` の自動ハッシュ化、暗黙の自動並列化、暗黙の FMA/FP 再結合、長寿命の暗黙部分ビュー。
@@ -326,4 +326,4 @@ DRAFT 05.1 は、無理に何でも自動でやろうとはしません。
 | **`guard` 証拠トークン** | 「前提条件が成り立つ道を通った」ことを持ち運ぶ通行手形 | 第 6 講 |
 | **UB（未定義動作）** | 発生するとコンパイラが何をしても許されてしまう危険な動作（C 言語） | 第 2・7 講 |
 | **TBAA / `restrict`** | 「型やポインタが別物なので重ならない」と C コンパイラに伝える約束 | 第 7 講 |
-| **`VerifiedFact` / `FastPathPlan`** | 上位層で確定した事実と、下位高速化 API へ直送するハンコ付き計画（失効時は `CanonicalFallback`） | 第 7 講 |
+| **`VerifiedFact` / `FastPathPlan`** | 上位層で確定した事実と、下位高速化 API へ直送する証明付き計画（`Proved` 以外は却下・失効時は安全経路） | 第 7 講 |
