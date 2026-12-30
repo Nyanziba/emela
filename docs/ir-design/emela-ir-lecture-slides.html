@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Emela IR (DRAFT 05.3) CS初学者向け講義スライド</title>
+<title>Emela IR (DRAFT 05.4) CS初学者向け講義スライド</title>
 <style>
   :root {
     --slide-fg: var(--foreground, #e5e7eb);
@@ -372,7 +372,7 @@
       <span class="badge">CS 101 入門講義</span>
       <span class="slide-num">01 / 13</span>
     </div>
-    <h1>はじめてのコンパイラ設計講義：<br>Emela IR（DRAFT 05.3）</h1>
+    <h1>はじめてのコンパイラ設計講義：<br>Emela IR（DRAFT 05.4）</h1>
     <p class="muted">対象：変数・<code>if</code>・ループ・配列・関数を知っている初学者 ／ 基準：<code>upstream/main</code> SPEC（<code>79250b44</code>）</p>
     <div class="grid-3">
       <div class="box">
@@ -489,7 +489,7 @@
       <span class="slide-num">04 / 13</span>
     </div>
     <h2>1 つの IR を 4 段階で育てる ＋ 32 バイト設計</h2>
-    <p>段階ごとに別の IR へ引っ越しさせるとメモリが無駄になります。DRAFT 05.3（ベースは凍結版 05.1）は同じ設計図のまま、<code>Poly → Value → Resource → Machine</code> と情報を書き足します（JS は GC 付きなので <code>Value</code> 後に出口へ）。</p>
+    <p>段階ごとに別の IR へ引っ越しさせるとメモリが無駄になります。DRAFT 05.4（ベースは凍結版 05.1）は同じ設計図のまま、<code>Poly → Value → Resource → Machine</code> と情報を書き足します（JS は GC 付きなので <code>Value</code> 後に出口へ）。</p>
     <div class="svg-wrap">
       <svg viewBox="0 0 680 124" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="64バイトキャッシュラインに32バイトのBindNodeが2枚収まる図">
         <text x="340" y="18" text-anchor="middle" fill="var(--slide-primary, #60a5fa)" font-size="12" font-weight="700">64 bytes = CPU の作業机 1 枚（キャッシュライン）</text>
@@ -724,23 +724,23 @@
       <span class="slide-num">10 / 13</span>
     </div>
     <h2>上位の意図を落とさず下位の高速窓口へ直送する</h2>
-    <p>上位の指令を低水準ループへ崩して捨ててしまうと推測の手間と情報消失が起きます。DRAFT 05.3 は <strong><code>FactBundle</code>（<code>FuncPersistentAux</code>）</strong> で 32B <code>BindNode</code> を太らせずに直送し、<strong><code>Proved</code> 以外を通さない 3 値 Verifier</strong> で守ります。</p>
+    <p>上位の指令を低水準ループへ崩して捨ててしまうと情報消失が起きます。DRAFT 05.4 は<strong>事実を 3 分類</strong>し（SPEC MUST は必須側へ固定）、<strong><code>FactBundle</code></strong> で直送。<strong>最適化 OFF ＝ <code>FactTable</code> 空 ＝ <code>canonical</code></strong> に統一します。</p>
     <div class="svg-wrap">
-      <svg viewBox="0 0 680 120" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="VerifiedFact と FastPathPlan が下位高速化 API へ直送され、失効時は安全経路へ降格する図">
+      <svg viewBox="0 0 680 120" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="VerifiedFact と FastPathPlan が下位高速化 API へ直送され、OFF や失効時は通常経路へ降格する図">
         <defs>
           <marker id="arr4" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
             <path d="M 0 1 L 8 5 L 0 9 z" fill="currentColor"/>
           </marker>
         </defs>
         <rect x="12" y="34" width="166" height="52" rx="10" fill="var(--slide-sec, #232936)" stroke="var(--slide-primary, #60a5fa)" stroke-width="1.6"/>
-        <text x="95" y="56" text-anchor="middle" fill="var(--slide-fg, #e5e7eb)" font-size="11" font-weight="700">上位演算 (Poly / Value)</text>
-        <text x="95" y="73" text-anchor="middle" fill="var(--slide-muted, #9ca3af)" font-size="9.3">解決済み標準 ID + 契約</text>
+        <text x="95" y="56" text-anchor="middle" fill="var(--slide-fg, #e5e7eb)" font-size="11" font-weight="700">FactHarvest (任意 ON)</text>
+        <text x="95" y="73" text-anchor="middle" fill="var(--slide-muted, #9ca3af)" font-size="9.3">検証済み標準 ID + 契約</text>
 
         <line x1="178" y1="60" x2="212" y2="60" stroke="var(--slide-accent, #a78bfa)" stroke-width="1.7" marker-end="url(#arr4)" style="color:var(--slide-accent,#a78bfa)"/>
 
         <rect x="216" y="26" width="184" height="68" rx="10" fill="var(--slide-sec, #232936)" stroke="var(--slide-accent, #a78bfa)" stroke-width="1.7"/>
         <text x="308" y="47" text-anchor="middle" fill="var(--slide-accent, #a78bfa)" font-size="10.8" font-weight="700">HAS_FACT → FactBundle</text>
-        <text x="308" y="63" text-anchor="middle" fill="var(--slide-fg, #e5e7eb)" font-size="9.8">rev_deps 逆引き + 証明保持</text>
+        <text x="308" y="63" text-anchor="middle" fill="var(--slide-fg, #e5e7eb)" font-size="9.8">rev_deps + required_facts</text>
         <text x="308" y="79" text-anchor="middle" fill="var(--slide-muted, #9ca3af)" font-size="9.1">3 値 Verifier（Proved 必須）</text>
 
         <line x1="400" y1="45" x2="444" y2="30" stroke="var(--slide-success, #34d399)" stroke-width="1.7" marker-end="url(#arr4)" style="color:var(--slide-success,#34d399)"/>
@@ -748,21 +748,21 @@
 
         <rect x="448" y="10" width="220" height="42" rx="8" fill="var(--slide-sec, #232936)" stroke="var(--slide-success, #34d399)" stroke-width="1.5"/>
         <text x="558" y="29" text-anchor="middle" fill="var(--slide-success, #34d399)" font-size="10.3" font-weight="700">TargetFastPathTable 直送</text>
-        <text x="558" y="44" text-anchor="middle" fill="var(--slide-muted, #9ca3af)" font-size="9.1">memset / memcpy / memcmp / SIMD</text>
+        <text x="558" y="44" text-anchor="middle" fill="var(--slide-muted, #9ca3af)" font-size="9.1">memset / memcpy / memcmp / memchr / SIMD</text>
 
         <rect x="448" y="68" width="220" height="42" rx="8" fill="var(--slide-sec, #232936)" stroke="var(--slide-warning, #fbbf24)" stroke-width="1.5"/>
-        <text x="558" y="87" text-anchor="middle" fill="var(--slide-warning, #fbbf24)" font-size="10.3" font-weight="700">安全降格（通常 / スカラー）</text>
-        <text x="558" y="102" text-anchor="middle" fill="var(--slide-muted, #9ca3af)" font-size="9.1">Unknown・失効 + OptRemark</text>
+        <text x="558" y="87" text-anchor="middle" fill="var(--slide-warning, #fbbf24)" font-size="10.3" font-weight="700">canonical 降下（共通）</text>
+        <text x="558" y="102" text-anchor="middle" fill="var(--slide-muted, #9ca3af)" font-size="9.1">FactTable 空 / 失効 + OptRemark</text>
       </svg>
     </div>
     <div class="grid-2">
       <div class="box">
         <div class="box-title">安全チェック例（誤適用ゼロ）</div>
-        <p><code>-0.0</code>・負の <code>count</code>・不活性ペイロード・独自 <code>Eq</code> ニュータイプ・<strong>UTF-16 の JS <code>String</code> <code>Ord</code></strong> は自動拒否。JS は専用出口判定を通します。</p>
+        <p><code>-0.0</code>・負の <code>count</code>・独自 <code>Eq</code> ニュータイプ・非等値述語・非結合縮約・<strong>JS <code>Uint8Array</code> 防御コピー</strong>を厳守します。</p>
       </div>
       <div class="box">
         <div class="box-title"><code>DenseLoopKernel</code>（Stage 2.1b 展開）</div>
-        <p><strong>RC 挿入・固定点より前（Stage 2.1b）</strong>で <code>body_slot</code> を展開し、捕捉値 UAF を防ぎつつ C11 <code>C11KernelOutline</code> / Assembly <code>Core.SIMD</code> へ直送します。</p>
+        <p><strong>RC 挿入・固定点より前（Stage 2.1b）</strong>で展開し、共有/一意クロージャ捕捉の所有権 4 パターンで UAF を防ぎます。</p>
       </div>
     </div>
   </section>
@@ -796,7 +796,7 @@
         </ul>
       </div>
     </div>
-    <p class="muted"><strong><code>BuildProfile</code>（<code>Speed</code> / <code>Size</code>）：</strong>意味を変えずに単相化・インライン・<code>-O3</code>/<code>-Os</code> 等を切り替えられます（計測用の <code>--profile</code> とは別物）。</p>
+    <p class="muted"><strong>4 軸 <code>OptPolicy</code>（<code>CostWeights →</code> <code>Speed</code> / <code>Balanced</code> / <code>Size</code> / <code>LowMemory</code> / <code>Dev</code>）：</strong>開始時に 1 回決定。プリセットを変えても<strong>結果・O(1) 義務・型表現/ABI は不変</strong>（<code>--profile</code> とは別物）。</p>
   </section>
 
   <!-- Slide 12 -->
@@ -850,7 +850,7 @@
       </table>
     </div>
     <div class="callout info">
-      <strong>ステータス：</strong>DRAFT 05.1 は Claude・Astra 両レビューで <strong><code>Freeze Approved</code></strong> 取得済み。DRAFT 05.3 はその上に「上位→下位ダイレクト引き渡し」と Round 5 指摘全件を統合した最新凍結候補版です。
+      <strong>ステータス：</strong>DRAFT 05.1 は Claude・Astra 両レビューで <strong><code>Freeze Approved</code></strong> 取得済み。DRAFT 05.4 は「<code>OptPolicy</code>・Lowering/最適化分離・Round 6 指摘全件」を統合した最新凍結候補版です。
     </div>
   </section>
 </div>
