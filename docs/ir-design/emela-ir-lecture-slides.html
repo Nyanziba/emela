@@ -1,0 +1,938 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Emela IR (DRAFT 05.6) CS初学者向け講義スライド</title>
+<style>
+  :root {
+    --slide-fg: var(--foreground, #e5e7eb);
+    --slide-muted: var(--muted-foreground, #9ca3af);
+    --slide-card: var(--card, #181c24);
+    --slide-sec: var(--secondary, #232936);
+    --slide-border: var(--border, #2e3646);
+    --slide-primary: var(--primary, #60a5fa);
+    --slide-primary-fg: var(--primary-foreground, #0b1220);
+    --slide-accent: var(--accent, #a78bfa);
+    --slide-accent-bg: var(--accent-surface, rgba(167, 139, 250, 0.14));
+    --slide-success: var(--success, #34d399);
+    --slide-warning: var(--warning, #fbbf24);
+    --slide-warning-bg: var(--warning-surface, rgba(251, 191, 36, 0.12));
+    --slide-danger: var(--destructive, #f87171);
+    --slide-danger-bg: var(--destructive-surface, rgba(248, 113, 113, 0.12));
+    --slide-info: var(--info, #38bdf8);
+    --slide-code-bg: var(--code-background, #10141c);
+    --slide-radius: var(--radius, 12px);
+    --slide-font: var(--font-sans, -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Yu Gothic UI", "Segoe UI", sans-serif);
+    --slide-mono: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  }
+
+  * { box-sizing: border-box; }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    font-family: var(--slide-font);
+    color: var(--slide-fg);
+    line-height: 1.55;
+    font-size: 14px;
+  }
+
+  .deck {
+    width: 100%;
+    max-width: 100%;
+    margin: 0;
+    padding: 0;
+  }
+
+  .toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 10px 16px;
+    margin-bottom: 12px;
+    background: var(--slide-card);
+    border: 1px solid var(--slide-border);
+    border-radius: var(--slide-radius);
+  }
+
+  .nav-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  button.btn {
+    appearance: none;
+    border: 1px solid var(--slide-border);
+    background: var(--slide-sec);
+    color: var(--slide-fg);
+    font-family: inherit;
+    font-size: 12.5px;
+    font-weight: 600;
+    padding: 6px 12px;
+    border-radius: calc(var(--slide-radius) * 0.65);
+    cursor: pointer;
+    transition: border-color 0.15s, background 0.15s;
+  }
+
+  button.btn:hover:not(:disabled) {
+    border-color: var(--slide-primary);
+  }
+
+  button.btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
+  button.btn-primary {
+    background: var(--slide-primary);
+    color: var(--slide-primary-fg);
+    border-color: var(--slide-primary);
+  }
+
+  .counter {
+    font-family: var(--slide-mono);
+    font-size: 12.5px;
+    color: var(--slide-muted);
+    min-width: 54px;
+    text-align: center;
+  }
+
+  .pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-bottom: 12px;
+  }
+
+  .pill {
+    appearance: none;
+    border: 1px solid var(--slide-border);
+    background: var(--slide-card);
+    color: var(--slide-muted);
+    font-family: var(--slide-mono);
+    font-size: 11px;
+    min-width: 26px;
+    height: 24px;
+    padding: 0 6px;
+    border-radius: 999px;
+    cursor: pointer;
+  }
+
+  .pill.active {
+    background: var(--slide-primary);
+    color: var(--slide-primary-fg);
+    border-color: var(--slide-primary);
+    font-weight: 700;
+  }
+
+  .slide {
+    display: none;
+    background: var(--slide-card);
+    border: 1px solid var(--slide-border);
+    border-radius: var(--slide-radius);
+    padding: 20px;
+  }
+
+  .slide.active,
+  .deck.grid-mode .slide {
+    display: block;
+  }
+
+  .deck.grid-mode .slide {
+    margin-bottom: 16px;
+  }
+
+  .deck.grid-mode .pills {
+    display: none;
+  }
+
+  .slide-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 8px;
+  }
+
+  .badge {
+    display: inline-block;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    padding: 2px 9px;
+    border-radius: 999px;
+    background: var(--slide-accent-bg);
+    color: var(--slide-accent);
+  }
+
+  .slide-num {
+    font-family: var(--slide-mono);
+    font-size: 11.5px;
+    color: var(--slide-muted);
+  }
+
+  h1 {
+    margin: 6px 0 10px;
+    font-size: 24px;
+    line-height: 1.3;
+    letter-spacing: -0.01em;
+  }
+
+  h2 {
+    margin: 2px 0 12px;
+    font-size: 19px;
+    line-height: 1.35;
+  }
+
+  h3 {
+    margin: 12px 0 6px;
+    font-size: 14px;
+    color: var(--slide-primary);
+  }
+
+  p {
+    margin: 0 0 10px;
+  }
+
+  ul {
+    margin: 0 0 10px;
+    padding-left: 20px;
+  }
+
+  li {
+    margin-bottom: 5px;
+  }
+
+  code {
+    font-family: var(--slide-mono);
+    font-size: 12.2px;
+    background: var(--slide-code-bg);
+    padding: 1px 5px;
+    border-radius: 4px;
+    border: 1px solid var(--slide-border);
+  }
+
+  pre {
+    margin: 8px 0 12px;
+    padding: 11px 13px;
+    background: var(--slide-code-bg);
+    border: 1px solid var(--slide-border);
+    border-radius: calc(var(--slide-radius) * 0.7);
+    overflow-x: auto;
+    font-family: var(--slide-mono);
+    font-size: 12px;
+    line-height: 1.5;
+  }
+
+  pre code {
+    background: none;
+    border: none;
+    padding: 0;
+  }
+
+  .grid-2 {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+    gap: 12px;
+    margin: 10px 0;
+  }
+
+  .grid-3 {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
+    gap: 10px;
+    margin: 10px 0;
+  }
+
+  .box {
+    background: var(--slide-sec);
+    border: 1px solid var(--slide-border);
+    border-radius: calc(var(--slide-radius) * 0.75);
+    padding: 12px 14px;
+  }
+
+  .box-title {
+    font-weight: 700;
+    font-size: 13px;
+    margin-bottom: 5px;
+  }
+
+  .callout {
+    padding: 10px 13px;
+    border-radius: calc(var(--slide-radius) * 0.7);
+    border-left: 3px solid var(--slide-warning);
+    background: var(--slide-warning-bg);
+    margin: 10px 0;
+    font-size: 13px;
+  }
+
+  .callout.info {
+    border-left-color: var(--slide-info);
+    background: var(--slide-accent-bg);
+  }
+
+  .callout.danger {
+    border-left-color: var(--slide-danger);
+    background: var(--slide-danger-bg);
+  }
+
+  .svg-wrap {
+    margin: 10px 0 12px;
+    padding: 10px;
+    background: var(--slide-code-bg);
+    border: 1px solid var(--slide-border);
+    border-radius: calc(var(--slide-radius) * 0.75);
+    overflow-x: auto;
+  }
+
+  .svg-wrap svg {
+    display: block;
+    width: 100%;
+    height: auto;
+  }
+
+  .table-wrap {
+    overflow-x: auto;
+    margin: 8px 0 10px;
+  }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+  }
+
+  th, td {
+    text-align: left;
+    padding: 7px 9px;
+    border: 1px solid var(--slide-border);
+    vertical-align: top;
+  }
+
+  th {
+    background: var(--slide-sec);
+    font-weight: 700;
+  }
+
+  .quiz-item {
+    background: var(--slide-sec);
+    border: 1px solid var(--slide-border);
+    border-radius: calc(var(--slide-radius) * 0.75);
+    padding: 11px 13px;
+    margin-bottom: 9px;
+  }
+
+  .quiz-q {
+    font-weight: 600;
+    margin-bottom: 7px;
+  }
+
+  .quiz-ans {
+    display: none;
+    margin-top: 8px;
+    padding: 8px 10px;
+    background: var(--slide-code-bg);
+    border-left: 3px solid var(--slide-success);
+    border-radius: 6px;
+    font-size: 12.8px;
+  }
+
+  .quiz-ans.open {
+    display: block;
+  }
+
+  .muted { color: var(--slide-muted); font-size: 12px; }
+  .accent-ok { color: var(--slide-success); font-weight: 700; }
+  .accent-warn { color: var(--slide-warning); font-weight: 700; }
+  .accent-err { color: var(--slide-danger); font-weight: 700; }
+</style>
+</head>
+<body>
+<div class="deck" id="deck">
+  <div class="toolbar">
+    <div class="nav-group">
+      <button class="btn" id="prevBtn" type="button">← 前へ</button>
+      <span class="counter" id="counter">1 / 13</span>
+      <button class="btn btn-primary" id="nextBtn" type="button">次へ →</button>
+    </div>
+    <div class="nav-group">
+      <button class="btn" id="modeBtn" type="button">一覧表示</button>
+    </div>
+  </div>
+
+  <div class="pills" id="pills" aria-label="スライド一覧"></div>
+
+  <!-- Slide 1 -->
+  <section class="slide active" data-title="タイトル">
+    <div class="slide-meta">
+      <span class="badge">CS 101 入門講義</span>
+      <span class="slide-num">01 / 13</span>
+    </div>
+    <h1>はじめてのコンパイラ設計講義：<br>Emela IR（DRAFT 05.6）</h1>
+    <p class="muted">対象：変数・<code>if</code>・ループ・配列・関数を知っている初学者 ／ 基準：<code>upstream/main</code> SPEC（<code>79250b44</code>）</p>
+    <div class="grid-3">
+      <div class="box">
+        <div class="box-title">🎯 ゴール ①</div>
+        <p>安全で書きやすいのに、どうやって <strong>C 言語並みの速さ</strong> に近づくのか分かる。</p>
+      </div>
+      <div class="box">
+        <div class="box-title">🛡️ ゴール ②</div>
+        <p>最適化しても <strong>答え・エラー・順番が変わらない</strong> 安全装置が分かる。</p>
+      </div>
+      <div class="box">
+        <div class="box-title">🤝 ゴール ③</div>
+        <p>コンパイラが自動で行うことと、<strong>人間・AI と分担すること</strong> が分かる。</p>
+      </div>
+    </div>
+    <div class="callout info">
+      <strong>読み方のコツ：</strong>専門用語は「身近なたとえ → 具体例 → 用語名」の順で登場します。<code>←</code> / <code>→</code> キー（または <code>Space</code>）でページを送れます。
+    </div>
+  </section>
+
+  <!-- Slide 2 -->
+  <section class="slide" data-title="IRとは">
+    <div class="slide-meta">
+      <span class="badge">第 1 講</span>
+      <span class="slide-num">02 / 13</span>
+    </div>
+    <h2>なぜ「中間表現（IR）」を作るのか？</h2>
+    <p>4 か国語（JS / WASM / C11 / アセンブリ）へ直訳すると、ムダ省きを 4 回書く羽目になります。そこで一度 <strong>「共通の作業設計図（IR）」</strong> を作ってから、最後に 4 言語へ書き出します。</p>
+    <div class="svg-wrap">
+      <svg viewBox="0 0 680 155" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Emela ソースから単一 IR を経由して 4 ターゲットへ出力する図">
+        <defs>
+          <marker id="arr1" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 8 5 L 0 9 z" fill="currentColor"/>
+          </marker>
+        </defs>
+        <g fill="none" stroke="var(--slide-muted, #9ca3af)" stroke-width="1.6">
+          <line x1="126" y1="78" x2="168" y2="78" marker-end="url(#arr1)" style="color:var(--slide-muted,#9ca3af)"/>
+          <line x1="446" y1="54" x2="500" y2="26" marker-end="url(#arr1)" style="color:var(--slide-muted,#9ca3af)"/>
+          <line x1="446" y1="70" x2="500" y2="62" marker-end="url(#arr1)" style="color:var(--slide-muted,#9ca3af)"/>
+          <line x1="446" y1="86" x2="500" y2="98" marker-end="url(#arr1)" style="color:var(--slide-muted,#9ca3af)"/>
+          <line x1="446" y1="102" x2="500" y2="132" marker-end="url(#arr1)" style="color:var(--slide-muted,#9ca3af)"/>
+        </g>
+        <rect x="8" y="48" width="118" height="60" rx="10" fill="var(--slide-sec, #232936)" stroke="var(--slide-primary, #60a5fa)" stroke-width="1.5"/>
+        <text x="67" y="74" text-anchor="middle" fill="var(--slide-fg, #e5e7eb)" font-size="12.5" font-weight="700">Emela</text>
+        <text x="67" y="92" text-anchor="middle" fill="var(--slide-muted, #9ca3af)" font-size="10.5">ソースコード</text>
+
+        <rect x="172" y="34" width="274" height="88" rx="12" fill="var(--slide-sec, #232936)" stroke="var(--slide-accent, #a78bfa)" stroke-width="1.8"/>
+        <text x="309" y="57" text-anchor="middle" fill="var(--slide-accent, #a78bfa)" font-size="12.5" font-weight="700">1 つの共通 IR（単一設計図）</text>
+        <rect x="186" y="68" width="56" height="36" rx="6" fill="var(--slide-card, #181c24)" stroke="var(--slide-border, #2e3646)"/>
+        <rect x="249" y="68" width="56" height="36" rx="6" fill="var(--slide-card, #181c24)" stroke="var(--slide-border, #2e3646)"/>
+        <rect x="312" y="68" width="60" height="36" rx="6" fill="var(--slide-card, #181c24)" stroke="var(--slide-border, #2e3646)"/>
+        <rect x="379" y="68" width="54" height="36" rx="6" fill="var(--slide-card, #181c24)" stroke="var(--slide-border, #2e3646)"/>
+        <text x="214" y="90" text-anchor="middle" fill="var(--slide-fg, #e5e7eb)" font-size="10.5" font-weight="600">Poly</text>
+        <text x="277" y="90" text-anchor="middle" fill="var(--slide-fg, #e5e7eb)" font-size="10.5" font-weight="600">Value</text>
+        <text x="342" y="90" text-anchor="middle" fill="var(--slide-fg, #e5e7eb)" font-size="10" font-weight="600">Resource</text>
+        <text x="406" y="90" text-anchor="middle" fill="var(--slide-fg, #e5e7eb)" font-size="10" font-weight="600">Machine</text>
+
+        <rect x="504" y="10" width="166" height="28" rx="7" fill="var(--slide-sec, #232936)" stroke="var(--slide-border, #2e3646)"/>
+        <rect x="504" y="46" width="166" height="28" rx="7" fill="var(--slide-sec, #232936)" stroke="var(--slide-border, #2e3646)"/>
+        <rect x="504" y="82" width="166" height="28" rx="7" fill="var(--slide-sec, #232936)" stroke="var(--slide-border, #2e3646)"/>
+        <rect x="504" y="118" width="166" height="28" rx="7" fill="var(--slide-sec, #232936)" stroke="var(--slide-warning, #fbbf24)" stroke-dasharray="4 3"/>
+        <text x="587" y="28" text-anchor="middle" fill="var(--slide-fg, #e5e7eb)" font-size="11">JS（公式・Value後に出口）</text>
+        <text x="587" y="64" text-anchor="middle" fill="var(--slide-fg, #e5e7eb)" font-size="11">WASM / WASI 0.3（公式）</text>
+        <text x="587" y="100" text-anchor="middle" fill="var(--slide-fg, #e5e7eb)" font-size="11">Native C11（公式）</text>
+        <text x="587" y="136" text-anchor="middle" fill="var(--slide-warning, #fbbf24)" font-size="10.5">Direct Assembly（実験的）</text>
+      </svg>
+    </div>
+    <div class="grid-2">
+      <div class="box">
+        <div class="box-title">絶対ルール：SPEC 厳守</div>
+        <p>速くなっても、<strong>出力・エラーの種類・評価順</strong> が仕様書（SPEC）から 1 ミリもズレたら失格です。</p>
+      </div>
+      <div class="box">
+        <div class="box-title">LLVM は現行スコープ外</div>
+        <p>LLVM や Cranelift の直接出力は現行 4 ターゲットには含めず、将来の別候補として分離しています。</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- Slide 3 -->
+  <section class="slide" data-title="4つの難題">
+    <div class="slide-meta">
+      <span class="badge">第 2 講</span>
+      <span class="slide-num">03 / 13</span>
+    </div>
+    <h2>Emela の「やさしさ」と、裏側の 4 つの難題</h2>
+    <div class="grid-2">
+      <div class="box">
+        <div class="box-title">① 値を書き換えない（不変）</div>
+        <p>勝手に中身が変わるバグは防げるが、配列を 1 要素変えるたびに丸ごとコピーすると遅くなる。</p>
+      </div>
+      <div class="box">
+        <div class="box-title">② <code>with</code> / <code>release</code> 後片付け</div>
+        <p>途中でエラー（<code>fail</code> / <code>defect</code>）や中断が起きても、借りた資源を必ず返却する義務がある。</p>
+      </div>
+      <div class="box">
+        <div class="box-title">③ ファイバと中断・再開</div>
+        <p>1 スレッドで多数のタスクを切り替え、待機中の「中止（interrupt）」も正確に処理する。</p>
+      </div>
+      <div class="box">
+        <div class="box-title">④ 全ターゲット共通の計算ルール</div>
+        <p><code>-2147483648 / -1</code> はラップして <code>-2147483648</code>。<code>String.length("👍")</code> は <strong><code>1</code></strong>。</p>
+      </div>
+    </div>
+    <div class="callout danger">
+      <strong>落とし穴：</strong>C11 で素の <code>-2147483648 / -1</code> を実行すると <strong>未定義動作（UB）</strong>、WASM の <code>i32.div_s</code> は <strong>停止（trap）</strong>。Emela IR では <code>fail</code>（回復可能な失敗）と <code>defect</code>（バグ・異常事態）を区別し、これらも厳密に守ります。
+    </div>
+  </section>
+
+  <!-- Slide 4 -->
+  <section class="slide" data-title="単一IRと32B">
+    <div class="slide-meta">
+      <span class="badge">第 3 講</span>
+      <span class="slide-num">04 / 13</span>
+    </div>
+    <h2>1 つの IR を 4 段階で育てる ＋ 32 バイト設計</h2>
+    <p>段階ごとに別の IR へ引っ越しさせるとメモリが無駄になります。DRAFT 05.6（ベースは凍結版 05.1）は同じ設計図のまま、<code>Poly → Value → Resource → Machine</code> と情報を書き足します（JS は GC 付きなので <code>Value</code> 後に出口へ）。</p>
+    <div class="svg-wrap">
+      <svg viewBox="0 0 680 124" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="64バイトキャッシュラインに32バイトのBindNodeが2枚収まる図">
+        <text x="340" y="18" text-anchor="middle" fill="var(--slide-primary, #60a5fa)" font-size="12" font-weight="700">64 bytes = CPU の作業机 1 枚（キャッシュライン）</text>
+        <line x1="16" y1="26" x2="664" y2="26" stroke="var(--slide-primary, #60a5fa)" stroke-width="1.5"/>
+        <rect x="16" y="34" width="320" height="62" rx="8" fill="var(--slide-sec, #232936)" stroke="var(--slide-success, #34d399)" stroke-width="1.6"/>
+        <rect x="344" y="34" width="320" height="62" rx="8" fill="var(--slide-sec, #232936)" stroke="var(--slide-success, #34d399)" stroke-width="1.6"/>
+        <text x="176" y="53" text-anchor="middle" fill="var(--slide-success, #34d399)" font-size="11.5" font-weight="700">BindNode #0（ぴったり 32B）</text>
+        <text x="504" y="53" text-anchor="middle" fill="var(--slide-success, #34d399)" font-size="11.5" font-weight="700">BindNode #1（ぴったり 32B）</text>
+        <rect x="26" y="62" width="54" height="24" rx="4" fill="var(--slide-card, #181c24)" stroke="var(--slide-border, #2e3646)"/>
+        <rect x="84" y="62" width="54" height="24" rx="4" fill="var(--slide-card, #181c24)" stroke="var(--slide-border, #2e3646)"/>
+        <rect x="142" y="62" width="184" height="24" rx="4" fill="var(--slide-card, #181c24)" stroke="var(--slide-accent, #a78bfa)"/>
+        <text x="53" y="78" text-anchor="middle" fill="var(--slide-fg, #e5e7eb)" font-size="10">prev 4B</text>
+        <text x="111" y="78" text-anchor="middle" fill="var(--slide-fg, #e5e7eb)" font-size="10">next 4B</text>
+        <text x="234" y="78" text-anchor="middle" fill="var(--slide-accent, #a78bfa)" font-size="10" font-weight="600">OpHeader 24B（kind / ops / res / aux）</text>
+        <rect x="354" y="62" width="54" height="24" rx="4" fill="var(--slide-card, #181c24)" stroke="var(--slide-border, #2e3646)"/>
+        <rect x="412" y="62" width="54" height="24" rx="4" fill="var(--slide-card, #181c24)" stroke="var(--slide-border, #2e3646)"/>
+        <rect x="470" y="62" width="184" height="24" rx="4" fill="var(--slide-card, #181c24)" stroke="var(--slide-accent, #a78bfa)"/>
+        <text x="381" y="78" text-anchor="middle" fill="var(--slide-fg, #e5e7eb)" font-size="10">prev 4B</text>
+        <text x="439" y="78" text-anchor="middle" fill="var(--slide-fg, #e5e7eb)" font-size="10">next 4B</text>
+        <text x="562" y="78" text-anchor="middle" fill="var(--slide-accent, #a78bfa)" font-size="10" font-weight="600">OpHeader 24B（kind / ops / res / aux）</text>
+        <text x="340" y="114" text-anchor="middle" fill="var(--slide-muted, #9ca3af)" font-size="10.5">チャンク先頭を 32B アライメント → 境界跨ぎを防ぎ、1 回の読み込みで 2 命令を取得</text>
+      </svg>
+    </div>
+    <ul>
+      <li><strong>モジュール共用ページプール：</strong>小さい関数ごとに大きなノートを 6 冊配らず、共通プールから小チャンクで切り出します。</li>
+      <li><strong>下から上への処理（SCC ストリーミング）：</strong>終わった関数本体は即座にプールへ返却し、ピークメモリを抑えます。</li>
+      <li><strong>オーバーフロー回避：</strong>引数が <code>65535</code> 個以上やページ超なら、<code>aux</code> と衝突しないよう <code>ops_off</code> / <code>res_off</code> 自体を大スライス表の番号として読み替えます。</li>
+    </ul>
+  </section>
+
+  <!-- Slide 5 -->
+  <section class="slide" data-title="魔法1:再利用">
+    <div class="slide-meta">
+      <span class="badge">第 4 講</span>
+      <span class="slide-num">05 / 13</span>
+    </div>
+    <h2>魔法 ① コピーしない書き換え ＆ 溢れない片付け</h2>
+    <p>倉庫（ヒープ）の各箱に「今、何人が参照しているか」の札（<strong>参照カウント <code>rc</code></strong>）を付けます。<strong><code>rc == 1</code>（誰も他で見ていない）</strong>なら、不変の見た目を保ったまま裏で上書きできます（Perceus）。</p>
+    <div class="grid-2">
+      <div class="box">
+        <div class="box-title"><code>Array.set</code> O(1) MUST 保証</div>
+        <p><code>a = Array.repeat(0, n)</code> と <code>b = Array.repeat(0, n)</code> をうっかり 1 つに共有すると <code>rc=2</code> になり O(n) 化！<br>→ <code>RETURNS_FRESH_ARRAY</code> は全共有最適化から除外。</p>
+      </div>
+      <div class="box">
+        <div class="box-title"><code>..expr</code> 更新のその場上書き</div>
+        <p>線形 <strong><code>Unique&lt;Record&gt;</code></strong>（<code>rc == 1</code> かつ借用なし）なら、変わったフィールドだけ上書きし古い値だけ破棄。型引数変化でも <code>Reuse</code> で箱を再利用。</p>
+      </div>
+    </div>
+    <div class="svg-wrap">
+      <svg viewBox="0 0 680 96" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="DeadButAllocated による非再帰 Drop の図">
+        <defs>
+          <marker id="arr2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 8 5 L 0 9 z" fill="currentColor"/>
+          </marker>
+        </defs>
+        <text x="340" y="18" text-anchor="middle" fill="var(--slide-primary, #60a5fa)" font-size="11.5" font-weight="700">100 万要素リストでもスタック O(1)：非再帰 Drop（DeadButAllocated）</text>
+        <rect x="20" y="30" width="175" height="44" rx="8" fill="var(--slide-sec, #232936)" stroke="var(--slide-warning, #fbbf24)" stroke-width="1.5"/>
+        <rect x="252" y="30" width="175" height="44" rx="8" fill="var(--slide-sec, #232936)" stroke="var(--slide-warning, #fbbf24)" stroke-width="1.5"/>
+        <rect x="484" y="30" width="175" height="44" rx="8" fill="var(--slide-sec, #232936)" stroke="var(--slide-success, #34d399)" stroke-width="1.5"/>
+        <line x1="195" y1="52" x2="248" y2="52" stroke="var(--slide-muted, #9ca3af)" stroke-width="1.6" marker-end="url(#arr2)" style="color:var(--slide-muted,#9ca3af)"/>
+        <line x1="427" y1="52" x2="480" y2="52" stroke="var(--slide-muted, #9ca3af)" stroke-width="1.6" marker-end="url(#arr2)" style="color:var(--slide-muted,#9ca3af)"/>
+        <text x="107" y="49" text-anchor="middle" fill="var(--slide-fg, #e5e7eb)" font-size="11" font-weight="600">Node 1 (rc == 0)</text>
+        <text x="107" y="65" text-anchor="middle" fill="var(--slide-muted, #9ca3af)" font-size="9.5">まだ free せず連結</text>
+        <text x="339" y="49" text-anchor="middle" fill="var(--slide-fg, #e5e7eb)" font-size="11" font-weight="600">Node 2 (rc == 0)</text>
+        <text x="339" y="65" text-anchor="middle" fill="var(--slide-muted, #9ca3af)" font-size="9.5">予約リンク欄で連結</text>
+        <text x="571" y="49" text-anchor="middle" fill="var(--slide-fg, #e5e7eb)" font-size="11" font-weight="600">子処理後に free</text>
+        <text x="571" y="65" text-anchor="middle" fill="var(--slide-success, #34d399)" font-size="9.5">UAF ゼロ・O(1) スタック</text>
+      </svg>
+    </div>
+  </section>
+
+  <!-- Slide 6 -->
+  <section class="slide" data-title="魔法2:データ圧縮">
+    <div class="slide-meta">
+      <span class="badge">第 5 講 (1/2)</span>
+      <span class="slide-num">06 / 13</span>
+    </div>
+    <h2>魔法 ② 無駄な箱を消して、データをギュッと詰める</h2>
+    <div class="svg-wrap">
+      <svg viewBox="0 0 680 104" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="レコードフィールド並び替えで 24 バイトから 16 バイトへ縮む図">
+        <text x="16" y="22" fill="var(--slide-muted, #9ca3af)" font-size="11" font-weight="600">並び替え前（24B）：隙間（パディング）だらけ</text>
+        <rect x="16" y="28" width="24" height="22" rx="3" fill="var(--slide-primary, #60a5fa)"/>
+        <rect x="40" y="28" width="168" height="22" rx="3" fill="var(--slide-card, #181c24)" stroke="var(--slide-danger, #f87171)" stroke-dasharray="3 2"/>
+        <rect x="208" y="28" width="192" height="22" rx="3" fill="var(--slide-accent, #a78bfa)"/>
+        <rect x="400" y="28" width="24" height="22" rx="3" fill="var(--slide-primary, #60a5fa)"/>
+        <rect x="424" y="28" width="168" height="22" rx="3" fill="var(--slide-card, #181c24)" stroke="var(--slide-danger, #f87171)" stroke-dasharray="3 2"/>
+        <text x="28" y="43" text-anchor="middle" fill="#0b1220" font-size="9.5" font-weight="700">1B</text>
+        <text x="124" y="43" text-anchor="middle" fill="var(--slide-danger, #f87171)" font-size="9.5">隙間 7B</text>
+        <text x="304" y="43" text-anchor="middle" fill="#0b1220" font-size="10" font-weight="700">8B</text>
+        <text x="412" y="43" text-anchor="middle" fill="#0b1220" font-size="9.5" font-weight="700">1B</text>
+        <text x="508" y="43" text-anchor="middle" fill="var(--slide-danger, #f87171)" font-size="9.5">隙間 7B</text>
+
+        <text x="16" y="71" fill="var(--slide-success, #34d399)" font-size="11" font-weight="600">並び替え後（16B）：@external 除外・dbg の宣言順は Stage 1 で分離済み</text>
+        <rect x="16" y="77" width="192" height="22" rx="3" fill="var(--slide-accent, #a78bfa)"/>
+        <rect x="208" y="77" width="24" height="22" rx="3" fill="var(--slide-primary, #60a5fa)"/>
+        <rect x="232" y="77" width="24" height="22" rx="3" fill="var(--slide-primary, #60a5fa)"/>
+        <rect x="256" y="77" width="144" height="22" rx="3" fill="var(--slide-card, #181c24)" stroke="var(--slide-border, #2e3646)" stroke-dasharray="3 2"/>
+        <text x="112" y="92" text-anchor="middle" fill="#0b1220" font-size="10" font-weight="700">8B</text>
+        <text x="220" y="92" text-anchor="middle" fill="#0b1220" font-size="9.5" font-weight="700">1B</text>
+        <text x="244" y="92" text-anchor="middle" fill="#0b1220" font-size="9.5" font-weight="700">1B</text>
+        <text x="328" y="92" text-anchor="middle" fill="var(--slide-muted, #9ca3af)" font-size="9.5">隙間 6B</text>
+      </svg>
+    </div>
+    <div class="grid-2">
+      <div class="box">
+        <div class="box-title">1 フィールド <code>type</code> 消去</div>
+        <p><code>type UserId(id: Int)</code> は実行時に中身だけ置く（<code>dbg</code> 名は保持）。相互再帰 SCC は先に <code>BoxedHeap</code> で切断。</p>
+      </div>
+      <div class="box">
+        <div class="box-title">拡張 Niche 圧縮（<code>Option[Bool]</code>=1B）</div>
+        <p>未使用値（<code>2</code>, <code>3</code>…）を <code>None</code> に再利用。C11 内部は <code>_Bool</code> ではなく <strong><code>uint8_t</code></strong> を使用。</p>
+      </div>
+      <div class="box">
+        <div class="box-title">SSO（短い文字列・バイト列）</div>
+        <p>短い値は値内に直接収納（<code>Inline</code>: Drop=no-op / <code>Heap</code>: RC 減）。非同期 C 境界はヒープ昇格＋<code>HostPin</code>＋U+0000 検査。</p>
+      </div>
+      <div class="box">
+        <div class="box-title">短寿命 <code>Bytes.slice</code> ゼロコピー</div>
+        <p>逃げず・中断を跨がない借用のみ <code>(base, off, len)</code> 化。逆順は長さ <code>0</code> / <code>NULL</code>。長寿命ビューは Non-Goal。</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- Slide 7 -->
+  <section class="slide" data-title="魔法3:Stage1">
+    <div class="slide-meta">
+      <span class="badge">第 5 講 (2/2)</span>
+      <span class="slide-num">07 / 13</span>
+    </div>
+    <h2>魔法 ③ 計算手順そのものをスマートにする（Stage 1）</h2>
+    <div class="grid-3">
+      <div class="box">
+        <div class="box-title">決定木 <code>match</code></div>
+        <p>分岐を木構造へまとめて比較回数を削減。<br>ただし <code>where</code> ガードや <strong>ユーザー定義 <code>Eq</code> の <code>const</code></strong> は列障壁として残し、最後の比較も省略しない。</p>
+      </div>
+      <div class="box">
+        <div class="box-title">連結の 1 パス融合</div>
+        <p><code>"#{a}#{b}#{c}"</code> や <code>String.append</code> / <code>concat</code>（<code>+</code> は使わない）を <strong>1 回確保</strong> の <code>StringConcatN</code> へ。左→右の評価順と途中長さ検査は維持。</p>
+      </div>
+      <div class="box">
+        <div class="box-title"><code>Json.decode</code> 直接読込</div>
+        <p><em>Opt-In・<code>derive Decode</code> 限定。</em>中間 <code>Dynamic</code> を作らず直接復元。構文エラー優先・重複キー後勝ち・<code>Map</code> は code point 順・<code>enum</code> は最終 <code>tag</code> 後。</p>
+      </div>
+    </div>
+    <div class="callout">
+      <strong>短絡評価に注意：</strong><code>List.any(List.map([1, 0], |x| 10 / x), |x| x == 10)</code> は、後ろが純粋でも前の <code>map</code> が 2 要素目で 0 除算 defect になります。省略され得る前段自身が total pure でない限り融合しません。
+    </div>
+  </section>
+
+  <!-- Slide 8 -->
+  <section class="slide" data-title="3つの安全装置">
+    <div class="slide-meta">
+      <span class="badge">第 6 講</span>
+      <span class="slide-num">08 / 13</span>
+    </div>
+    <h2>最適化でバグを生まない 3 つの安全装置</h2>
+    <div class="svg-wrap">
+      <svg viewBox="0 0 680 120" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="論理 invoke CFG で正常完了と異常終了の出口が分かれる図">
+        <defs>
+          <marker id="arr3" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 8 5 L 0 9 z" fill="currentColor"/>
+          </marker>
+        </defs>
+        <rect x="20" y="34" width="180" height="52" rx="10" fill="var(--slide-sec, #232936)" stroke="var(--slide-primary, #60a5fa)" stroke-width="1.6"/>
+        <text x="110" y="56" text-anchor="middle" fill="var(--slide-fg, #e5e7eb)" font-size="11.5" font-weight="700">x = divide(a, b)</text>
+        <text x="110" y="73" text-anchor="middle" fill="var(--slide-muted, #9ca3af)" font-size="10">論理 invoke 終端</text>
+
+        <line x1="200" y1="48" x2="296" y2="30" stroke="var(--slide-success, #34d399)" stroke-width="1.7" marker-end="url(#arr3)" style="color:var(--slide-success,#34d399)"/>
+        <line x1="200" y1="72" x2="296" y2="90" stroke="var(--slide-danger, #f87171)" stroke-width="1.7" marker-end="url(#arr3)" style="color:var(--slide-danger,#f87171)"/>
+
+        <rect x="300" y="10" width="215" height="38" rx="8" fill="var(--slide-sec, #232936)" stroke="var(--slide-success, #34d399)" stroke-width="1.5"/>
+        <text x="407" y="33" text-anchor="middle" fill="var(--slide-success, #34d399)" font-size="11" font-weight="600">正常完了：x が使える (y = x + 1)</text>
+
+        <rect x="300" y="72" width="215" height="38" rx="8" fill="var(--slide-sec, #232936)" stroke="var(--slide-danger, #f87171)" stroke-width="1.5"/>
+        <text x="407" y="95" text-anchor="middle" fill="var(--slide-danger, #f87171)" font-size="11" font-weight="600">異常辺：pad (x は絶対に読めない)</text>
+
+        <line x1="515" y1="91" x2="554" y2="91" stroke="var(--slide-muted, #9ca3af)" stroke-width="1.5" marker-end="url(#arr3)" style="color:var(--slide-muted,#9ca3af)"/>
+        <rect x="558" y="72" width="104" height="38" rx="8" fill="var(--slide-card, #181c24)" stroke="var(--slide-border, #2e3646)"/>
+        <text x="610" y="95" text-anchor="middle" fill="var(--slide-muted, #9ca3af)" font-size="10.5">外側 pad へ連鎖</text>
+      </svg>
+    </div>
+    <div class="grid-3">
+      <div class="box">
+        <div class="box-title">① 論理 <code>invoke</code> CFG</div>
+        <p>結果は正常完了辺からしか支配できません。連鎖 cleanup pad で引数爆発（O(n²)）も回避します。</p>
+      </div>
+      <div class="box">
+        <div class="box-title">② <code>guard</code> 証拠トークン</div>
+        <p>「真の分岐を通った通行手形」。<code>DivUnchecked</code> は <code>b != 0 &amp;&amp; !(a == MIN &amp;&amp; b == -1)</code> を要求。シフトも 3 種別を明示。</p>
+      </div>
+      <div class="box">
+        <div class="box-title">③ 毎ステージの関所</div>
+        <p><code>ValueVerifier</code> → <code>ResourceVerifier</code> → WASM / C11 / Flat <code>MachineVerifier</code> が毎回再検査します。</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- Slide 9 -->
+  <section class="slide" data-title="C超えの仕組み">
+    <div class="slide-meta">
+      <span class="badge">第 7 講 (1/2)</span>
+      <span class="slide-num">09 / 13</span>
+    </div>
+    <h2>どうやって「手書き C（<code>-O3</code>）」に迫るのか？</h2>
+    <div class="grid-2">
+      <div class="box">
+        <div class="box-title">C11 の罠を 3 つとも封じる</div>
+        <ul>
+          <li><strong>TBAA 対策：</strong>全ヒープ型の先頭を <code>struct Hdr h;</code> 固定。<code>Bitcast</code> は <code>memcpy</code>。</li>
+          <li><strong>厳格 binary64：</strong><code>#pragma STDC FP_CONTRACT OFF</code>（対応時は <code>-ffp-contract=off</code>）で勝手な FMA 縮約を抑止。</li>
+          <li><strong>整数・空コピー安全：</strong>幅明示符号なしラップ、<code>len == 0</code> 時の <code>memcpy</code> 回避。</li>
+        </ul>
+      </div>
+      <div class="box">
+        <div class="box-title"><code>C11KernelOutline</code> ＋ <code>restrict</code></div>
+        <ul>
+          <li><code>EnsureUnique</code>・境界検査を済ませた最内ループを <code>static</code> 関数へ切り出し。</li>
+          <li><strong>重ならない証拠（<code>restrict</code>）</strong>＋反復間独立＋FP 順序保存が揃えば、C コンパイラが自動ベクトル化（SIMD）してくれる！</li>
+          <li>だから C11 既定経路では IR 独自 SIMD を <strong>あえて OFF</strong> にします。</li>
+        </ul>
+      </div>
+    </div>
+    <div class="callout info">
+      <strong>補足：</strong>未確定の SPEC 論点 5 件（<code>#152</code>〜<code>#155</code>・<code>#175</code>）はパラメータ化済み（<code>flags</code> は <code>build</code>/<code>emit</code> 共通で静的決定）。決着し次第、設計を壊さず差し替えられます。
+    </div>
+  </section>
+
+  <!-- Slide 10 (NEW: Zero-Loss Downward Handoff) -->
+  <section class="slide" data-title="直送引き渡し">
+    <div class="slide-meta">
+      <span class="badge">第 7 講 (1.5/2)</span>
+      <span class="slide-num">10 / 13</span>
+    </div>
+    <h2>上位の意図を落とさず下位の高速窓口へ直送する</h2>
+    <p>上位の指令を低水準ループへ崩して捨ててしまうと情報消失が起きます。DRAFT 05.6 は<strong>事実を 3 分類</strong>し（SPEC MUST は必須側へ固定）、<strong><code>FactBundle</code></strong> で直送。<strong>最適化 OFF ＝ <code>FactTable</code> 空 ＝ <code>canonical</code></strong> に統一します。</p>
+    <div class="svg-wrap">
+      <svg viewBox="0 0 680 120" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="VerifiedFact と FastPathPlan が下位高速化 API へ直送され、OFF や失効時は通常経路へ降格する図">
+        <defs>
+          <marker id="arr4" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 8 5 L 0 9 z" fill="currentColor"/>
+          </marker>
+        </defs>
+        <rect x="12" y="34" width="166" height="52" rx="10" fill="var(--slide-sec, #232936)" stroke="var(--slide-primary, #60a5fa)" stroke-width="1.6"/>
+        <text x="95" y="56" text-anchor="middle" fill="var(--slide-fg, #e5e7eb)" font-size="11" font-weight="700">FactHarvest (任意 ON)</text>
+        <text x="95" y="73" text-anchor="middle" fill="var(--slide-muted, #9ca3af)" font-size="9.3">検証済み標準 ID + 契約</text>
+
+        <line x1="178" y1="60" x2="212" y2="60" stroke="var(--slide-accent, #a78bfa)" stroke-width="1.7" marker-end="url(#arr4)" style="color:var(--slide-accent,#a78bfa)"/>
+
+        <rect x="216" y="26" width="184" height="68" rx="10" fill="var(--slide-sec, #232936)" stroke="var(--slide-accent, #a78bfa)" stroke-width="1.7"/>
+        <text x="308" y="47" text-anchor="middle" fill="var(--slide-accent, #a78bfa)" font-size="10.8" font-weight="700">HAS_FACT → FactBundle</text>
+        <text x="308" y="63" text-anchor="middle" fill="var(--slide-fg, #e5e7eb)" font-size="9.8">rev_deps + required_facts</text>
+        <text x="308" y="79" text-anchor="middle" fill="var(--slide-muted, #9ca3af)" font-size="9.1">3 値 Verifier（Proved 必須）</text>
+
+        <line x1="400" y1="45" x2="444" y2="30" stroke="var(--slide-success, #34d399)" stroke-width="1.7" marker-end="url(#arr4)" style="color:var(--slide-success,#34d399)"/>
+        <line x1="400" y1="75" x2="444" y2="90" stroke="var(--slide-warning, #fbbf24)" stroke-width="1.7" marker-end="url(#arr4)" style="color:var(--slide-warning,#fbbf24)"/>
+
+        <rect x="448" y="10" width="220" height="42" rx="8" fill="var(--slide-sec, #232936)" stroke="var(--slide-success, #34d399)" stroke-width="1.5"/>
+        <text x="558" y="29" text-anchor="middle" fill="var(--slide-success, #34d399)" font-size="10.3" font-weight="700">TargetFastPathTable 直送</text>
+        <text x="558" y="44" text-anchor="middle" fill="var(--slide-muted, #9ca3af)" font-size="9.1">memset / memcpy / memcmp / memchr / SIMD</text>
+
+        <rect x="448" y="68" width="220" height="42" rx="8" fill="var(--slide-sec, #232936)" stroke="var(--slide-warning, #fbbf24)" stroke-width="1.5"/>
+        <text x="558" y="87" text-anchor="middle" fill="var(--slide-warning, #fbbf24)" font-size="10.3" font-weight="700">canonical 降下（共通）</text>
+        <text x="558" y="102" text-anchor="middle" fill="var(--slide-muted, #9ca3af)" font-size="9.1">FactTable 空 / 失効 + OptRemark</text>
+      </svg>
+    </div>
+    <div class="grid-2">
+      <div class="box">
+        <div class="box-title">安全チェック例（誤適用ゼロ）</div>
+        <p><code>-0.0</code>・負の <code>count</code>・独自 <code>Eq</code> ニュータイプ・非等値述語・非結合縮約・<strong>JS <code>Uint8Array</code> 防御コピー</strong>を厳守します。</p>
+      </div>
+      <div class="box">
+        <div class="box-title"><code>DenseLoopKernel</code>（Stage 2.1b 展開）</div>
+        <p><strong>RC 挿入・固定点より前（Stage 2.1b）</strong>で展開し、共有/一意クロージャ捕捉の所有権 4 パターンで UAF を防ぎます。</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- Slide 11 -->
+  <section class="slide" data-title="役割分担とAI">
+    <div class="slide-meta">
+      <span class="badge">第 7 講 (2/2)</span>
+      <span class="slide-num">11 / 13</span>
+    </div>
+    <h2>コンパイラの限界線と、人間・AI との協力</h2>
+    <div class="grid-2">
+      <div class="box">
+        <div class="box-title accent-err">あえてやらないこと（Non-Goals）</div>
+        <ul>
+          <li>自動 <code>SoAArray</code> 化 ／ 自動 <code>TakeSlot</code>・<code>PutSlot</code></li>
+          <li><code>Map</code> の自動ハッシュ化（順序付き木で固定）</li>
+          <li>暗黙の自動並列化 ／ 暗黙 FMA・FP 再結合</li>
+          <li>長寿命・逃避する暗黙部分ビュー</li>
+        </ul>
+        <p class="muted">将来の言語拡張（<code>SoaArray[R]</code> / <code>Array.update</code> / <code>Array2D</code> / <code>HashMap</code> / <code>BytesSlice</code>）は §6 に受け皿のみ予約。</p>
+      </div>
+      <div class="box">
+        <div class="box-title accent-ok"><code>OptRemark</code>：AI 支援の診断カルテ</div>
+        <p>意味論に影響しない <code>DebugMeta</code>（ON/OFF で結果完全同一）。</p>
+        <ul>
+          <li>ループ内 <code>String.length</code>（バイト数目的時のみ <code>byte_size</code>）</li>
+          <li><code>State</code> 非昇格理由</li>
+          <li><code>Array.set</code> / <code>..expr</code> 共有コピーの原因変数</li>
+          <li><code>Array[Record]</code> 偏重参照 ／ 二重添字 ／ SIMD 非適用理由</li>
+        </ul>
+      </div>
+    </div>
+    <p class="muted"><strong>4 軸 <code>OptPolicy</code>（<code>Speed</code> / <code>Balanced</code> / <code>Size</code> / <code>LowMemory</code> / <code>Dev</code>）：</strong>開始時に 1 回決定。プリセットを変えても<strong>結果・全コンテナ計算量義務（<code>LayoutWitness</code>）・外部 ABI/正規レイアウトは不変</strong>。</p>
+  </section>
+
+  <!-- Slide 12 -->
+  <section class="slide" data-title="クイズ">
+    <div class="slide-meta">
+      <span class="badge">第 8 講 (1/2)</span>
+      <span class="slide-num">12 / 13</span>
+    </div>
+    <h2>理解度チェック（3 問）</h2>
+    <div class="quiz-item">
+      <div class="quiz-q">Q1. 中身が同じ <code>a = Array.repeat(0, n)</code> と <code>b = Array.repeat(0, n)</code> を 1 つにまとめてはいけない理由は？</div>
+      <button class="btn toggle-ans" type="button">解答を見る</button>
+      <div class="quiz-ans"><code>rc</code> が <code>2</code> になり、直後の <code>Array.set(a, 0, 1)</code> で丸ごとコピー（O(n)）が起きて、Emela SPEC の O(1) MUST 保証を破ってしまうからです。</div>
+    </div>
+    <div class="quiz-item">
+      <div class="quiz-q">Q2. <code>Option[Bool]</code> を 1 バイトで表現するとき、なぜ C11 内部で <code>_Bool</code> を使ってはいけない？</div>
+      <button class="btn toggle-ans" type="button">解答を見る</button>
+      <div class="quiz-ans"><code>_Bool</code> は <code>2</code>（<code>None</code> 用）を入れると <code>1</code> に丸めてしまい、<code>None</code> が <code>Some(True)</code> に化けるからです。内部は <code>uint8_t</code> 等の固定幅符号なし整数を使います。</div>
+    </div>
+    <div class="quiz-item">
+      <div class="quiz-q">Q3. <code>OptRemark</code> で「ループ内 <code>String.length</code>」が出たとき、無条件に <code>String.byte_size</code> へ変えていい？</div>
+      <button class="btn toggle-ans" type="button">解答を見る</button>
+      <div class="quiz-ans">いいえ！<code>String.length("👍") == 1</code> ですが <code>String.byte_size("👍") == 4</code> です。バイト数が欲しい場合だけ置き換えられます。</div>
+    </div>
+  </section>
+
+  <!-- Slide 13 -->
+  <section class="slide" data-title="まとめと辞典">
+    <div class="slide-meta">
+      <span class="badge">第 8 講 (2/2)</span>
+      <span class="slide-num">13 / 13</span>
+    </div>
+    <h2>まとめ ＆ CS 初学者向け 用語ミニ辞典</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>用語</th><th>かみ砕いた意味</th><th>出番</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>IR（中間表現）</strong></td><td>ソースと機械語の間の「共通の設計図」</td><td>02・04</td></tr>
+          <tr><td><strong>キャッシュライン</strong></td><td>CPU が一度に運ぶかたまり（一般に 64B）</td><td>04</td></tr>
+          <tr><td><strong>参照カウント / Perceus</strong></td><td>参照数を数え、<code>rc == 1</code> なら上書き・再利用する仕組み</td><td>05</td></tr>
+          <tr><td><strong>非再帰 <code>Drop</code></strong></td><td>作業リストで順に解放し、スタック溢れを防ぐ片付け</td><td>05</td></tr>
+          <tr><td><strong>Niche / SSO</strong></td><td>隙間値に <code>None</code> を詰める ／ 短い文字列を値内に収める</td><td>06</td></tr>
+          <tr><td><strong>論理 <code>invoke</code> CFG</strong></td><td>正常出口と異常出口を分ける制御地図</td><td>08</td></tr>
+          <tr><td><strong><code>guard</code> 証拠トークン</strong></td><td>前提条件が真だった道を通った「通行手形」</td><td>08</td></tr>
+          <tr><td><strong>TBAA / <code>restrict</code></strong></td><td>型やポインタが重ならないと C コンパイラに伝える約束</td><td>09</td></tr>
+          <tr><td><strong><code>VerifiedFact</code> / <code>FastPathPlan</code></strong></td><td>上位で確定した事実と、下位高速化 API へ直送する検証済み計画</td><td>10</td></tr>
+          <tr><td><strong><code>OptRemark</code></strong></td><td>最適化できなかった理由・降格理由を返す非規範の診断カルテ</td><td>11</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="callout info">
+      <strong>ステータス：</strong>DRAFT 05.1 は Claude・Astra 両レビューで <strong><code>Freeze Approved</code></strong> 取得済み。DRAFT 05.6 は全指摘収束済み（Critical 0・SPEC 違反ゼロ）の最終凍結サインオフ版です。
+    </div>
+  </section>
+</div>
+
+<script>
+(function () {
+  var deck = document.getElementById('deck');
+  var slides = Array.prototype.slice.call(deck.querySelectorAll('.slide'));
+  var prevBtn = document.getElementById('prevBtn');
+  var nextBtn = document.getElementById('nextBtn');
+  var modeBtn = document.getElementById('modeBtn');
+  var counter = document.getElementById('counter');
+  var pillsWrap = document.getElementById('pills');
+  var current = 0;
+  var gridMode = false;
+
+  slides.forEach(function (s, i) {
+    var b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'pill' + (i === 0 ? ' active' : '');
+    b.textContent = String(i + 1);
+    b.title = (i + 1) + '. ' + (s.getAttribute('data-title') || '');
+    b.addEventListener('click', function () {
+      go(i);
+    });
+    pillsWrap.appendChild(b);
+  });
+
+  var pills = Array.prototype.slice.call(pillsWrap.querySelectorAll('.pill'));
+
+  function render() {
+    slides.forEach(function (s, i) {
+      s.classList.toggle('active', i === current);
+    });
+    pills.forEach(function (p, i) {
+      p.classList.toggle('active', i === current);
+    });
+    counter.textContent = (current + 1) + ' / ' + slides.length;
+    prevBtn.disabled = gridMode || current === 0;
+    nextBtn.disabled = gridMode || current === slides.length - 1;
+    modeBtn.textContent = gridMode ? 'スライド表示' : '一覧表示';
+    deck.classList.toggle('grid-mode', gridMode);
+  }
+
+  function go(idx) {
+    current = Math.max(0, Math.min(slides.length - 1, idx));
+    if (gridMode) {
+      gridMode = false;
+    }
+    render();
+  }
+
+  prevBtn.addEventListener('click', function () { go(current - 1); });
+  nextBtn.addEventListener('click', function () { go(current + 1); });
+  modeBtn.addEventListener('click', function () {
+    gridMode = !gridMode;
+    render();
+  });
+
+  document.addEventListener('keydown', function (e) {
+    if (gridMode) return;
+    var tag = e.target && e.target.tagName ? e.target.tagName.toLowerCase() : '';
+    if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+    if (e.key === 'ArrowRight' || (e.key === ' ' && tag !== 'button')) {
+      e.preventDefault();
+      go(current + 1);
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      go(current - 1);
+    }
+  });
+
+  Array.prototype.slice.call(deck.querySelectorAll('.toggle-ans')).forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var ans = btn.nextElementSibling;
+      var open = ans.classList.toggle('open');
+      btn.textContent = open ? '解答を隠す' : '解答を見る';
+    });
+  });
+
+  render();
+})();
+</script>
+</body>
+</html>
